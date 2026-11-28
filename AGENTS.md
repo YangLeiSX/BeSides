@@ -10,6 +10,8 @@ BeSides is a personal desktop AI assistant built with **Tauri v2 + React + TypeS
 
 ```
 src/                    React UI + TypeScript core
+  App.tsx               app shell, chat loop, settings/MCP/KB/memory pages
+  styles.css            design tokens + components (dark default, warm light theme)
   core/
     types.ts            unified message/tool model (the contract between all providers and tools)
     http.ts             Tauri plugin-http fetch wrapper (CORS bypass)
@@ -26,6 +28,7 @@ src-tauri/
   src/lib.rs            command handlers + app bootstrap
   capabilities/         Tauri ACL (http scope is required or every fetch is denied)
 tests/                  vitest unit tests; live-*.test.ts are gated by BESIDES_LIVE=1
+scripts/ui-check.mjs    deterministic Playwright screenshots of the Web UI
 docs/decisions.md       key decisions in grilling Q&A format
 progress.md             cross-session handoff ledger (always update before ending a session)
 refs/                   cloned reference repos (not part of this project's build)
@@ -52,6 +55,7 @@ refs/                   cloned reference repos (not part of this project's build
 | `cd src-tauri && cargo test` | Rust unit tests |
 | `cd src-tauri && cargo test -- --ignored` | live MCP tests (needs MinerU + uvx) |
 | `BESIDES_LIVE=1 npx vitest run tests/live-*.test.ts` | live chat / tools / embeddings / memory against `.env` |
+| `npm run ui:check` | screenshot the Web UI (needs `npm run dev` + Edge/Chrome) |
 | `npm run tauri:build` | release bundles |
 
 On Windows PowerShell use `$env:BESIDES_LIVE='1'; npx vitest run tests/live-*.test.ts`.
@@ -72,7 +76,15 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Rust unit: SSE/JSON-RPC parsing, SQLite round-trip, KB cosine search.
 - Rust live (`--ignored`): Gradio HTTP `tools/list` and uvx STDIO `tools/list` (proves no notification deadlock).
 - App self-test: send + SQLite save, KB create/embed/add/search/delete, MCP register/list/upload.
+- Visual: `npm run ui:check` seeds a demo transcript and screenshots chat/settings/MCP/KB/memory in dark, light, 760px and 420px. Screenshots land in `%TEMP%\besides-ui-shots`.
 - Known server-side blocker: MinerU `convert_handler` over Gradio MCP returns `pop index out of range` on this deployment; the native Gradio call works. See `progress.md`.
+
+## UI direction
+
+- Dark graphite workspace, warm paper light mode, one periwinkle ink accent, hairline dividers, serif wordmark and page titles.
+- Tokens live at the top of `src/styles.css`; theme is `data-theme="dark|light"` on `<html>`, persisted in `besides.theme.v1`, default follows the system.
+- No UI framework and no icon package: inline SVG icons in `App.tsx`.
+- Message text uses a small safe renderer (`RichText`): code fences, lists, headings, bold, inline code, links. Do not switch to `dangerouslySetInnerHTML`.
 
 ## Notes
 

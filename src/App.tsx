@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { chunkText, embedTexts } from './core/kb'
 import {
   api,
@@ -13,6 +13,7 @@ import { adapters, type ProviderConfig } from './core/providers'
 import type { ChatRequest, Message, StreamEvent, ToolSchema } from './core/types'
 
 type Page = 'chat' | 'settings' | 'mcp' | 'kb' | 'memory'
+type ThemeMode = 'system' | 'light' | 'dark'
 
 interface ProviderSetting extends ProviderConfig {
   model: string
@@ -40,7 +41,22 @@ const DEFAULT_SETTINGS: Settings = {
 }
 
 const STORAGE_KEY = 'besides.settings.v1'
+const THEME_KEY = 'besides.theme.v1'
+const MEMORY_LABEL: Record<string, string> = {
+  identity: '身份',
+  workflow: '习惯',
+  voice: '语气',
+  instruction: '指令',
+}
 const uid = () => (globalThis.crypto?.randomUUID?.() ?? String(Date.now() + Math.random()))
+
+const NAV: Array<{ id: Page; label: string; icon: IconName }> = [
+  { id: 'chat', label: '聊天', icon: 'chat' },
+  { id: 'settings', label: '设置', icon: 'settings' },
+  { id: 'mcp', label: 'MCP 服务', icon: 'plug' },
+  { id: 'kb', label: '知识库', icon: 'library' },
+  { id: 'memory', label: '长期记忆', icon: 'brain' },
+]
 
 function loadSettings(): Settings {
   try {
@@ -74,33 +90,422 @@ function resultText(value: unknown): string {
   return JSON.stringify(value)
 }
 
+function formatTime(ts: number): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+function messageText(m: Message): string {
+  return m.parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
+}
+
+type IconName =
+  | 'chat'
+  | 'settings'
+  | 'plug'
+  | 'library'
+  | 'brain'
+  | 'plus'
+  | 'send'
+  | 'sun'
+  | 'moon'
+  | 'monitor'
+  | 'trash'
+  | 'refresh'
+  | 'copy'
+  | 'check'
+  | 'upload'
+  | 'search'
+  | 'x'
+  | 'cpu'
+  | 'tool'
+  | 'spark'
+  | 'link'
+
+function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
+  const common = {
+    width: size,
+    height: size,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.7,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+  }
+  switch (name) {
+    case 'chat':
+      return (
+        <svg {...common}>
+          <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.5 9.5 0 0 1-3.2-.6L3 21l1.7-4.7A8.2 8.2 0 0 1 3.5 11.5a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 8.5 8.4Z" />
+        </svg>
+      )
+    case 'settings':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" />
+        </svg>
+      )
+    case 'plug':
+      return (
+        <svg {...common}>
+          <path d="M9 3v5M15 3v5M7 8h10v3a5 5 0 0 1-5 5 5 5 0 0 1-5-5V8ZM12 16v5" />
+        </svg>
+      )
+    case 'library':
+      return (
+        <svg {...common}>
+          <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5v-13Z" />
+          <path d="M4 17.5A2.5 2.5 0 0 1 6.5 15H20" />
+        </svg>
+      )
+    case 'brain':
+      return (
+        <svg {...common}>
+          <path d="M9.5 4.5a3 3 0 0 0-5 2.2 3 3 0 0 0-1 5.6 3 3 0 0 0 2.4 4.6A3 3 0 0 0 12 19V6a3 3 0 0 0-2.5-1.5Z" />
+          <path d="M14.5 4.5a3 3 0 0 1 5 2.2 3 3 0 0 1 1 5.6 3 3 0 0 1-2.4 4.6A3 3 0 0 1 12 19" />
+        </svg>
+      )
+    case 'plus':
+      return (
+        <svg {...common}>
+          <path d="M12 5v14M5 12h14" />
+        </svg>
+      )
+    case 'send':
+      return (
+        <svg {...common}>
+          <path d="M12 19V5M6 11l6-6 6 6" />
+        </svg>
+      )
+    case 'sun':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+        </svg>
+      )
+    case 'moon':
+      return (
+        <svg {...common}>
+          <path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8Z" />
+        </svg>
+      )
+    case 'monitor':
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="12" rx="2" />
+          <path d="M8 20h8M12 16v4" />
+        </svg>
+      )
+    case 'trash':
+      return (
+        <svg {...common}>
+          <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13M10 11v5M14 11v5" />
+        </svg>
+      )
+    case 'refresh':
+      return (
+        <svg {...common}>
+          <path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6" />
+        </svg>
+      )
+    case 'copy':
+      return (
+        <svg {...common}>
+          <rect x="9" y="9" width="11" height="11" rx="2" />
+          <path d="M5 15V6a2 2 0 0 1 2-2h9" />
+        </svg>
+      )
+    case 'check':
+      return (
+        <svg {...common}>
+          <path d="m5 12 4.5 4.5L19 7" />
+        </svg>
+      )
+    case 'upload':
+      return (
+        <svg {...common}>
+          <path d="M12 16V4M7 9l5-5 5 5M4 20h16" />
+        </svg>
+      )
+    case 'search':
+      return (
+        <svg {...common}>
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+      )
+    case 'x':
+      return (
+        <svg {...common}>
+          <path d="M6 6l12 12M18 6 6 18" />
+        </svg>
+      )
+    case 'cpu':
+      return (
+        <svg {...common}>
+          <rect x="6" y="6" width="12" height="12" rx="2" />
+          <path d="M10 2v4M14 2v4M10 18v4M14 18v4M2 10h4M2 14h4M18 10h4M18 14h4" />
+        </svg>
+      )
+    case 'tool':
+      return (
+        <svg {...common}>
+          <path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l7.6-7.6a4 4 0 0 0 4.1-7.1Z" />
+        </svg>
+      )
+    case 'spark':
+      return (
+        <svg {...common}>
+          <path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8" />
+        </svg>
+      )
+    case 'link':
+      return (
+        <svg {...common}>
+          <path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1" />
+          <path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1" />
+        </svg>
+      )
+  }
+}
+
+function inline(text: string): ReactNode[] {
+  const out: ReactNode[] = []
+  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:[^)\s]+\))/g
+  let last = 0
+  let match: RegExpExecArray | null
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > last) out.push(text.slice(last, match.index))
+    const token = match[0]
+    if (token.startsWith('**')) {
+      out.push(<strong key={match.index}>{token.slice(2, -2)}</strong>)
+    } else if (token.startsWith('`')) {
+      out.push(
+        <code className="inline-code" key={match.index}>
+          {token.slice(1, -1)}
+        </code>,
+      )
+    } else {
+      const parsed = token.match(/\[([^\]]+)\]\((https?:[^)\s]+)\)/)
+      if (parsed) {
+        out.push(
+          <a key={match.index} href={parsed[2]} target="_blank" rel="noreferrer">
+            {parsed[1]}
+          </a>,
+        )
+      }
+    }
+    last = match.index + token.length
+  }
+  if (last < text.length) out.push(text.slice(last))
+  return out
+}
+
+function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false)
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1400)
+    } catch {
+      // clipboard unavailable
+    }
+  }
+  return (
+    <div className="code-block">
+      <div className="code-head">
+        <span>{lang || 'code'}</span>
+        <button onClick={() => void copy()}>
+          <Icon name={copied ? 'check' : 'copy'} size={14} />
+          {copied ? '已复制' : '复制'}
+        </button>
+      </div>
+      <pre>
+        <code>{code}</code>
+      </pre>
+    </div>
+  )
+}
+
+function Prose({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/)
+  const nodes: ReactNode[] = []
+  let list: string[] = []
+  let key = 0
+  const flush = () => {
+    if (list.length === 0) return
+    nodes.push(
+      <ul key={`ul-${key++}`}>
+        {list.map((item, i) => (
+          <li key={i}>{inline(item)}</li>
+        ))}
+      </ul>,
+    )
+    list = []
+  }
+  for (const raw of lines) {
+    const line = raw.trimEnd()
+    if (/^\s*[-*]\s+/.test(line)) {
+      list.push(line.replace(/^\s*[-*]\s+/, ''))
+      continue
+    }
+    flush()
+    if (!line.trim()) continue
+    if (/^#{1,3}\s+/.test(line)) {
+      nodes.push(<h3 key={key++}>{inline(line.replace(/^#{1,3}\s+/, ''))}</h3>)
+    } else if (/^>\s?/.test(line)) {
+      nodes.push(<blockquote key={key++}>{inline(line.replace(/^>\s?/, ''))}</blockquote>)
+    } else {
+      nodes.push(<p key={key++}>{inline(line)}</p>)
+    }
+  }
+  flush()
+  return <>{nodes}</>
+}
+
+function RichText({ text }: { text: string }) {
+  const parts = text.split('```')
+  return (
+    <>
+      {parts.map((part, i) => {
+        if (i % 2 === 1) {
+          const nl = part.indexOf('\n')
+          const lang = nl >= 0 ? part.slice(0, nl).trim() : ''
+          const code = (nl >= 0 ? part.slice(nl + 1) : part).replace(/\n$/, '')
+          return <CodeBlock key={i} lang={lang} code={code} />
+        }
+        return <Prose key={i} text={part} />
+      })}
+    </>
+  )
+}
+
+function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string
+  hint?: string
+  children: ReactNode
+}) {
+  return (
+    <div className="field">
+      <label>{label}</label>
+      {children}
+      {hint && <div className="field-hint">{hint}</div>}
+    </div>
+  )
+}
+
+function Section({
+  title,
+  desc,
+  actions,
+  children,
+}: {
+  title: string
+  desc?: string
+  actions?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <section className="section">
+      <header className="section-head">
+        <div>
+          <h3>{title}</h3>
+          {desc && <p>{desc}</p>}
+        </div>
+        {actions && <div className="section-actions">{actions}</div>}
+      </header>
+      <div className="section-body">{children}</div>
+    </section>
+  )
+}
+
 export default function App() {
   const [page, setPage] = useState<Page>('chat')
   const [settings, setSettings] = useState<Settings>(loadSettings)
+  const [theme, setTheme] = useState<ThemeMode>(
+    () => (localStorage.getItem(THEME_KEY) as ThemeMode | null) ?? 'system',
+  )
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [activeId, setActiveId] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [tools, setTools] = useState<McpToolInfo[]>([])
   const [memories, setMemories] = useState<Array<Record<string, unknown>>>([])
   const [bases, setBases] = useState<KnowledgeBase[]>([])
   const [activeBase, setActiveBase] = useState(0)
   const [servers, setServers] = useState<McpServerConfig[]>([])
   const [kbSearch, setKbSearch] = useState('')
+  const [pendingFile, setPendingFile] = useState<File | null>(null)
   const [kbHits, setKbHits] = useState<Array<{ text: string; filename: string; score: number }>>([])
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState('')
+  const [copiedId, setCopiedId] = useState('')
   const bootstrapped = useRef(false)
   const autoSent = useRef(false)
   const autoLogged = useRef(false)
   const kbRan = useRef(false)
   const mcpRan = useRef(false)
+  const messagesRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings))
   }, [settings])
+
+  useEffect(() => {
+    localStorage.setItem(THEME_KEY, theme)
+    const apply = () => {
+      const resolved =
+        theme === 'system'
+          ? window.matchMedia('(prefers-color-scheme: light)').matches
+            ? 'light'
+            : 'dark'
+          : theme
+      document.documentElement.dataset.theme = resolved
+    }
+    apply()
+    if (theme !== 'system') return
+    const media = window.matchMedia('(prefers-color-scheme: light)')
+    media.addEventListener('change', apply)
+    return () => media.removeEventListener('change', apply)
+  }, [theme])
+
+  useEffect(() => {
+    const el = messagesRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [messages])
+
+  useEffect(() => {
+    const el = messagesRef.current
+    if (!el) return
+    const observer = new ResizeObserver(() => {
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < 80) {
+        el.scrollTop = el.scrollHeight
+      }
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [page])
+
+  useEffect(() => {
+    const el = inputRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+  }, [input])
 
   const refreshAll = useCallback(async () => {
     try {
@@ -135,6 +540,9 @@ export default function App() {
     setActiveId('')
     setMessages([])
     setPage('chat')
+    setError('')
+    setNotice('')
+    inputRef.current?.focus()
   }
 
   const deleteConversation = async (id: string) => {
@@ -171,6 +579,7 @@ export default function App() {
     setInput('')
     setBusy(true)
     setError('')
+    setNotice('')
     try {
       const toolSchemas: ToolSchema[] = tools.map((t) => ({
         name: t.name,
@@ -241,7 +650,6 @@ export default function App() {
           }
         }
         if (streamError && !answer && calls.length === 0) {
-          // Never persist a fake empty assistant turn for a failed request.
           ok = false
           break
         }
@@ -379,8 +787,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Dev-only end-to-end probe that drives the real send() path:
-  //   $env:VITE_BESIDES_SELFTEST='1'; npm run tauri dev
+  // Dev-only end-to-end probe that drives the real send() path.
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
     if (!settings.activeId || busy || autoSent.current) return
@@ -401,22 +808,143 @@ export default function App() {
     autoLogged.current = true
     void (async () => {
       const last = messages[messages.length - 1]
-      const text = last.parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
-      const conversations = await api.listConversations().catch(() => [])
-      const stored = conversations.find((c) => c.id === activeId)
+      const conversationsNow = await api.listConversations().catch(() => [])
+      const stored = conversationsNow.find((c) => c.id === activeId)
       await api.writeDebugLog(
         'selftest.log',
         [
           `provider=${settings.activeId}`,
           `messages=${messages.length}`,
           `lastRole=${last.role}`,
-          `lastText=${JSON.stringify(text.slice(0, 80))}`,
+          `lastText=${JSON.stringify(messageText(last).slice(0, 80))}`,
           `savedConversation=${stored ? 'yes' : 'no'}`,
           `error=${error || 'none'}`,
         ].join('\n'),
       )
     })()
   }, [busy, messages, settings.activeId, activeId, error])
+
+  const testConnection = async () => {
+    const provider = settings.providers.find((p) => p.id === settings.activeId)
+    if (!provider) {
+      setTestResult('')
+      setError('请先选择一个模型供应商')
+      return
+    }
+    setTesting(true)
+    setTestResult('测试中…')
+    setError('')
+    try {
+      const request: ChatRequest = {
+        model: provider.model,
+        messages: [
+          {
+            id: 'test',
+            role: 'user',
+            parts: [{ type: 'text', text: '只回复两个字母：ok' }],
+            createdAt: Date.now(),
+          },
+        ],
+      }
+      let text = ''
+      let failure = ''
+      for await (const event of adapters[provider.protocol].stream(request, provider)) {
+        if (event.type === 'text_delta') text += event.text
+        if (event.type === 'error') failure = event.message
+      }
+      if (failure) {
+        setTestResult(`连接失败：${failure}`)
+        setError(failure)
+      } else {
+        setTestResult(`连接成功：${(text.trim() || '(空回复)').slice(0, 60)}`)
+      }
+    } catch (e) {
+      setTestResult(`连接失败：${String(e)}`)
+      setError(String(e))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const addDocument = async (file: File, mineru: boolean) => {
+    if (!activeBase) {
+      setError('请先创建并选择一个知识库')
+      return
+    }
+    try {
+      setError('')
+      setNotice('')
+      let texts: string[]
+      if (mineru) {
+        const bytes = new Uint8Array(await file.arrayBuffer())
+        const path = await api.writeUploadFile(file.name, Array.from(bytes))
+        const uploadTool = tools.find((t) => t.remoteName === 'upload_file_to_gradio')
+        const convertTool = tools.find((t) => t.remoteName === 'convert_handler')
+        if (!uploadTool || !convertTool) throw new Error('MinerU MCP 工具未就绪，请先在 MCP 页面注册并刷新工具')
+        const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
+        if ((uploaded as { isError?: boolean })?.isError) {
+          throw new Error(`MinerU 上传失败：${resultText(uploaded)}`)
+        }
+        const url = String(
+          (uploaded as { url?: string; path?: string })?.url ??
+            (uploaded as { path?: string })?.path ??
+            resultText(uploaded),
+        )
+        const converted = await api.callTool(convertTool.serverId, convertTool.remoteName, { file_path: url })
+        if ((converted as { isError?: boolean })?.isError) {
+          throw new Error(`MinerU 转换失败：${resultText(converted)}`)
+        }
+        texts = chunkText(resultText(converted))
+      } else {
+        texts = chunkText(await file.text())
+      }
+      const embeddings = await embedTexts(texts, settings.embedding)
+      const count = await api.addDocument(activeBase, file.name, texts, embeddings)
+      setPendingFile(null)
+      setNotice(`已写入 ${count} 个分块`)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  const runKbSearch = async () => {
+    if (!activeBase || !kbSearch.trim()) return
+    try {
+      const vector = (await embedTexts([kbSearch], settings.embedding))[0] ?? []
+      setKbHits(await api.searchBase(activeBase, vector, 5))
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  const registerMineru = async () => {
+    try {
+      const base = settings.mineruBaseUrl.replace(/\/+$/, '')
+      const dir = await api.uploadDir()
+      await api.saveServer({
+        id: 'mineru-gradio',
+        name: 'MinerU Gradio',
+        enabled: true,
+        transport: { type: 'http', url: `${base}/gradio_api/mcp/`, headers: {} },
+      })
+      await api.saveServer({
+        id: 'mineru-upload',
+        name: 'MinerU Upload',
+        enabled: true,
+        transport: {
+          type: 'stdio',
+          command: 'uvx',
+          args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', `${base}/`, dir],
+          env: {},
+        },
+      })
+      await refreshAll()
+      setError('')
+      setNotice('已注册 MinerU 的两个 MCP 服务')
+    } catch (e) {
+      setError(String(e))
+    }
+  }
 
   // Dev-only KB probe: real embeddings -> SQLite add -> cosine search -> cleanup.
   useEffect(() => {
@@ -508,477 +1036,772 @@ export default function App() {
     })()
   }, [settings.mineruBaseUrl])
 
-  const testConnection = async () => {
-    const provider = settings.providers.find((p) => p.id === settings.activeId)
-    if (!provider) {
-      setTestResult('')
-      setError('请先选择一个模型供应商')
-      return
-    }
-    setTesting(true)
-    setTestResult('测试中…')
-    setError('')
+  const provider = settings.providers.find((p) => p.id === settings.activeId)
+  const title = conversations.find((c) => c.id === activeId)?.title || '新对话'
+  const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色' : '深色'
+  const themeIcon: IconName = theme === 'system' ? 'monitor' : theme === 'light' ? 'sun' : 'moon'
+
+  const cycleTheme = () => {
+    setTheme((t) => (t === 'system' ? 'light' : t === 'light' ? 'dark' : 'system'))
+  }
+
+  const copyMessage = async (m: Message) => {
     try {
-      const request: ChatRequest = {
-        model: provider.model,
-        messages: [
-          {
-            id: 'test',
-            role: 'user',
-            parts: [{ type: 'text', text: '只回复两个字母：ok' }],
-            createdAt: Date.now(),
-          },
-        ],
-      }
-      let text = ''
-      let failure = ''
-      for await (const event of adapters[provider.protocol].stream(request, provider)) {
-        if (event.type === 'text_delta') text += event.text
-        if (event.type === 'error') failure = event.message
-      }
-      if (failure) {
-        setTestResult(`连接失败：${failure}`)
-        setError(failure)
-      } else {
-        setTestResult(`连接成功：${(text.trim() || '(空回复)').slice(0, 60)}`)
-      }
-    } catch (e) {
-      setTestResult(`连接失败：${String(e)}`)
-      setError(String(e))
-    } finally {
-      setTesting(false)
+      await navigator.clipboard.writeText(messageText(m))
+      setCopiedId(m.id)
+      setTimeout(() => setCopiedId(''), 1400)
+    } catch {
+      // clipboard unavailable
     }
   }
 
-  const addDocument = async (file: File, mineru: boolean) => {
-    if (!activeBase) {
-      setError('请先创建并选择一个知识库')
-      return
-    }
-    try {
-      setError('')
-      let texts: string[]
-      if (mineru) {
-        const bytes = new Uint8Array(await file.arrayBuffer())
-        const path = await api.writeUploadFile(file.name, Array.from(bytes))
-        const uploadTool = tools.find((t) => t.remoteName === 'upload_file_to_gradio')
-        const convertTool = tools.find((t) => t.remoteName === 'convert_handler')
-        if (!uploadTool || !convertTool) throw new Error('MinerU MCP 工具未就绪，请先在 MCP 页面注册并刷新工具')
-        // The official Gradio uploader takes `file` (absolute local path), not `path`.
-        const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
-        if ((uploaded as { isError?: boolean })?.isError) {
-          throw new Error(`MinerU 上传失败：${resultText(uploaded)}`)
-        }
-        const url = String(
-          (uploaded as { url?: string; path?: string })?.url ??
-            (uploaded as { path?: string })?.path ??
-            resultText(uploaded),
-        )
-        const converted = await api.callTool(convertTool.serverId, convertTool.remoteName, { file_path: url })
-        if ((converted as { isError?: boolean })?.isError) {
-          throw new Error(`MinerU 转换失败：${resultText(converted)}`)
-        }
-        texts = chunkText(resultText(converted))
-      } else {
-        texts = chunkText(await file.text())
-      }
-      const embeddings = await embedTexts(texts, settings.embedding)
-      const count = await api.addDocument(activeBase, file.name, texts, embeddings)
-      setError(`已写入 ${count} 个分块`)
-    } catch (e) {
-      setError(String(e))
-    }
-  }
-
-  const runKbSearch = async () => {
-    if (!activeBase || !kbSearch.trim()) return
-    try {
-      const vector = (await embedTexts([kbSearch], settings.embedding))[0] ?? []
-      setKbHits(await api.searchBase(activeBase, vector, 5))
-    } catch (e) {
-      setError(String(e))
-    }
-  }
-
-  const registerMineru = async () => {
-    try {
-      const base = settings.mineruBaseUrl.replace(/\/+$/, '')
-      const dir = await api.uploadDir()
-      await api.saveServer({
-        id: 'mineru-gradio',
-        name: 'MinerU Gradio',
-        enabled: true,
-        transport: { type: 'http', url: `${base}/gradio_api/mcp/`, headers: {} },
-      })
-      await api.saveServer({
-        id: 'mineru-upload',
-        name: 'MinerU Upload',
-        enabled: true,
-        transport: {
-          type: 'stdio',
-          command: 'uvx',
-          args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', `${base}/`, dir],
-          env: {},
-        },
-      })
-      await refreshAll()
-      setError('')
-    } catch (e) {
-      setError(String(e))
-    }
+  const patchProvider = (id: string, patch: Partial<ProviderSetting>) => {
+    setSettings((s) => ({
+      ...s,
+      providers: s.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    }))
   }
 
   return (
     <div className="app">
       <aside className="sidebar">
-        <header>BeSides</header>
-        <nav>
-          {(['chat', 'settings', 'mcp', 'kb', 'memory'] as Page[]).map((p) => (
-            <button key={p} className={page === p ? 'active' : ''} onClick={() => setPage(p)}>
-              {{ chat: '聊天', settings: '设置', mcp: 'MCP', kb: '知识库', memory: '记忆' }[p]}
+        <div className="brand">
+          <div className="brand-mark">B</div>
+          <div className="brand-text">
+            <div className="brand-name">BeSides</div>
+            <div className="brand-sub">personal assistant</div>
+          </div>
+        </div>
+
+        <button className="new-chat" onClick={newConversation}>
+          <Icon name="plus" size={17} />
+          <span>新对话</span>
+        </button>
+
+        <nav className="nav">
+          {NAV.map((item) => (
+            <button
+              key={item.id}
+              className={`nav-item${page === item.id ? ' active' : ''}`}
+              title={item.label}
+              onClick={() => setPage(item.id)}
+            >
+              <Icon name={item.icon} size={17} />
+              <span>{item.label}</span>
+              {item.id === 'mcp' && tools.length > 0 && <em className="nav-count">{tools.length}</em>}
             </button>
           ))}
         </nav>
-        <div className="conv-list">
-          <button className="primary" onClick={newConversation} style={{ width: '100%' }}>
-            + 新对话
-          </button>
-          {conversations.map((c) => (
-            <div
-              key={c.id}
-              className="conv-item"
-              onClick={() => {
-                if (!busy) void openConversation(c.id)
-              }}
-            >
-              <span>{c.title || '未命名'}</span>
-              <button
-                disabled={busy}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  void deleteConversation(c.id)
+
+        <div className="conv-section">
+          <div className="conv-head">
+            <span>最近对话</span>
+            <span>{conversations.length}</span>
+          </div>
+          <div className="conv-list">
+            {conversations.map((c) => (
+              <div
+                key={c.id}
+                className={`conv-item${c.id === activeId ? ' active' : ''}`}
+                onClick={() => {
+                  if (!busy) void openConversation(c.id)
                 }}
               >
-                ×
-              </button>
-            </div>
-          ))}
+                <span className="conv-title">{c.title || '未命名'}</span>
+                <button
+                  className="icon-btn conv-del"
+                  disabled={busy}
+                  aria-label="删除对话"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    void deleteConversation(c.id)
+                  }}
+                >
+                  <Icon name="trash" size={14} />
+                </button>
+              </div>
+            ))}
+            {conversations.length === 0 && <div className="conv-empty">还没有对话</div>}
+          </div>
+        </div>
+
+        <div className="sidebar-foot">
+          <button className="theme-toggle" onClick={cycleTheme} title={`主题：${themeLabel}`}>
+            <Icon name={themeIcon} size={16} />
+            <span>{themeLabel}</span>
+          </button>
+          <span className="version">v0.1.0</span>
         </div>
       </aside>
 
       <main className="main">
+        {(error || notice) && (
+          <div className={`banner ${error ? 'danger' : 'ok'}`}>
+            <span>{error || notice}</span>
+            <button
+              className="icon-btn"
+              aria-label="关闭"
+              onClick={() => {
+                setError('')
+                setNotice('')
+              }}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        )}
+
         {page === 'chat' && (
-          <>
-            <div className="topbar">
-              <span>模型：</span>
-              <select
-                value={settings.activeId}
-                onChange={(e) => setSettings({ ...settings, activeId: e.target.value })}
-              >
-                {settings.providers.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name} / {p.model}</option>
-                ))}
-              </select>
-              <span>知识库：</span>
-              <select value={activeBase} onChange={(e) => setActiveBase(Number(e.target.value))}>
-                <option value={0}>不绑定</option>
-                {bases.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
-              </select>
-              <button onClick={() => void refreshAll()}>刷新工具</button>
-            </div>
-            <div className="messages">
-              {messages.map((m) => (
-                <div key={m.id} className={`msg ${m.role}`}>
-                  {m.parts.map((p, i) =>
-                    p.type === 'text' ? (
-                      <div key={i}>{p.text}</div>
-                    ) : p.type === 'tool_call' ? (
-                      <div key={i} className="hint">调用工具：{p.name}</div>
-                    ) : (
-                      <div key={i}>工具结果：{p.content.slice(0, 500)}</div>
-                    ),
-                  )}
+          <div className="chat">
+            <header className="chat-header">
+              <div className="chat-heading">
+                <div className="chat-title">{title}</div>
+                <div className="chat-sub">
+                  {messages.length > 0 ? `${messages.length} 条消息` : '开始一段新对话'}
                 </div>
-              ))}
-              {error && <div className="error">{error}</div>}
+              </div>
+              <div className="chat-controls">
+                <label className="control">
+                  <Icon name="cpu" size={15} />
+                  <select
+                    value={settings.activeId}
+                    onChange={(e) => setSettings({ ...settings, activeId: e.target.value })}
+                  >
+                    {settings.providers.length === 0 && <option value="">未配置模型</option>}
+                    {settings.providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.model || p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="control">
+                  <Icon name="library" size={15} />
+                  <select value={activeBase} onChange={(e) => setActiveBase(Number(e.target.value))}>
+                    <option value={0}>不绑定知识库</option>
+                    {bases.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button className="icon-btn" title="刷新工具" onClick={() => void refreshAll()}>
+                  <Icon name="refresh" size={16} />
+                </button>
+              </div>
+            </header>
+
+            <div className="messages" ref={messagesRef}>
+              {messages.length === 0 ? (
+                <div className="empty">
+                  <div className="empty-mark">B</div>
+                  <h1>今天想聊点什么？</h1>
+                  <p>模型、MCP 工具、知识库和长期记忆都已就位。</p>
+                  <div className="suggestions">
+                    {[
+                      '帮我把这个需求拆成任务清单',
+                      '解释一下 MCP 和普通 API 的区别',
+                      '用三句话总结今天的会议记录',
+                    ].map((s) => (
+                      <button
+                        key={s}
+                        onClick={() => {
+                          setInput(s)
+                          inputRef.current?.focus()
+                        }}
+                      >
+                        <Icon name="spark" size={14} />
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="thread">
+                  {messages.map((m) => (
+                    <MessageRow
+                      key={m.id}
+                      message={m}
+                      streaming={m.id === 'streaming'}
+                      copied={copiedId === m.id}
+                      onCopy={() => void copyMessage(m)}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
-            <div className="composer">
-              <textarea
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    void send()
-                  }
-                }}
-                placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
-              />
-              <button className="primary" disabled={busy} onClick={() => void send()}>
-                {busy ? '生成中…' : '发送'}
-              </button>
+
+            <div className="composer-wrap">
+              <div className="composer">
+                <textarea
+                  ref={inputRef}
+                  value={input}
+                  rows={1}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault()
+                      void send()
+                    }
+                  }}
+                  placeholder="输入消息，Enter 发送"
+                />
+                <button
+                  className={`send-btn${busy ? ' busy' : ''}`}
+                  disabled={busy || !input.trim()}
+                  onClick={() => void send()}
+                  aria-label="发送"
+                >
+                  <Icon name={busy ? 'refresh' : 'send'} size={18} />
+                </button>
+              </div>
+              <div className="composer-hint">
+                <span>Enter 发送 · Shift+Enter 换行</span>
+                <span>{provider ? provider.model || provider.name : '未选择模型'}</span>
+              </div>
             </div>
-          </>
+          </div>
         )}
 
         {page === 'settings' && (
-          <div className="page">
-            <h2>设置</h2>
-            <div className="card">
-              <div className="row">
-                <label>.env 路径</label>
-                <input value={settings.envPath} onChange={(e) => setSettings({ ...settings, envPath: e.target.value })} />
-                <button onClick={() => void loadEnv()}>从 .env 加载</button>
-                <button disabled={testing} onClick={() => void testConnection()}>
-                  {testing ? '测试中…' : '测试连接'}
-                </button>
+          <div className="page-wrap">
+            <div className="page">
+              <div className="page-head">
+                <h2>设置</h2>
+                <p>连接、模型与知识库的默认配置</p>
               </div>
-              <div className="hint">密钥只保存在本机 localStorage，不会写进代码库。</div>
-              {testResult && <div className={testResult.startsWith('连接成功') ? 'hint' : 'error'}>{testResult}</div>}
-            </div>
-            {settings.providers.map((p) => (
-              <div className="card" key={p.id}>
-                <div className="row"><label>名称</label><input value={p.name} onChange={(e) => {
-                  setSettings({ ...settings, providers: settings.providers.map((x) => x.id === p.id ? { ...x, name: e.target.value } : x) })
-                }} /></div>
-                <div className="row">
-                  <label>协议</label>
-                  <select value={p.protocol} onChange={(e) => {
-                    setSettings({ ...settings, providers: settings.providers.map((x) => x.id === p.id ? { ...x, protocol: e.target.value as ProviderConfig['protocol'] } : x) })
-                  }}>
-                    <option value="openai-chat">OpenAI Chat Completions</option>
-                    <option value="openai-responses">OpenAI Responses</option>
-                    <option value="anthropic">Anthropic Messages</option>
-                  </select>
-                </div>
-                <div className="row"><label>Base URL</label><input value={p.baseUrl} onChange={(e) => {
-                  setSettings({ ...settings, providers: settings.providers.map((x) => x.id === p.id ? { ...x, baseUrl: e.target.value } : x) })
-                }} /></div>
-                <div className="row"><label>API Key</label><input type="password" value={p.apiKey} onChange={(e) => {
-                  setSettings({ ...settings, providers: settings.providers.map((x) => x.id === p.id ? { ...x, apiKey: e.target.value } : x) })
-                }} /></div>
-                <div className="row"><label>模型</label><input value={p.model} onChange={(e) => {
-                  setSettings({ ...settings, providers: settings.providers.map((x) => x.id === p.id ? { ...x, model: e.target.value } : x) })
-                }} /></div>
-                <button onClick={() => setSettings({ ...settings, providers: settings.providers.filter((x) => x.id !== p.id) })}>删除</button>
-              </div>
-            ))}
-            <button onClick={() => {
-              const id = uid()
-              setSettings({
-                ...settings,
-                providers: [...settings.providers, {
-                  id, name: '新供应商', protocol: 'openai-chat', baseUrl: '', apiKey: '',
-                  models: [], model: '',
-                }],
-                activeId: id,
-              })
-            }}>+ 添加供应商</button>
-            <div className="card">
-              <h3>系统提示词</h3>
-              <textarea style={{ width: '100%', height: 100 }} value={settings.systemPrompt}
-                onChange={(e) => setSettings({ ...settings, systemPrompt: e.target.value })} />
-              <div className="row">
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={settings.enableMemory}
-                    onChange={(e) => setSettings({ ...settings, enableMemory: e.target.checked })}
-                  />
-                  对话后自动整理长期记忆
-                </label>
-              </div>
-            </div>
-            <div className="card">
-              <h3>嵌入（bge-m3）</h3>
-              <div className="row"><label>Base URL</label><input value={settings.embedding.baseUrl} onChange={(e) =>
-                setSettings({ ...settings, embedding: { ...settings.embedding, baseUrl: e.target.value } })} /></div>
-              <div className="row"><label>API Key</label><input type="password" value={settings.embedding.apiKey} onChange={(e) =>
-                setSettings({ ...settings, embedding: { ...settings.embedding, apiKey: e.target.value } })} /></div>
-              <div className="row"><label>模型</label><input value={settings.embedding.model} onChange={(e) =>
-                setSettings({ ...settings, embedding: { ...settings.embedding, model: e.target.value } })} /></div>
-            </div>
-            <div className="card">
-              <h3>供应商原生服务端工具</h3>
-              <div className="hint">逗号分隔，例如 deepseek_web_search, deepseek_read_url。必须直连官方 API endpoint。</div>
-              <input
-                style={{ width: '100%' }}
-                value={settings.providerTools.join(', ')}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    providerTools: e.target.value.split(',').map((s) => s.trim()).filter(Boolean),
-                  })
+
+              <Section
+                title="连接"
+                desc="从 .env 读取供应商、嵌入与 MinerU 配置"
+                actions={
+                  <>
+                    <button className="btn" onClick={() => void loadEnv()}>
+                      从 .env 加载
+                    </button>
+                    <button className="btn primary" disabled={testing} onClick={() => void testConnection()}>
+                      {testing ? '测试中…' : '测试连接'}
+                    </button>
+                  </>
                 }
-              />
+              >
+                <Field label=".env 路径" hint="密钥只保存在本机，不会写进代码库。">
+                  <input
+                    value={settings.envPath}
+                    onChange={(e) => setSettings({ ...settings, envPath: e.target.value })}
+                  />
+                </Field>
+                {testResult && (
+                  <div className={`test-result${/成功|已从/.test(testResult) ? ' ok' : ' danger'}`}>
+                    {testResult}
+                  </div>
+                )}
+              </Section>
+
+              <Section
+                title="供应商"
+                desc="OpenAI Chat Completions / Responses / Anthropic Messages"
+                actions={
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      const id = uid()
+                      setSettings({
+                        ...settings,
+                        providers: [
+                          ...settings.providers,
+                          {
+                            id,
+                            name: '新供应商',
+                            protocol: 'openai-chat',
+                            baseUrl: '',
+                            apiKey: '',
+                            models: [],
+                            model: '',
+                          },
+                        ],
+                        activeId: id,
+                      })
+                    }}
+                  >
+                    <Icon name="plus" size={15} /> 添加
+                  </button>
+                }
+              >
+                {settings.providers.length === 0 && (
+                  <div className="empty-inline">还没有供应商，先从 .env 加载或手动添加。</div>
+                )}
+                {settings.providers.map((p) => (
+                  <div className="provider-card" key={p.id}>
+                    <div className="provider-head">
+                      <span className={`dot${p.id === settings.activeId ? ' on' : ''}`} />
+                      <input
+                        className="provider-name"
+                        value={p.name}
+                        onChange={(e) => patchProvider(p.id, { name: e.target.value })}
+                      />
+                      <select
+                        value={p.protocol}
+                        onChange={(e) => patchProvider(p.id, { protocol: e.target.value as ProviderConfig['protocol'] })}
+                      >
+                        <option value="openai-chat">Chat Completions</option>
+                        <option value="openai-responses">Responses</option>
+                        <option value="anthropic">Anthropic</option>
+                      </select>
+                      <button
+                        className="icon-btn danger"
+                        aria-label="删除供应商"
+                        onClick={() =>
+                          setSettings({
+                            ...settings,
+                            providers: settings.providers.filter((x) => x.id !== p.id),
+                          })
+                        }
+                      >
+                        <Icon name="trash" size={15} />
+                      </button>
+                    </div>
+                    <div className="provider-grid">
+                      <Field label="Base URL">
+                        <input value={p.baseUrl} onChange={(e) => patchProvider(p.id, { baseUrl: e.target.value })} />
+                      </Field>
+                      <Field label="模型 ID">
+                        <input value={p.model} onChange={(e) => patchProvider(p.id, { model: e.target.value })} />
+                      </Field>
+                      <Field label="API Key">
+                        <input
+                          type="password"
+                          value={p.apiKey}
+                          onChange={(e) => patchProvider(p.id, { apiKey: e.target.value })}
+                        />
+                      </Field>
+                    </div>
+                  </div>
+                ))}
+              </Section>
+
+              <Section title="对话" desc="系统提示词与记忆行为">
+                <Field label="系统提示词">
+                  <textarea
+                    rows={4}
+                    value={settings.systemPrompt}
+                    onChange={(e) => setSettings({ ...settings, systemPrompt: e.target.value })}
+                    placeholder="例如：回答简洁，先给结论。"
+                  />
+                </Field>
+                <div className="switch-row">
+                  <div>
+                    <div className="switch-title">对话后自动整理长期记忆</div>
+                    <div className="field-hint">后台运行 Gatekeeper → Extract → Smart Add。</div>
+                  </div>
+                  <button
+                    className={`switch${settings.enableMemory ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={settings.enableMemory}
+                    onClick={() => setSettings({ ...settings, enableMemory: !settings.enableMemory })}
+                  >
+                    <span />
+                  </button>
+                </div>
+              </Section>
+
+              <Section title="嵌入" desc="bge-m3，OpenAI 兼容 /embeddings">
+                <div className="provider-grid">
+                  <Field label="Base URL">
+                    <input
+                      value={settings.embedding.baseUrl}
+                      onChange={(e) =>
+                        setSettings({ ...settings, embedding: { ...settings.embedding, baseUrl: e.target.value } })
+                      }
+                    />
+                  </Field>
+                  <Field label="模型">
+                    <input
+                      value={settings.embedding.model}
+                      onChange={(e) =>
+                        setSettings({ ...settings, embedding: { ...settings.embedding, model: e.target.value } })
+                      }
+                    />
+                  </Field>
+                  <Field label="API Key">
+                    <input
+                      type="password"
+                      value={settings.embedding.apiKey}
+                      onChange={(e) =>
+                        setSettings({ ...settings, embedding: { ...settings.embedding, apiKey: e.target.value } })
+                      }
+                    />
+                  </Field>
+                </div>
+              </Section>
+
+              <Section title="供应商原生工具" desc="必须直连官方 API endpoint">
+                <Field label="工具类型" hint="逗号分隔，例如 deepseek_web_search, deepseek_read_url">
+                  <input
+                    value={settings.providerTools.join(', ')}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        providerTools: e.target.value
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                  />
+                </Field>
+              </Section>
+
+              <Section title="MinerU" desc="知识库解析服务地址">
+                <Field label="服务地址">
+                  <input
+                    value={settings.mineruBaseUrl}
+                    onChange={(e) => setSettings({ ...settings, mineruBaseUrl: e.target.value })}
+                  />
+                </Field>
+              </Section>
             </div>
-            <div className="card">
-              <h3>MinerU 服务地址</h3>
-              <input
-                style={{ width: '100%' }}
-                value={settings.mineruBaseUrl}
-                onChange={(e) => setSettings({ ...settings, mineruBaseUrl: e.target.value })}
-              />
-            </div>
-            {error && <div className="error">{error}</div>}
           </div>
         )}
 
         {page === 'mcp' && (
-          <div className="page">
-            <h2>MCP 服务</h2>
-            <button onClick={() => void refreshAll()}>刷新工具</button>
-            <button onClick={() => void registerMineru()}>一键注册 MinerU MCP</button>
-            <div className="hint">会注册 gradio（HTTP）与 upload_file_to_gradio（STDIO，需要 uvx）两个服务。</div>
-            <div className="card">
-              <h3>已注册工具（{tools.length}）</h3>
-              {tools.map((t) => <span className="tool-chip" key={t.name}>{t.name}</span>)}
-            </div>
-            {servers.map((s) => (
-              <div className="card" key={s.id}>
-                <div className="row">
-                  <input type="checkbox" checked={s.enabled} onChange={(e) => {
-                    void api.saveServer({ ...s, enabled: e.target.checked }).then(refreshAll)
-                  }} />
-                  <strong>{s.name}</strong>
-                  <span className="hint">{s.id}</span>
-                  <button onClick={() => void api.removeServer(s.id).then(refreshAll)}>删除</button>
-                </div>
-                <pre>{JSON.stringify(maskTransport(s.transport), null, 2)}</pre>
+          <div className="page-wrap">
+            <div className="page">
+              <div className="page-head">
+                <h2>MCP 服务</h2>
+                <p>Streamable HTTP 与 STDIO，工具名自动按服务命名空间隔离</p>
               </div>
-            ))}
-            <div className="card">
-              <h3>添加 MCP 服务</h3>
-              <AddMcpForm onAdded={refreshAll} />
+
+              <Section
+                title={`工具 · ${tools.length}`}
+                desc="已从所有启用的服务加载"
+                actions={
+                  <>
+                    <button className="btn" onClick={() => void refreshAll()}>
+                      <Icon name="refresh" size={15} /> 刷新
+                    </button>
+                    <button className="btn primary" onClick={() => void registerMineru()}>
+                      <Icon name="spark" size={15} /> 注册 MinerU
+                    </button>
+                  </>
+                }
+              >
+                {tools.length === 0 ? (
+                  <div className="empty-inline">还没有可用工具。注册 MinerU 或手动添加服务后刷新。</div>
+                ) : (
+                  <div className="tool-cloud">
+                    {tools.map((t) => (
+                      <span className="tool-chip" key={t.name} title={t.description}>
+                        <Icon name="tool" size={13} />
+                        {t.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="field-hint">
+                  一键注册会同时创建 gradio（HTTP）与 upload_file_to_gradio（STDIO，需要 uvx）两个服务。
+                </div>
+              </Section>
+
+              {servers.map((s) => (
+                <section className="section server-card" key={s.id}>
+                  <div className="server-head">
+                    <span className={`dot${s.enabled ? ' on' : ''}`} />
+                    <div className="server-title">
+                      <strong>{s.name}</strong>
+                      <span>{s.id}</span>
+                    </div>
+                    <span className="badge">{s.transport.type === 'http' ? 'HTTP' : 'STDIO'}</span>
+                    <button
+                      className={`switch small${s.enabled ? ' on' : ''}`}
+                      role="switch"
+                      aria-checked={s.enabled}
+                      onClick={() => void api.saveServer({ ...s, enabled: !s.enabled }).then(refreshAll)}
+                    >
+                      <span />
+                    </button>
+                    <button
+                      className="icon-btn danger"
+                      aria-label="删除服务"
+                      onClick={() => void api.removeServer(s.id).then(refreshAll)}
+                    >
+                      <Icon name="trash" size={15} />
+                    </button>
+                  </div>
+                  <details className="server-details">
+                    <summary>传输配置</summary>
+                    <pre>{JSON.stringify(maskTransport(s.transport), null, 2)}</pre>
+                  </details>
+                </section>
+              ))}
+
+              <Section title="添加 MCP 服务" desc="HTTP 端点或本地 STDIO 命令">
+                <AddMcpForm onAdded={refreshAll} />
+              </Section>
             </div>
-            {error && <div className="error">{error}</div>}
           </div>
         )}
 
         {page === 'kb' && (
-          <div className="page">
-            <h2>知识库</h2>
-            <div className="card">
-              <div className="row">
-                <input id="kb-name" placeholder="知识库名称" />
-                <button onClick={async () => {
-                  const el = document.getElementById('kb-name') as HTMLInputElement | null
-                  if (!el?.value.trim()) return
-                  await api.createBase(el.value.trim(), settings.embedding.model)
-                  el.value = ''
-                  await refreshAll()
-                }}>创建</button>
+          <div className="page-wrap">
+            <div className="page">
+              <div className="page-head">
+                <h2>知识库</h2>
+                <p>全局多库，会话可绑定其中一个</p>
               </div>
-            </div>
-            {bases.map((b) => (
-              <div className="card" key={b.id}>
-                <div className="row">
-                  <strong>{b.name}</strong> <span className="hint">{b.embeddingModel}</span>
+
+              <Section title="全部知识库" desc={`${bases.length} 个库`}>
+                <div className="inline-form">
+                  <input id="kb-name" placeholder="知识库名称" />
                   <button
+                    className="btn primary"
                     onClick={async () => {
-                      if (!confirm(`删除知识库「${b.name}」及其全部分块？`)) return
-                      await api.deleteBase(b.id)
-                      if (activeBase === b.id) setActiveBase(0)
+                      const el = document.getElementById('kb-name') as HTMLInputElement | null
+                      if (!el?.value.trim()) return
+                      await api.createBase(el.value.trim(), settings.embedding.model)
+                      el.value = ''
                       await refreshAll()
                     }}
                   >
-                    删除
+                    <Icon name="plus" size={15} /> 创建
                   </button>
                 </div>
-              </div>
-            ))}
-            <div className="card">
-              <h3>导入文档</h3>
-              <input type="file" id="kb-file" />
-              <div className="row">
-                <button onClick={() => {
-                  const el = document.getElementById('kb-file') as HTMLInputElement | null
-                  const file = el?.files?.[0]
-                  if (file) void addDocument(file, false)
-                }}>文本 / Markdown 导入</button>
-                <button onClick={() => {
-                  const el = document.getElementById('kb-file') as HTMLInputElement | null
-                  const file = el?.files?.[0]
-                  if (file) void addDocument(file, true)
-                }}>用 MinerU 解析导入</button>
-              </div>
-            </div>
-            <div className="card">
-              <h3>检索</h3>
-              <div className="row">
-                <input value={kbSearch} onChange={(e) => setKbSearch(e.target.value)} placeholder="查询" />
-                <button onClick={() => void runKbSearch()}>搜索</button>
-              </div>
-              {kbHits.map((h, i) => (
-                <div className="card" key={i}>
-                  <span className="hint">{h.filename} · {h.score.toFixed(3)}</span>
-                  <div>{h.text.slice(0, 500)}</div>
+                {bases.map((b) => (
+                  <div className="kb-base" key={b.id}>
+                    <div className="kb-icon">
+                      <Icon name="library" size={18} />
+                    </div>
+                    <div className="kb-meta">
+                      <strong>{b.name}</strong>
+                      <span>{b.embeddingModel || '未指定嵌入模型'}</span>
+                    </div>
+                    <span className={`badge${activeBase === b.id ? ' accent' : ''}`}>
+                      {activeBase === b.id ? '已绑定' : '未绑定'}
+                    </span>
+                    <button
+                      className="icon-btn danger"
+                      aria-label="删除知识库"
+                      onClick={async () => {
+                        if (!confirm(`删除知识库「${b.name}」及其全部分块？`)) return
+                        await api.deleteBase(b.id)
+                        if (activeBase === b.id) setActiveBase(0)
+                        await refreshAll()
+                      }}
+                    >
+                      <Icon name="trash" size={15} />
+                    </button>
+                  </div>
+                ))}
+                {bases.length === 0 && <div className="empty-inline">还没有知识库，先创建一个。</div>}
+              </Section>
+
+              <Section title="导入文档" desc="文本直接切块；PDF 与扫描件交给 MinerU">
+                <div className="import-row">
+                  <label
+                    className="dropzone"
+                    htmlFor="kb-file"
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.preventDefault()
+                      const file = e.dataTransfer.files?.[0]
+                      if (file) setPendingFile(file)
+                    }}
+                  >
+                    <span className="dropzone-icon">
+                      <Icon name="upload" size={18} />
+                    </span>
+                    <span className="dropzone-text">
+                      <strong>{pendingFile ? pendingFile.name : '选择或拖入文件'}</strong>
+                      <em>{pendingFile ? '已就绪，选择解析方式' : 'PDF / Markdown / 文本'}</em>
+                    </span>
+                    <input
+                      type="file"
+                      id="kb-file"
+                      onChange={(e) => setPendingFile(e.target.files?.[0] ?? null)}
+                    />
+                  </label>
+                  <div className="import-actions">
+                    <button className="btn" disabled={!pendingFile} onClick={() => pendingFile && void addDocument(pendingFile, false)}>
+                      <Icon name="upload" size={15} /> 文本 / Markdown
+                    </button>
+                    <button className="btn" disabled={!pendingFile} onClick={() => pendingFile && void addDocument(pendingFile, true)}>
+                      <Icon name="spark" size={15} /> 用 MinerU 解析
+                    </button>
+                  </div>
                 </div>
-              ))}
+              </Section>
+
+              <Section title="检索" desc="余弦相似度前 5 条">
+                <div className="inline-form">
+                  <input
+                    value={kbSearch}
+                    onChange={(e) => setKbSearch(e.target.value)}
+                    placeholder="输入查询"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void runKbSearch()
+                    }}
+                  />
+                  <button className="btn" onClick={() => void runKbSearch()}>
+                    <Icon name="search" size={15} /> 搜索
+                  </button>
+                </div>
+                {kbHits.map((h, i) => (
+                  <div className="hit" key={i}>
+                    <div className="hit-head">
+                      <span>{h.filename}</span>
+                      <span className="badge accent">{h.score.toFixed(3)}</span>
+                    </div>
+                    <p>{h.text.slice(0, 500)}</p>
+                  </div>
+                ))}
+              </Section>
             </div>
-            {error && <div className="error">{error}</div>}
           </div>
         )}
 
         {page === 'memory' && (
-          <div className="page">
-            <h2>长期记忆</h2>
-            <button onClick={() => void refreshAll()}>刷新</button>
-            <div className="card">
-              <h3>手动添加</h3>
-              <div className="row">
-                <select id="mem-type" defaultValue="identity">
-                  {MEMORY_TYPES.map((t) => (
-                    <option key={t} value={t}>{t}</option>
-                  ))}
-                </select>
-                <input id="mem-content" placeholder="记忆内容" style={{ flex: 1 }} />
-                <button
-                  onClick={async () => {
-                    const type = (document.getElementById('mem-type') as HTMLSelectElement | null)?.value as
-                      | MemoryType
-                      | undefined
-                    const content = (document.getElementById('mem-content') as HTMLInputElement | null)?.value.trim()
-                    if (!type || !content) return
-                    const entry: MemoryEntry = {
-                      id: `mem_${Date.now()}`,
-                      type,
-                      content,
-                      source: 'manual',
-                      scope: 'global',
-                      status: 'active',
-                      createdAt: Date.now(),
-                    }
-                    await api.saveMemory(entry as unknown as Record<string, unknown>)
-                    const el = document.getElementById('mem-content') as HTMLInputElement | null
-                    if (el) el.value = ''
-                    await refreshAll()
-                  }}
-                >
-                  添加
-                </button>
+          <div className="page-wrap">
+            <div className="page">
+              <div className="page-head">
+                <h2>长期记忆</h2>
+                <p>identity · workflow · voice · instruction</p>
               </div>
-            </div>
-            {memories.map((m) => (
-              <div className="card" key={String(m.id)}>
-                <div className="row">
-                  <span className="hint">{String(m.type)} · {String(m.scope)} · {String(m.status)}</span>
+
+              <Section title="手动添加" desc="稳定的用户事实与偏好">
+                <div className="inline-form">
+                  <select id="mem-type" defaultValue="identity">
+                    {MEMORY_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {MEMORY_LABEL[t] ?? t}
+                      </option>
+                    ))}
+                  </select>
+                  <input id="mem-content" placeholder="记忆内容" />
                   <button
+                    className="btn primary"
                     onClick={async () => {
-                      await api.deleteMemory(String(m.id))
+                      const type = (document.getElementById('mem-type') as HTMLSelectElement | null)?.value as
+                        | MemoryType
+                        | undefined
+                      const content = (document.getElementById('mem-content') as HTMLInputElement | null)?.value.trim()
+                      if (!type || !content) return
+                      const entry: MemoryEntry = {
+                        id: `mem_${Date.now()}`,
+                        type,
+                        content,
+                        source: 'manual',
+                        scope: 'global',
+                        status: 'active',
+                        createdAt: Date.now(),
+                      }
+                      await api.saveMemory(entry as unknown as Record<string, unknown>)
+                      const el = document.getElementById('mem-content') as HTMLInputElement | null
+                      if (el) el.value = ''
                       await refreshAll()
                     }}
                   >
-                    删除
+                    <Icon name="plus" size={15} /> 添加
                   </button>
                 </div>
-                <div>{String(m.content)}</div>
-              </div>
-            ))}
+              </Section>
+
+              <Section
+                title={`记忆 · ${memories.length}`}
+                desc="自动注入到每次对话的系统提示词"
+                actions={
+                  <button className="btn" onClick={() => void refreshAll()}>
+                    <Icon name="refresh" size={15} /> 刷新
+                  </button>
+                }
+              >
+                {memories.length === 0 && <div className="empty-inline">还没有记忆。</div>}
+                <div className="memory-list">
+                  {memories.map((m) => (
+                    <div className="memory-item" key={String(m.id)}>
+                      <span className={`badge mem-${String(m.type)}`}>
+                        {MEMORY_LABEL[String(m.type)] ?? String(m.type)}
+                      </span>
+                      <p>{String(m.content)}</p>
+                      <button
+                        className="icon-btn danger"
+                        aria-label="删除记忆"
+                        onClick={async () => {
+                          await api.deleteMemory(String(m.id))
+                          await refreshAll()
+                        }}
+                      >
+                        <Icon name="trash" size={15} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </Section>
+            </div>
           </div>
         )}
       </main>
     </div>
+  )
+}
+
+function MessageRow({
+  message,
+  streaming,
+  copied,
+  onCopy,
+}: {
+  message: Message
+  streaming: boolean
+  copied: boolean
+  onCopy: () => void
+}) {
+  const isUser = message.role === 'user'
+  const isTool = message.role === 'tool'
+  const label = isUser ? '你' : isTool ? '工具' : 'BeSides'
+  return (
+    <article className={`msg ${message.role}`}>
+      <div className={`avatar${isUser ? ' user' : ''}`}>
+        {isUser ? '你' : isTool ? <Icon name="tool" size={15} /> : 'B'}
+      </div>
+      <div className="msg-main">
+        <div className="msg-meta">
+          <span className="msg-label">{label}</span>
+          {message.createdAt > 0 && <time>{formatTime(message.createdAt)}</time>}
+          {!streaming && !isTool && (
+            <button className="msg-copy" onClick={onCopy} aria-label="复制">
+              <Icon name={copied ? 'check' : 'copy'} size={13} />
+              {copied ? '已复制' : '复制'}
+            </button>
+          )}
+          {streaming && <span className="typing" />}
+        </div>
+        <div className="msg-body">
+          {message.parts.map((p, i) => {
+            if (p.type === 'text') {
+              if (!p.text) return null
+              return <RichText key={i} text={p.text} />
+            }
+            if (p.type === 'tool_call') {
+              return (
+                <div className="tool-call" key={i}>
+                  <Icon name="plug" size={14} />
+                  <span>
+                    调用 <b>{p.name}</b>
+                  </span>
+                </div>
+              )
+            }
+            return (
+              <details className="tool-result" key={i}>
+                <summary>工具结果</summary>
+                <pre>{p.content}</pre>
+              </details>
+            )
+          })}
+        </div>
+      </div>
+    </article>
   )
 }
 
@@ -1003,25 +1826,40 @@ function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void }) {
   }
 
   return (
-    <>
-      <div className="row"><label>ID</label><input value={id} onChange={(e) => setId(e.target.value)} /></div>
-      <div className="row"><label>名称</label><input value={name} onChange={(e) => setName(e.target.value)} /></div>
-      <div className="row">
-        <label>类型</label>
-        <select value={kind} onChange={(e) => setKind(e.target.value as 'http' | 'stdio')}>
-          <option value="http">HTTP / SSE</option>
-          <option value="stdio">STDIO</option>
-        </select>
+    <div className="mcp-form">
+      <div className="provider-grid">
+        <Field label="ID">
+          <input value={id} onChange={(e) => setId(e.target.value)} placeholder="my-server" />
+        </Field>
+        <Field label="名称">
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="显示名称" />
+        </Field>
+        <Field label="类型">
+          <select value={kind} onChange={(e) => setKind(e.target.value as 'http' | 'stdio')}>
+            <option value="http">HTTP / SSE</option>
+            <option value="stdio">STDIO</option>
+          </select>
+        </Field>
       </div>
       {kind === 'http' ? (
-        <div className="row"><label>URL</label><input value={url} onChange={(e) => setUrl(e.target.value)} /></div>
+        <Field label="URL">
+          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://host/mcp" />
+        </Field>
       ) : (
-        <>
-          <div className="row"><label>命令</label><input value={command} onChange={(e) => setCommand(e.target.value)} /></div>
-          <div className="row"><label>参数</label><input value={args} onChange={(e) => setArgs(e.target.value)} /></div>
-        </>
+        <div className="provider-grid">
+          <Field label="命令">
+            <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="uvx" />
+          </Field>
+          <Field label="参数">
+            <input value={args} onChange={(e) => setArgs(e.target.value)} placeholder="--from pkg tool" />
+          </Field>
+        </div>
       )}
-      <button className="primary" onClick={() => void submit()}>添加</button>
-    </>
+      <div className="form-actions">
+        <button className="btn primary" onClick={() => void submit()}>
+          <Icon name="plus" size={15} /> 添加服务
+        </button>
+      </div>
+    </div>
   )
 }

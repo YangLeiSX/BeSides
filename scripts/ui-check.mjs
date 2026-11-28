@@ -1,0 +1,174 @@
+/**
+ * Deterministic visual check for the Web UI.
+ *
+ *   npm run dev            (in another terminal)
+ *   npm run ui:check
+ *
+ * Seeds a demo conversation, servers, KB and memories into localStorage, then
+ * screenshots the main pages in dark, light and narrow layouts. Requires a local
+ * Edge/Chrome install; override with BESIDES_BROWSER=chrome. Screenshots go to
+ * %TEMP%/besides-ui-shots (override with BESIDES_SHOTS_DIR).
+ */
+import { chromium } from 'playwright-core'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
+const out = process.env.BESIDES_SHOTS_DIR ?? join(tmpdir(), 'besides-ui-shots')
+mkdirSync(out, { recursive: true })
+
+const browser = await chromium.launch({ channel: process.env.BESIDES_BROWSER ?? 'msedge', headless: true })
+const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark' })
+
+await context.addInitScript(() => {
+  const now = Date.now()
+  const messages = [
+    {
+      id: 'u1',
+      role: 'user',
+      parts: [{ type: 'text', text: '帮我总结今天的设计评审，并列出待办。' }],
+      createdAt: now - 600000,
+    },
+    {
+      id: 'a1',
+      role: 'assistant',
+      parts: [
+        {
+          type: 'text',
+          text:
+            '**结论**：新的导航结构通过评审，侧边栏保留 268px，移动端折叠为图标栏。\n\n' +
+            '需要跟进的三件事：\n\n' +
+            '- 统一页面标题的字号与间距\n' +
+            '- 输入框聚焦时补一圈柔和的光晕\n' +
+            '- 把知识库绑定状态放进对话头部\n\n' +
+            '```ts\nconst layout = { sidebar: 268, thread: 800 }\nconst gutter = layout.sidebar > 240 ? 24 : 14\nconsole.log(`gutter: ${gutter}px`)\n```',
+        },
+      ],
+      createdAt: now - 590000,
+    },
+    {
+      id: 'a2',
+      role: 'assistant',
+      parts: [
+        { type: 'text', text: '' },
+        { type: 'tool_call', id: 'call_1', name: 'query_knowledge_base', args: { query: '导航规范' } },
+      ],
+      createdAt: now - 580000,
+    },
+    {
+      id: 't1',
+      role: 'tool',
+      parts: [
+        {
+          type: 'tool_result',
+          id: 'call_1',
+          name: 'query_knowledge_base',
+          content: '{"hits":[{"filename":"设计规范.md","score":0.82}]}',
+          isError: false,
+        },
+      ],
+      createdAt: now - 575000,
+    },
+  ]
+  const db = {
+    conversations: [{ id: 'demo', title: '设计评审记录', createdAt: now - 600000, updatedAt: now - 500000 }],
+    conversationJson: { demo: JSON.stringify(messages) },
+    servers: [
+      {
+        id: 'mineru-gradio',
+        name: 'MinerU Gradio',
+        enabled: true,
+        transport: { type: 'http', url: 'http://127.0.0.1:7860/gradio_api/mcp/', headers: {} },
+      },
+      {
+        id: 'mineru-upload',
+        name: 'MinerU Upload',
+        enabled: true,
+        transport: {
+          type: 'stdio',
+          command: 'uvx',
+          args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', 'http://127.0.0.1:7860/', 'C:\\uploads'],
+          env: {},
+        },
+      },
+    ],
+    bases: [{ id: 1, name: '产品文档', embeddingModel: 'bge-m3', createdAt: now }],
+    chunks: [],
+    memories: [
+      {
+        id: 'm1',
+        type: 'identity',
+        content: '用户是前端工程师，偏好中文回答',
+        source: 'manual',
+        scope: 'global',
+        status: 'active',
+        createdAt: now,
+      },
+      {
+        id: 'm2',
+        type: 'workflow',
+        content: '评审结论先给结论，再列风险与待办',
+        source: 'extracted',
+        scope: 'global',
+        status: 'active',
+        createdAt: now - 1000,
+      },
+    ],
+  }
+  localStorage.setItem('besides.browserdb.v1', JSON.stringify(db))
+  if (!localStorage.getItem('besides.theme.v1')) localStorage.setItem('besides.theme.v1', 'dark')
+})
+
+const page = await context.newPage()
+const errors = []
+page.on('console', (m) => {
+  if (m.type() === 'error') errors.push(m.text())
+})
+page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message))
+
+const shot = async (name) => {
+  await page.screenshot({ path: join(out, `${name}.png`) })
+}
+
+await page.goto('http://localhost:5173', { waitUntil: 'networkidle' })
+await page.waitForSelector('.chat')
+await page.waitForTimeout(700)
+await page.locator('.conv-item').first().click()
+await page.waitForTimeout(500)
+await shot('01-chat-dark')
+
+const nav = page.locator('.nav-item')
+await nav.nth(1).click()
+await page.waitForTimeout(300)
+await shot('02-settings-dark')
+await nav.nth(2).click()
+await page.waitForTimeout(300)
+await shot('03-mcp-dark')
+await nav.nth(3).click()
+await page.waitForTimeout(300)
+await shot('04-kb-dark')
+await nav.nth(4).click()
+await page.waitForTimeout(300)
+await shot('05-memory-dark')
+
+await page.evaluate(() => localStorage.setItem('besides.theme.v1', 'light'))
+await page.reload({ waitUntil: 'networkidle' })
+await page.waitForTimeout(700)
+await page.locator('.conv-item').first().click()
+await page.waitForTimeout(500)
+await shot('06-chat-light')
+await page.locator('.nav-item').nth(1).click()
+await page.waitForTimeout(300)
+await shot('07-settings-light')
+
+await page.locator('.nav-item').nth(0).click()
+await page.setViewportSize({ width: 760, height: 800 })
+await page.waitForTimeout(400)
+await shot('08-narrow-light')
+await page.setViewportSize({ width: 420, height: 800 })
+await page.waitForTimeout(400)
+await shot('09-phone-light')
+
+console.log(`shots: ${out}`)
+console.log('errors:', errors.length ? JSON.stringify(errors.slice(0, 10), null, 2) : 'none')
+await browser.close()
