@@ -1507,6 +1507,38 @@ select {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+}
+
+.provider-endpoint {
+  grid-template-columns: 2fr 1fr;
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 2px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.model-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.4fr) 0.7fr 0.7fr 0.8fr auto auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.model-row-hint {
+  grid-column: 1 / -1;
+}
+
+.model-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .provider-name {
@@ -2210,6 +2242,26 @@ select {
 
   .import-actions {
     justify-content: flex-start;
+  }
+}
+
+@media (max-width: 1100px) {
+  .model-row {
+    grid-template-columns: 1.4fr 0.7fr 0.7fr 0.8fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .model-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .model-row > .field:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .model-detect {
+    justify-self: start;
   }
 }
 

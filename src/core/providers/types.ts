@@ -8,7 +8,6 @@ export interface ProviderConfig {
   protocol: Protocol
   baseUrl: string
   apiKey: string
-  models: string[]
   contextWindow?: number
   maxOutputTokens?: number
   supportsReasoning?: boolean

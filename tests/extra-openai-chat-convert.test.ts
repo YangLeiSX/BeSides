@@ -17,7 +17,6 @@ const cfg: ProviderConfig = {
   protocol: 'openai-chat',
   baseUrl: 'https://example.test/v1',
   apiKey: 'k',
-  models: ['m'],
 }
 
 function okResponse(): Response {

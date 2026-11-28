@@ -28,7 +28,6 @@ const cfg: ProviderConfig = {
   protocol: 'openai-responses',
   baseUrl: 'https://example.test/v1',
   apiKey: 'k',
-  models: ['m'],
 }
 const req: ChatRequest = {
   model: 'm',

@@ -17,7 +17,7 @@ const messages: ChatRequest['messages'] = [
 ]
 
 function cfg(protocol: ProviderConfig['protocol']): ProviderConfig {
-  return { id: 'p', name: 'p', protocol, baseUrl: 'https://x/v1', apiKey: 'k', models: [] }
+  return { id: 'p', name: 'p', protocol, baseUrl: 'https://x/v1', apiKey: 'k' }
 }
 
 async function bodyOf(adapter: ProviderAdapter, request: ChatRequest, protocol: ProviderConfig['protocol']) {

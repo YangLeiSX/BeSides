@@ -26,7 +26,6 @@ const cfg: ProviderConfig = {
   protocol: 'openai-chat',
   baseUrl: env.LLM_BASE_URL,
   apiKey: env.LLM_API_KEY,
-  models: [env.LLM_MODEL_ID],
 }
 
 describe.skipIf(!live)('live memory pipeline', () => {

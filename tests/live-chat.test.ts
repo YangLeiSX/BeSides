@@ -32,7 +32,6 @@ describe.skipIf(!live)('live chat against the configured endpoint', () => {
       protocol: 'openai-chat',
       baseUrl: env.LLM_BASE_URL,
       apiKey: env.LLM_API_KEY,
-      models: [env.LLM_MODEL_ID],
     }
     const req: ChatRequest = {
       model: env.LLM_MODEL_ID,

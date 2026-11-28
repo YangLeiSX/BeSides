@@ -96,6 +96,7 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Memory and conversation titles run on the optional **utility model** (`utilityProviderId` / `utilityModel`), falling back to the active chat provider only when unset. Never hardcode the chat model for background jobs.
 - Title updates must use `rename_conversation`, never `save_conversation`, so a slow title job cannot overwrite newer messages.
 - Model limits come from `src/core/model-meta.ts`: local catalog first, provider `/models` metadata when it exposes limits. Most gateways do not, so the catalog is the primary source.
+- A provider is one endpoint plus a `models` array. Never duplicate a provider just to add a model; model selection is by `activeModelId`, background work by `utilityModelId`.
 - A knowledge base's embedding model is fixed at creation. Changing it clears every chunk (old vectors are invalid); never silently mix models.
 - Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
 - KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.

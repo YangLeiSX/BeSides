@@ -12,7 +12,6 @@ const cfg: ProviderConfig = {
   protocol: 'openai-chat',
   baseUrl: 'http://x/v1',
   apiKey: 'k',
-  models: ['small'],
 }
 
 describe('conversation titles', () => {

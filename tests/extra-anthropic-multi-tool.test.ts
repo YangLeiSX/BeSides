@@ -17,7 +17,6 @@ const cfg: ProviderConfig = {
   protocol: 'anthropic',
   baseUrl: 'https://example.test',
   apiKey: 'k',
-  models: ['m'],
 }
 
 const req: ChatRequest = {

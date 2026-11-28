@@ -30,7 +30,7 @@ const req: ChatRequest = {
 }
 
 function cfg(protocol: ProviderConfig['protocol']): ProviderConfig {
-  return { id: 'p', name: 'p', protocol, baseUrl: 'https://example.test/v1', apiKey: 'k', models: ['m'] }
+  return { id: 'p', name: 'p', protocol, baseUrl: 'https://example.test/v1', apiKey: 'k' }
 }
 
 async function collect(adapter: ProviderAdapter, protocol: ProviderConfig['protocol']): Promise<StreamEvent[]> {
