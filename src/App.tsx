@@ -8,6 +8,7 @@ import {
   type McpToolInfo,
 } from './core/ipc'
 import { buildMemoryXml, type MemoryEntry } from './core/memory'
+import { runMemoryPipeline } from './core/memory-pipeline'
 import { adapters, type ProviderConfig } from './core/providers'
 import type { ChatRequest, Message, StreamEvent, ToolSchema } from './core/types'
 
@@ -22,6 +23,9 @@ interface Settings {
   systemPrompt: string
   embedding: { baseUrl: string; apiKey: string; model: string }
   envPath: string
+  mineruBaseUrl: string
+  providerTools: string[]
+  enableMemory: boolean
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -30,6 +34,9 @@ const DEFAULT_SETTINGS: Settings = {
   systemPrompt: '',
   embedding: { baseUrl: '', apiKey: '', model: 'bge-m3' },
   envPath: 'D:\\Sides\\.env',
+  mineruBaseUrl: 'http://127.0.0.1:7860/',
+  providerTools: [],
+  enableMemory: true,
 }
 
 const STORAGE_KEY = 'besides.settings.v1'
@@ -43,6 +50,14 @@ function loadSettings(): Settings {
     // ignore
   }
   return DEFAULT_SETTINGS
+}
+
+function maskTransport(transport: McpServerConfig['transport']): unknown {
+  if (transport.type === 'stdio') return transport
+  const headers = Object.fromEntries(
+    Object.entries(transport.headers ?? {}).map(([key, value]) => [key, value ? '***' : '']),
+  )
+  return { ...transport, headers }
 }
 
 function resultText(value: unknown): string {
@@ -139,6 +154,7 @@ export default function App() {
       createdAt: Date.now(),
     }
     let convo: Message[] = [...messages, userMessage]
+    const targetId = activeId || uid()
     setMessages(convo)
     setInput('')
     setBusy(true)
@@ -149,6 +165,14 @@ export default function App() {
         description: t.description,
         parameters: t.inputSchema as Record<string, unknown>,
       }))
+      for (const type of settings.providerTools) {
+        toolSchemas.push({
+          name: `provider:${type}`,
+          description: `供应商原生工具 ${type}`,
+          parameters: { type: 'object', properties: {} },
+          providerTool: { type },
+        })
+      }
       if (activeBase) {
         toolSchemas.push({
           name: 'query_knowledge_base',
@@ -184,7 +208,6 @@ export default function App() {
         const generator = adapters[provider.protocol].stream(request, provider)
         let answer = ''
         const calls: Array<{ id: string; name: string; args: unknown }> = []
-        let finished = false
         for await (const event of generator as AsyncGenerator<StreamEvent>) {
           if (event.type === 'text_delta') {
             answer += event.text
@@ -201,9 +224,6 @@ export default function App() {
             calls.push({ id: event.id, name: event.name, args: event.args })
           } else if (event.type === 'error') {
             setError(event.message)
-            finished = true
-          } else if (event.type === 'done') {
-            finished = true
           }
         }
         if (calls.length === 0) {
@@ -228,38 +248,64 @@ export default function App() {
         ]
         for (const call of calls) {
           let content = 'unknown tool'
-          if (call.name === 'query_knowledge_base') {
-            const query = String((call.args as { query?: string })?.query ?? '')
-            const vector = (await embedTexts([query], settings.embedding))[0] ?? []
-            const hits = await api.searchBase(activeBase, vector, 5)
-            content = JSON.stringify(hits)
-          } else {
-            const tool = tools.find((t) => t.name === call.name)
-            if (tool) {
-              const result = await api.callTool(tool.serverId, tool.remoteName, call.args as Record<string, unknown>)
-              content = resultText(result)
+          let isError = false
+          try {
+            if (call.name === 'query_knowledge_base') {
+              const query = String((call.args as { query?: string })?.query ?? '')
+              const vector = (await embedTexts([query], settings.embedding))[0] ?? []
+              const hits = await api.searchBase(activeBase, vector, 5)
+              content = JSON.stringify(hits)
+            } else {
+              const tool = tools.find((t) => t.name === call.name)
+              if (tool) {
+                const result = await api.callTool(tool.serverId, tool.remoteName, call.args as Record<string, unknown>)
+                content = resultText(result)
+              }
             }
+          } catch (e) {
+            isError = true
+            content = `tool error: ${String(e)}`
           }
           convo = [
             ...convo,
             {
               id: uid(),
               role: 'tool',
-              parts: [{ type: 'tool_result', id: call.id, name: call.name, content }],
+              parts: [{ type: 'tool_result', id: call.id, name: call.name, content, isError }],
               createdAt: Date.now(),
             },
           ]
         }
         setMessages(convo)
-        if (finished && calls.length === 0) break
       }
-      const id = activeId || uid()
-      if (!activeId) setActiveId(id)
-      await api.saveConversation(id, text.slice(0, 30), JSON.stringify(convo))
-      setConversations(await api.listConversations())
+      const last = convo[convo.length - 1]
+      if (last?.role === 'tool') {
+        convo = [
+          ...convo,
+          {
+            id: uid(),
+            role: 'assistant',
+            parts: [{ type: 'text', text: '已达到工具调用步数上限，停止继续调用。' }],
+            createdAt: Date.now(),
+          },
+        ]
+        setMessages(convo)
+      }
     } catch (e) {
       setError(String(e))
     } finally {
+      if (!activeId) setActiveId(targetId)
+      try {
+        await api.saveConversation(targetId, text.slice(0, 30), JSON.stringify(convo))
+        setConversations(await api.listConversations())
+      } catch (e) {
+        setError(`会话保存失败: ${String(e)}`)
+      }
+      if (settings.enableMemory) {
+        void runMemoryPipeline(convo, provider, provider.model)
+          .then(() => refreshAll())
+          .catch((e) => setError(`记忆整理失败: ${String(e)}`))
+      }
       setBusy(false)
     }
   }
@@ -285,6 +331,7 @@ export default function App() {
           apiKey: env.EMBED_API_KEY ?? s.embedding.apiKey,
           model: env.EMBED_MODEL_ID ?? s.embedding.model,
         },
+        mineruBaseUrl: env.MINERU_BASE_URL ?? s.mineruBaseUrl,
       }))
       setError('')
     } catch (e) {
@@ -313,7 +360,7 @@ export default function App() {
             resultText(uploaded),
         )
         const converted = await api.callTool(convertTool.serverId, convertTool.remoteName, { file_path: url })
-        texts = [resultText(converted)]
+        texts = chunkText(resultText(converted))
       } else {
         texts = chunkText(await file.text())
       }
@@ -335,6 +382,34 @@ export default function App() {
     }
   }
 
+  const registerMineru = async () => {
+    try {
+      const base = settings.mineruBaseUrl.replace(/\/+$/, '')
+      const dir = await api.uploadDir()
+      await api.saveServer({
+        id: 'mineru-gradio',
+        name: 'MinerU Gradio',
+        enabled: true,
+        transport: { type: 'http', url: `${base}/gradio_api/mcp/`, headers: {} },
+      })
+      await api.saveServer({
+        id: 'mineru-upload',
+        name: 'MinerU Upload',
+        enabled: true,
+        transport: {
+          type: 'stdio',
+          command: 'uvx',
+          args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', `${base}/`, dir],
+          env: {},
+        },
+      })
+      await refreshAll()
+      setError('')
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
   return (
     <div className="app">
       <aside className="sidebar">
@@ -351,9 +426,23 @@ export default function App() {
             + 新对话
           </button>
           {conversations.map((c) => (
-            <div key={c.id} className="conv-item" onClick={() => void openConversation(c.id)}>
+            <div
+              key={c.id}
+              className="conv-item"
+              onClick={() => {
+                if (!busy) void openConversation(c.id)
+              }}
+            >
               <span>{c.title || '未命名'}</span>
-              <button onClick={(e) => { e.stopPropagation(); void deleteConversation(c.id) }}>×</button>
+              <button
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void deleteConversation(c.id)
+                }}
+              >
+                ×
+              </button>
             </div>
           ))}
         </div>
@@ -457,6 +546,16 @@ export default function App() {
               <h3>系统提示词</h3>
               <textarea style={{ width: '100%', height: 100 }} value={settings.systemPrompt}
                 onChange={(e) => setSettings({ ...settings, systemPrompt: e.target.value })} />
+              <div className="row">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={settings.enableMemory}
+                    onChange={(e) => setSettings({ ...settings, enableMemory: e.target.checked })}
+                  />
+                  对话后自动整理长期记忆
+                </label>
+              </div>
             </div>
             <div className="card">
               <h3>嵌入（bge-m3）</h3>
@@ -467,6 +566,28 @@ export default function App() {
               <div className="row"><label>模型</label><input value={settings.embedding.model} onChange={(e) =>
                 setSettings({ ...settings, embedding: { ...settings.embedding, model: e.target.value } })} /></div>
             </div>
+            <div className="card">
+              <h3>供应商原生服务端工具</h3>
+              <div className="hint">逗号分隔，例如 deepseek_web_search, deepseek_read_url。必须直连官方 API endpoint。</div>
+              <input
+                style={{ width: '100%' }}
+                value={settings.providerTools.join(', ')}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    providerTools: e.target.value.split(',').map((s) => s.trim()).filter(Boolean),
+                  })
+                }
+              />
+            </div>
+            <div className="card">
+              <h3>MinerU 服务地址</h3>
+              <input
+                style={{ width: '100%' }}
+                value={settings.mineruBaseUrl}
+                onChange={(e) => setSettings({ ...settings, mineruBaseUrl: e.target.value })}
+              />
+            </div>
             {error && <div className="error">{error}</div>}
           </div>
         )}
@@ -475,6 +596,8 @@ export default function App() {
           <div className="page">
             <h2>MCP 服务</h2>
             <button onClick={() => void refreshAll()}>刷新工具</button>
+            <button onClick={() => void registerMineru()}>一键注册 MinerU MCP</button>
+            <div className="hint">会注册 gradio（HTTP）与 upload_files_to_gradio（STDIO，需要 uvx）两个服务。</div>
             <div className="card">
               <h3>已注册工具（{tools.length}）</h3>
               {tools.map((t) => <span className="tool-chip" key={t.name}>{t.name}</span>)}
@@ -489,7 +612,7 @@ export default function App() {
                   <span className="hint">{s.id}</span>
                   <button onClick={() => void api.removeServer(s.id).then(refreshAll)}>删除</button>
                 </div>
-                <pre>{JSON.stringify(s.transport, null, 2)}</pre>
+                <pre>{JSON.stringify(maskTransport(s.transport), null, 2)}</pre>
               </div>
             ))}
             <div className="card">

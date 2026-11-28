@@ -1,0 +1,70 @@
+import { describe, expect, it } from 'vitest'
+import { buildMemoryXml, type MemoryEntry } from '../src/core/memory'
+
+const entry = (over: Partial<MemoryEntry>): MemoryEntry => ({
+  id: 'm',
+  type: 'identity',
+  content: 'content',
+  source: 'manual',
+  scope: 'global',
+  status: 'active',
+  createdAt: 0,
+  ...over,
+})
+
+describe('buildMemoryXml all four types with mixed status', () => {
+  it('groups active entries in fixed type order and omits archived ones', () => {
+    const xml = buildMemoryXml([
+      entry({ id: '1', type: 'instruction', content: 'always reply in Chinese' }),
+      entry({ id: '2', type: 'voice', content: 'concise tone', status: 'archived' }),
+      entry({ id: '3', type: 'workflow', content: 'prefers TDD' }),
+      entry({ id: '4', type: 'identity', content: 'name is Alice' }),
+      entry({ id: '5', type: 'voice', content: 'uses bullets' }),
+      entry({ id: '6', type: 'instruction', content: 'old rule', status: 'archived' }),
+      entry({ id: '7', type: 'identity', content: 'archived identity', status: 'archived' }),
+    ])
+    expect(xml).toBe(
+      [
+        '<user_profile>',
+        '<user_memory type="identity">',
+        '- name is Alice',
+        '</user_memory>',
+        '<user_memory type="workflow">',
+        '- prefers TDD',
+        '</user_memory>',
+        '<user_memory type="voice">',
+        '- uses bullets',
+        '</user_memory>',
+        '<user_memory type="instruction">',
+        '- always reply in Chinese',
+        '</user_memory>',
+        '</user_profile>',
+      ].join('\n'),
+    )
+    expect(xml).not.toContain('concise tone')
+    expect(xml).not.toContain('old rule')
+    expect(xml).not.toContain('archived identity')
+  })
+
+  it('preserves insertion order within a type and skips archived entries between actives', () => {
+    const xml = buildMemoryXml([
+      entry({ id: 'a', type: 'workflow', content: 'first' }),
+      entry({ id: 'b', type: 'workflow', content: 'removed', status: 'archived' }),
+      entry({ id: 'c', type: 'workflow', content: 'second' }),
+    ])
+    expect(xml).toBe(
+      [
+        '<user_profile>',
+        '<user_memory type="workflow">',
+        '- first',
+        '- second',
+        '</user_memory>',
+        '</user_profile>',
+      ].join('\n'),
+    )
+  })
+
+  it('returns empty when every entry is archived', () => {
+    expect(buildMemoryXml([entry({ status: 'archived' }), entry({ status: 'archived' })])).toBe('')
+  })
+})

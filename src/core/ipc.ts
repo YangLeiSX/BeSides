@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { cosineSimilarity } from './kb'
 
 export interface McpServerConfig {
   id: string
@@ -31,31 +32,180 @@ export interface KnowledgeBase {
   createdAt: number
 }
 
+interface LocalDb {
+  conversations: Conversation[]
+  conversationJson: Record<string, string>
+  servers: McpServerConfig[]
+  bases: KnowledgeBase[]
+  chunks: Array<{
+    baseId: number
+    filename: string
+    chunkIndex: number
+    text: string
+    embedding: number[]
+  }>
+  memories: Array<Record<string, unknown>>
+}
+
+const DB_KEY = 'besides.browserdb.v1'
+const EMPTY_DB: LocalDb = {
+  conversations: [],
+  conversationJson: {},
+  servers: [],
+  bases: [],
+  chunks: [],
+  memories: [],
+}
+
+function readDb(): LocalDb {
+  try {
+    const raw = localStorage.getItem(DB_KEY)
+    if (raw) return { ...EMPTY_DB, ...JSON.parse(raw) }
+  } catch {
+    // ignore
+  }
+  return { ...EMPTY_DB }
+}
+
+function writeDb(db: LocalDb) {
+  localStorage.setItem(DB_KEY, JSON.stringify(db))
+}
+
+/** Browser fallback so the web UI is testable before packaging with Tauri. */
+async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  const db = readDb()
+  switch (cmd) {
+    case 'load_env':
+      // Browsers cannot read arbitrary local files. Configure providers manually in Settings.
+      return {} as T
+    case 'list_conversations':
+      return db.conversations as T
+    case 'get_conversation':
+      return (db.conversationJson[String(args.id)] ?? null) as T
+    case 'save_conversation': {
+      const id = String(args.id)
+      const now = Date.now()
+      const prev = db.conversations.find((c) => c.id === id)
+      db.conversations = [
+        { id, title: String(args.title), createdAt: prev?.createdAt ?? now, updatedAt: now },
+        ...db.conversations.filter((c) => c.id !== id),
+      ]
+      db.conversationJson[id] = String(args.json)
+      writeDb(db)
+      return undefined as T
+    }
+    case 'delete_conversation':
+      db.conversations = db.conversations.filter((c) => c.id !== String(args.id))
+      delete db.conversationJson[String(args.id)]
+      writeDb(db)
+      return undefined as T
+    case 'mcp_list_servers':
+      return db.servers as T
+    case 'mcp_save_server': {
+      const server = args.server as McpServerConfig
+      db.servers = [server, ...db.servers.filter((s) => s.id !== server.id)]
+      writeDb(db)
+      return undefined as T
+    }
+    case 'mcp_remove_server':
+      db.servers = db.servers.filter((s) => s.id !== String(args.id))
+      writeDb(db)
+      return undefined as T
+    case 'mcp_list_tools':
+      return [] as T
+    case 'mcp_call_tool':
+      throw new Error('浏览器模式下无法调用 MCP；请用 npm run tauri dev 测试')
+    case 'kb_list_bases':
+      return db.bases as T
+    case 'kb_create_base': {
+      const base: KnowledgeBase = {
+        id: Math.max(0, ...db.bases.map((b) => b.id)) + 1,
+        name: String(args.name),
+        embeddingModel: String(args.embeddingModel),
+        createdAt: Date.now(),
+      }
+      db.bases.push(base)
+      writeDb(db)
+      return base.id as T
+    }
+    case 'kb_add_document': {
+      const texts = args.texts as string[]
+      const embeddings = args.embeddings as number[][]
+      texts.forEach((text, i) => {
+        db.chunks.push({
+          baseId: Number(args.baseId),
+          filename: String(args.filename),
+          chunkIndex: i,
+          text,
+          embedding: embeddings[i] ?? [],
+        })
+      })
+      writeDb(db)
+      return texts.length as T
+    }
+    case 'kb_search': {
+      const vector = args.embedding as number[]
+      const topK = Number(args.topK)
+      const hits = db.chunks
+        .filter((c) => c.baseId === Number(args.baseId))
+        .map((c) => ({
+          text: c.text,
+          filename: c.filename,
+          chunkIndex: c.chunkIndex,
+          score: cosineSimilarity(vector, c.embedding),
+        }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, topK)
+      return hits as T
+    }
+    case 'upload_dir':
+      return '/tmp/besides-uploads' as T
+    case 'write_upload_file':
+      throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
+    case 'memory_list':
+      return db.memories as T
+    case 'memory_save': {
+      const entry = args.entry as Record<string, unknown>
+      const id = String(entry.id)
+      db.memories = [entry, ...db.memories.filter((m) => String(m.id) !== id)]
+      writeDb(db)
+      return undefined as T
+    }
+    default:
+      throw new Error(`unknown command in browser mode: ${cmd}`)
+  }
+}
+
+const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+const call = <T>(cmd: string, args?: Record<string, unknown>): Promise<T> =>
+  inTauri ? invoke<T>(cmd, args) : invokeBrowser<T>(cmd, args)
+
 export const api = {
-  loadEnv: (path: string) => invoke<Record<string, string>>('load_env', { path }),
-  listConversations: () => invoke<Conversation[]>('list_conversations'),
-  getConversation: (id: string) => invoke<string | null>('get_conversation', { id }),
+  loadEnv: (path: string) => call<Record<string, string>>('load_env', { path }),
+  listConversations: () => call<Conversation[]>('list_conversations'),
+  getConversation: (id: string) => call<string | null>('get_conversation', { id }),
   saveConversation: (id: string, title: string, json: string) =>
-    invoke<void>('save_conversation', { id, title, json }),
-  deleteConversation: (id: string) => invoke<void>('delete_conversation', { id }),
-  listServers: () => invoke<McpServerConfig[]>('mcp_list_servers'),
-  saveServer: (server: McpServerConfig) => invoke<void>('mcp_save_server', { server }),
-  removeServer: (id: string) => invoke<void>('mcp_remove_server', { id }),
-  listTools: () => invoke<McpToolInfo[]>('mcp_list_tools'),
+    call<void>('save_conversation', { id, title, json }),
+  deleteConversation: (id: string) => call<void>('delete_conversation', { id }),
+  listServers: () => call<McpServerConfig[]>('mcp_list_servers'),
+  saveServer: (server: McpServerConfig) => call<void>('mcp_save_server', { server }),
+  removeServer: (id: string) => call<void>('mcp_remove_server', { id }),
+  listTools: () => call<McpToolInfo[]>('mcp_list_tools'),
   callTool: (serverId: string, name: string, args: Record<string, unknown>) =>
-    invoke<unknown>('mcp_call_tool', { serverId, name, args }),
-  listBases: () => invoke<KnowledgeBase[]>('kb_list_bases'),
+    call<unknown>('mcp_call_tool', { serverId, name, args }),
+  listBases: () => call<KnowledgeBase[]>('kb_list_bases'),
   createBase: (name: string, embeddingModel: string) =>
-    invoke<KnowledgeBase>('kb_create_base', { name, embeddingModel }),
+    call<KnowledgeBase>('kb_create_base', { name, embeddingModel }),
   addDocument: (baseId: number, filename: string, texts: string[], embeddings: number[][]) =>
-    invoke<number>('kb_add_document', { baseId, filename, texts, embeddings }),
+    call<number>('kb_add_document', { baseId, filename, texts, embeddings }),
   searchBase: (baseId: number, embedding: number[], topK: number) =>
-    invoke<Array<{ text: string; filename: string; chunkIndex: number; score: number }>>('kb_search', {
+    call<Array<{ text: string; filename: string; chunkIndex: number; score: number }>>('kb_search', {
       baseId,
       embedding,
       topK,
     }),
-  writeUploadFile: (name: string, data: number[]) => invoke<string>('write_upload_file', { name, data }),
-  listMemories: () => invoke<Array<Record<string, unknown>>>('memory_list'),
-  saveMemory: (entry: Record<string, unknown>) => invoke<void>('memory_save', { entry }),
+  uploadDir: () => call<string>('upload_dir'),
+  writeUploadFile: (name: string, data: number[]) => call<string>('write_upload_file', { name, data }),
+  listMemories: () => call<Array<Record<string, unknown>>>('memory_list'),
+  saveMemory: (entry: Record<string, unknown>) => call<void>('memory_save', { entry }),
 }

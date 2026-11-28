@@ -10,7 +10,11 @@ use tauri::{Manager, State};
 
 #[tauri::command]
 fn load_env(path: String) -> Result<HashMap<String, String>, String> {
-    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let path = std::path::Path::new(&path);
+    if path.file_name().and_then(|n| n.to_str()) != Some(".env") {
+        return Err("only a file named .env may be loaded".to_string());
+    }
+    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut map = HashMap::new();
     for line in content.lines() {
         let line = line.trim();
@@ -62,15 +66,13 @@ fn mcp_save_server(server: ServerConfig, state: State<'_, McpState>, store: Stat
     store
         .save_server(&server.id, &server.name, server.enabled, &raw)
         .map_err(|e| e.to_string())?;
+    mcp::evict(&state, &server.id);
     if server.enabled {
         state
             .servers
             .lock()
             .map_err(|e| e.to_string())?
             .insert(server.id.clone(), server);
-    } else {
-        state.servers.lock().map_err(|e| e.to_string())?.remove(&server.id);
-        state.children.lock().map_err(|e| e.to_string())?.remove(&server.id);
     }
     Ok(())
 }
@@ -78,8 +80,7 @@ fn mcp_save_server(server: ServerConfig, state: State<'_, McpState>, store: Stat
 #[tauri::command]
 fn mcp_remove_server(id: String, state: State<'_, McpState>, store: State<'_, Store>) -> Result<(), String> {
     store.remove_server(&id).map_err(|e| e.to_string())?;
-    state.servers.lock().map_err(|e| e.to_string())?.remove(&id);
-    state.children.lock().map_err(|e| e.to_string())?.remove(&id);
+    mcp::evict(&state, &id);
     Ok(())
 }
 
@@ -119,6 +120,17 @@ fn kb_add_document(
 #[tauri::command]
 fn kb_search(base_id: i64, embedding: Vec<f32>, top_k: i64, store: State<'_, Store>) -> Result<Vec<store::SearchHit>, String> {
     store.search(base_id, &embedding, top_k).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upload_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("uploads");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -190,6 +202,7 @@ pub fn run() {
             kb_create_base,
             kb_add_document,
             kb_search,
+            upload_dir,
             write_upload_file,
             memory_list,
             memory_save

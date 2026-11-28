@@ -84,6 +84,7 @@ export const anthropicAdapter: ProviderAdapter = {
 
     const calls = new Map<number, { id: string; name: string; args: string }>()
     let emittedDone = false
+    let failed = false
     try {
       for await (const ev of sseEvents(res.body)) {
         const e = ev as {
@@ -92,7 +93,11 @@ export const anthropicAdapter: ProviderAdapter = {
           content_block?: { type?: string; id?: string; name?: string; input?: unknown }
           delta?: { type?: string; text?: string; partial_json?: string }
         }
-        if (e.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
+        if (e.type === 'error') {
+          failed = true
+          const error = (e as unknown as { error?: { message?: string } }).error
+          yield { type: 'error', message: error?.message ?? 'anthropic stream error' }
+        } else if (e.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
           calls.set(e.index ?? 0, {
             id: String(e.content_block.id ?? ''),
             name: String(e.content_block.name ?? ''),
@@ -104,7 +109,7 @@ export const anthropicAdapter: ProviderAdapter = {
           const cur = calls.get(e.index ?? 0) ?? { id: '', name: '', args: '' }
           cur.args += e.delta.partial_json ?? ''
           calls.set(e.index ?? 0, cur)
-        } else if (e.type === 'message_stop') {
+        } else if (e.type === 'message_stop' && !failed) {
           for (const c of calls.values()) {
             let args: unknown = {}
             try {
@@ -115,14 +120,16 @@ export const anthropicAdapter: ProviderAdapter = {
             yield { type: 'tool_call', id: c.id, name: c.name, args }
           }
           calls.clear()
-          emittedDone = true
-          yield { type: 'done', finishReason: 'stop' }
+          if (!emittedDone) {
+            emittedDone = true
+            yield { type: 'done', finishReason: 'stop' }
+          }
         }
       }
     } catch (e) {
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }
-    if (!emittedDone) yield { type: 'done', finishReason: 'stop' }
+    if (!emittedDone && !failed) yield { type: 'done', finishReason: 'stop' }
   },
 }

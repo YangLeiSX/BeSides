@@ -179,6 +179,13 @@ impl Store {
         if texts.is_empty() {
             return Ok(0);
         }
+        if texts.len() != embeddings.len() {
+            return Err(anyhow!(
+                "embedding count {} does not match chunk count {}",
+                embeddings.len(),
+                texts.len()
+            ));
+        }
         let conn = self.conn()?;
         let mut inserted = 0usize;
         for (i, (text, embedding)) in texts.iter().zip(embeddings.iter()).enumerate() {
@@ -235,7 +242,10 @@ impl Store {
         conn.execute(
             "INSERT INTO memories (id,type,content,source,scope,assistant_id,status,related,created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(id) DO UPDATE SET content=excluded.content, type=excluded.type, status=excluded.status",
+             ON CONFLICT(id) DO UPDATE SET
+                content=excluded.content, type=excluded.type, source=excluded.source,
+                scope=excluded.scope, assistant_id=excluded.assistant_id,
+                status=excluded.status, related=excluded.related, created_at=excluded.created_at",
             params![
                 get("id"), get("type"), get("content"), get("source"), get("scope"),
                 get("assistantId"), get("status"), related, created_at

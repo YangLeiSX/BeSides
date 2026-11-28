@@ -37,6 +37,20 @@ function convertMessages(messages: Message[]): unknown[] {
   return out
 }
 
+interface PendingCall {
+  callId: string
+  name: string
+  args: string
+}
+
+function parseArgs(raw: string): unknown {
+  try {
+    return raw ? JSON.parse(raw) : {}
+  } catch {
+    return {}
+  }
+}
+
 export const openAIResponsesAdapter: ProviderAdapter = {
   async *stream(req: ChatRequest, cfg: ProviderConfig, signal?: AbortSignal) {
     const body = {
@@ -72,34 +86,61 @@ export const openAIResponsesAdapter: ProviderAdapter = {
       return
     }
 
-    const calls = new Map<string, { name: string; args: string }>()
+    // Responses uses distinct item_id (stream key) and call_id (round-trip key).
+    const calls = new Map<string, PendingCall>()
     let emittedDone = false
+    let failed = false
+
+    function* emitCall(itemId: string, authoritativeArgs?: string, nameOverride?: string) {
+      const call = calls.get(itemId)
+      if (!call) return
+      const raw = authoritativeArgs ?? call.args
+      yield {
+        type: 'tool_call' as const,
+        id: call.callId,
+        name: nameOverride || call.name,
+        args: parseArgs(raw),
+      }
+      calls.delete(itemId)
+    }
+
     try {
       for await (const ev of sseEvents(res.body)) {
-        const e = ev as { type?: string; delta?: string; item?: Record<string, unknown>; item_id?: string; name?: string }
+        const e = ev as {
+          type?: string
+          delta?: string
+          item?: Record<string, unknown>
+          item_id?: string
+          name?: string
+          arguments?: string
+          response?: { status?: string; error?: { message?: string } }
+        }
         if (e.type === 'response.output_text.delta' && typeof e.delta === 'string') {
           yield { type: 'text_delta', text: e.delta }
         } else if (e.type === 'response.output_item.added' && e.item?.type === 'function_call') {
-          calls.set(String(e.item.call_id ?? e.item.id ?? ''), {
+          const itemId = String(e.item_id ?? e.item.id ?? e.item.call_id ?? '')
+          calls.set(itemId, {
+            callId: String(e.item.call_id ?? itemId),
             name: String(e.item.name ?? ''),
             args: String(e.item.arguments ?? ''),
           })
         } else if (e.type === 'response.function_call_arguments.delta') {
-          const key = String(e.item_id ?? '')
-          const cur = calls.get(key) ?? { name: e.name ?? '', args: '' }
-          cur.args += e.delta ?? ''
-          calls.set(key, cur)
+          const itemId = String(e.item_id ?? '')
+          const call = calls.get(itemId) ?? { callId: itemId, name: e.name ?? '', args: '' }
+          call.args += e.delta ?? ''
+          calls.set(itemId, call)
         } else if (e.type === 'response.function_call_arguments.done') {
-          const key = String(e.item_id ?? '')
-          const cur = calls.get(key) ?? { name: e.name ?? '', args: '' }
-          let args: unknown = {}
-          try {
-            args = cur.args ? JSON.parse(cur.args) : {}
-          } catch {
-            args = {}
-          }
-          yield { type: 'tool_call', id: key, name: e.name ?? cur.name, args }
-          calls.delete(key)
+          yield* emitCall(String(e.item_id ?? ''), undefined, e.name)
+        } else if (e.type === 'response.output_item.done' && e.item?.type === 'function_call') {
+          yield* emitCall(
+            String(e.item_id ?? e.item.id ?? e.item.call_id ?? ''),
+            String(e.item.arguments ?? ''),
+            String(e.item.name ?? ''),
+          )
+        } else if (e.type === 'response.failed' || e.type === 'response.incomplete') {
+          failed = true
+          const message = e.response?.error?.message ?? `generation ${e.type}`
+          yield { type: 'error', message }
         } else if (e.type === 'response.completed') {
           emittedDone = true
           yield { type: 'done', finishReason: 'stop' }
@@ -109,6 +150,6 @@ export const openAIResponsesAdapter: ProviderAdapter = {
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }
-    if (!emittedDone) yield { type: 'done', finishReason: 'stop' }
+    if (!emittedDone && !failed) yield { type: 'done', finishReason: 'stop' }
   },
 }

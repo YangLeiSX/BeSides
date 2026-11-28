@@ -1,13 +1,15 @@
 import { getFetch, joinUrl } from './http'
 
 export function chunkText(text: string, maxSize = 1200, overlap = 150): string[] {
-  if (!text) return []
+  // Operate on Unicode code points so astral characters (emoji, rare CJK) are never split.
+  const chars = Array.from(text)
+  if (chars.length === 0) return []
   const step = Math.max(1, maxSize - overlap)
   const out: string[] = []
-  for (let i = 0; i < text.length; i += step) {
-    const chunk = text.slice(i, i + maxSize)
+  for (let i = 0; i < chars.length; i += step) {
+    const chunk = chars.slice(i, i + maxSize).join('')
     if (chunk.trim()) out.push(chunk)
-    if (i + maxSize >= text.length) break
+    if (i + maxSize >= chars.length) break
   }
   return out
 }

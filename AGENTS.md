@@ -32,7 +32,7 @@ refs/                   cloned reference repos (not part of this project's build
 
 1. **Never add a provider-specific branch outside `src/core/providers/`.** The unified `Message` / `ToolSchema` / `StreamEvent` model in `src/core/types.ts` is the only contract. Tool execution, memory, and KB must not know which protocol is in use.
 2. **`.env` is gitignored.** Never commit keys. Never print key values in logs, tests, or agent replies.
-3. **MCP tool names are namespaced** as `<serverId>__<toolName>`. `ipc.ts` splits on `__` to route calls. Never expose raw MCP tool names to the model.
+3. **MCP tool names are namespaced** as `<serverId>__<toolName>`. Routing uses the structured `serverId` / `remoteName` fields on `McpToolInfo` (not string splitting). Never expose raw MCP tool names to the model.
 4. **KB chunking parameters are fixed** at 1200 chars / 150 overlap for a given embedding model. Changing the embedding model requires rebuilding that library's index.
 5. **MinerU parsing goes through MCP**, not a hand-written HTTP adapter. The parser is behind an interface so the upload/convert path can be swapped.
 6. **Skills, workspace binding, and standalone web search are out of scope** for this version.

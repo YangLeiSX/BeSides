@@ -30,6 +30,8 @@ export interface ToolSchema {
   name: string
   description?: string
   parameters: Record<string, unknown>
+  /** Provider-native server-side tool (e.g. DeepSeek deepseek_web_search), not an MCP tool. */
+  providerTool?: { type: string }
 }
 
 export interface ChatRequest {

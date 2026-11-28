@@ -51,10 +51,14 @@ export const openAIChatAdapter: ProviderAdapter = {
       ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
       ...(req.tools?.length
         ? {
-            tools: req.tools.map((t) => ({
-              type: 'function',
-              function: { name: t.name, description: t.description ?? '', parameters: t.parameters },
-            })),
+            tools: req.tools.map((t) =>
+              t.providerTool
+                ? { type: t.providerTool.type }
+                : {
+                    type: 'function',
+                    function: { name: t.name, description: t.description ?? '', parameters: t.parameters },
+                  },
+            ),
           }
         : {}),
     }
@@ -92,12 +96,13 @@ export const openAIChatAdapter: ProviderAdapter = {
         const tcs = delta?.tool_calls as
           | Array<{ index: number; id?: string; function?: { name?: string; arguments?: string } }>
           | undefined
-        for (const tc of tcs ?? []) {
-          const cur = calls.get(tc.index) ?? { id: '', name: '', args: '' }
+        for (const [position, tc] of (tcs ?? []).entries()) {
+          const index = tc.index ?? position
+          const cur = calls.get(index) ?? { id: '', name: '', args: '' }
           if (tc.id) cur.id = tc.id
-          if (tc.function?.name) cur.name += tc.function.name
+          if (tc.function?.name && !cur.name) cur.name = tc.function.name
           if (tc.function?.arguments) cur.args += tc.function.arguments
-          calls.set(tc.index, cur)
+          calls.set(index, cur)
         }
         if (choice?.finish_reason) finish = choice.finish_reason
       }

@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
+
+static NEXT_ID: AtomicI64 = AtomicI64::new(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -43,8 +46,10 @@ pub struct ToolInfo {
 pub struct McpState {
     pub servers: Mutex<HashMap<String, ServerConfig>>,
     pub children: Mutex<HashMap<String, Child>>,
+    pub readers: Mutex<HashMap<String, BufReader<ChildStdout>>>,
     pub sessions: Mutex<HashMap<String, String>>,
     pub initialized: Mutex<HashSet<String>>,
+    pub versions: Mutex<HashMap<String, String>>,
 }
 
 pub fn parse_sse_data(text: &str) -> Vec<Value> {
@@ -64,7 +69,29 @@ pub fn parse_sse_data(text: &str) -> Vec<Value> {
     out
 }
 
+fn parse_response(text: &str, id: i64, is_http: bool) -> Result<Value> {
+    if is_http {
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            if value.get("id").and_then(|v| v.as_i64()) == Some(id) {
+                return Ok(value);
+            }
+        }
+    }
+    let values = if is_http {
+        parse_sse_data(text)
+    } else {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    };
+    values
+        .into_iter()
+        .find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(id))
+        .ok_or_else(|| anyhow!("no rpc response for {} in {}", id, &text[..text.len().min(300)]))
+}
+
 fn send(state: &McpState, cfg: &ServerConfig, body: Value) -> Result<String> {
+    let has_id = body.get("id").is_some();
     match &cfg.transport {
         Transport::Http { url, headers } => {
             let client = reqwest::blocking::Client::new();
@@ -81,6 +108,9 @@ fn send(state: &McpState, cfg: &ServerConfig, body: Value) -> Result<String> {
                 }
             }
             let response = builder.body(body.to_string()).send()?;
+            if !response.status().is_success() {
+                return Err(anyhow!("MCP HTTP {}", response.status()));
+            }
             if let Some(sid) = response.headers().get("mcp-session-id") {
                 if let Ok(sid) = sid.to_str() {
                     if let Ok(mut sessions) = state.sessions.lock() {
@@ -91,57 +121,66 @@ fn send(state: &McpState, cfg: &ServerConfig, body: Value) -> Result<String> {
             Ok(response.text()?)
         }
         Transport::Stdio { command, args, env } => {
-            let mut children = state
-                .children
-                .lock()
-                .map_err(|_| anyhow!("children lock poisoned"))?;
-            if !children.contains_key(&cfg.id) {
-                let mut cmd = Command::new(command);
-                cmd.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-                let child = cmd.spawn()?;
-                children.insert(cfg.id.clone(), child);
-            }
-            let child = children.get_mut(&cfg.id).ok_or_else(|| anyhow!("no child"))?;
             {
+                let mut children = state
+                    .children
+                    .lock()
+                    .map_err(|_| anyhow!("children lock poisoned"))?;
+                if !children.contains_key(&cfg.id) {
+                    let mut cmd = Command::new(command);
+                    cmd.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+                    let mut child = cmd.spawn()?;
+                    let stdout = child
+                        .stdout
+                        .take()
+                        .ok_or_else(|| anyhow!("no stdout pipe"))?;
+                    state
+                        .readers
+                        .lock()
+                        .map_err(|_| anyhow!("readers lock poisoned"))?
+                        .insert(cfg.id.clone(), BufReader::new(stdout));
+                    children.insert(cfg.id.clone(), child);
+                }
+            }
+            {
+                let mut children = state
+                    .children
+                    .lock()
+                    .map_err(|_| anyhow!("children lock poisoned"))?;
+                let child = children.get_mut(&cfg.id).ok_or_else(|| anyhow!("no child"))?;
                 let stdin = child.stdin.as_mut().ok_or_else(|| anyhow!("no stdin"))?;
                 writeln!(stdin, "{}", body)?;
                 stdin.flush()?;
             }
-            let mut lines = String::new();
-            let stdout = child.stdout.as_mut().ok_or_else(|| anyhow!("no stdout"))?;
-            for line in BufReader::new(stdout).lines() {
+            // Notifications have no id: compliant servers never reply. Return immediately.
+            if !has_id {
+                return Ok(String::new());
+            }
+            let wanted = body.get("id").and_then(|v| v.as_i64());
+            let mut readers = state
+                .readers
+                .lock()
+                .map_err(|_| anyhow!("readers lock poisoned"))?;
+            let reader = readers.get_mut(&cfg.id).ok_or_else(|| anyhow!("no reader"))?;
+            for line in reader.lines() {
                 let line = line?;
-                lines.push_str(&line);
-                lines.push('\n');
-                if body.get("id").is_some() {
-                    if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                        if value.get("id") == body.get("id") {
-                            return Ok(line);
-                        }
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    if value.get("id").and_then(|v| v.as_i64()) == wanted {
+                        return Ok(line);
                     }
-                } else {
-                    return Ok(String::new());
                 }
             }
-            Ok(lines)
+            Err(anyhow!("stdio closed"))
         }
     }
 }
 
-fn rpc(state: &McpState, cfg: &ServerConfig, method: &str, params: Value, id: i64) -> Result<Value> {
+fn rpc(state: &McpState, cfg: &ServerConfig, method: &str, params: Value) -> Result<Value> {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
     let text = send(state, cfg, body)?;
-    let values = match &cfg.transport {
-        Transport::Http { .. } => parse_sse_data(&text),
-        Transport::Stdio { .. } => text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .collect(),
-    };
-    values
-        .into_iter()
-        .find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(id))
-        .ok_or_else(|| anyhow!("no rpc response for {} in {}", id, &text[..text.len().min(300)]))
+    let is_http = matches!(cfg.transport, Transport::Http { .. });
+    parse_response(&text, id, is_http)
 }
 
 fn notify(state: &McpState, cfg: &ServerConfig, method: &str, params: Value) -> Result<()> {
@@ -164,9 +203,18 @@ fn ensure_initialized(state: &McpState, cfg: &ServerConfig) -> Result<()> {
         "capabilities": {},
         "clientInfo": { "name": "assistant", "version": "0.1.0" }
     });
-    let response = rpc(state, cfg, "initialize", init, 1)?;
-    if response.get("error").is_some() {
-        return Err(anyhow!("initialize failed: {}", response));
+    let response = rpc(state, cfg, "initialize", init)?;
+    if let Some(error) = response.get("error") {
+        return Err(anyhow!("initialize failed: {}", error));
+    }
+    if let Some(version) = response
+        .get("result")
+        .and_then(|r| r.get("protocolVersion"))
+        .and_then(|v| v.as_str())
+    {
+        if let Ok(mut versions) = state.versions.lock() {
+            versions.insert(cfg.id.clone(), version.to_string());
+        }
     }
     notify(state, cfg, "notifications/initialized", json!({}))?;
     state
@@ -175,6 +223,30 @@ fn ensure_initialized(state: &McpState, cfg: &ServerConfig) -> Result<()> {
         .map_err(|_| anyhow!("lock poisoned"))?
         .insert(cfg.id.clone());
     Ok(())
+}
+
+/// Drop all runtime state for a server so a changed URL/command is re-initialized.
+pub fn evict(state: &McpState, id: &str) {
+    if let Ok(mut children) = state.children.lock() {
+        if let Some(mut child) = children.remove(id) {
+            let _ = child.kill();
+        }
+    }
+    if let Ok(mut readers) = state.readers.lock() {
+        readers.remove(id);
+    }
+    if let Ok(mut sessions) = state.sessions.lock() {
+        sessions.remove(id);
+    }
+    if let Ok(mut initialized) = state.initialized.lock() {
+        initialized.remove(id);
+    }
+    if let Ok(mut versions) = state.versions.lock() {
+        versions.remove(id);
+    }
+    if let Ok(mut servers) = state.servers.lock() {
+        servers.remove(id);
+    }
 }
 
 pub fn list_tools(state: &McpState) -> Result<Vec<ToolInfo>> {
@@ -192,13 +264,17 @@ pub fn list_tools(state: &McpState) -> Result<Vec<ToolInfo>> {
             eprintln!("[mcp] init {} failed: {}", cfg.id, e);
             continue;
         }
-        let response = match rpc(state, &cfg, "tools/list", json!({}), 2) {
+        let response = match rpc(state, &cfg, "tools/list", json!({})) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[mcp] tools/list {} failed: {}", cfg.id, e);
                 continue;
             }
         };
+        if response.get("error").is_some() {
+            eprintln!("[mcp] tools/list {} error: {}", cfg.id, response);
+            continue;
+        }
         let tools = response
             .get("result")
             .and_then(|r| r.get("tools"))
@@ -239,7 +315,6 @@ pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> 
         &cfg,
         "tools/call",
         json!({ "name": name, "arguments": args }),
-        3,
     )?;
     if let Some(error) = response.get("error") {
         return Ok(json!({ "isError": true, "content": [{ "type": "text", "text": error.to_string() }] }));
@@ -249,7 +324,7 @@ pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sse_data;
+    use super::{parse_response, parse_sse_data};
 
     #[test]
     fn parses_sse_frames() {
@@ -257,5 +332,15 @@ mod tests {
         let values = parse_sse_data(text);
         assert_eq!(values.len(), 1);
         assert_eq!(values[0]["id"], 1);
+    }
+
+    #[test]
+    fn parses_json_and_sse_responses() {
+        let json = r#"{"jsonrpc":"2.0","id":7,"result":{}}"#;
+        assert_eq!(parse_response(json, 7, true).unwrap()["id"], 7);
+        let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}\n\n";
+        assert_eq!(parse_response(sse, 8, true).unwrap()["id"], 8);
+        let stdio = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n";
+        assert_eq!(parse_response(stdio, 9, false).unwrap()["id"], 9);
     }
 }
