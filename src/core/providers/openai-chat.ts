@@ -1,0 +1,119 @@
+import { getFetch, joinUrl } from '../http'
+import { sseEvents } from '../sse'
+import type { ChatRequest, Message } from '../types'
+import type { ProviderAdapter, ProviderConfig } from './types'
+
+function convertMessages(messages: Message[]): unknown[] {
+  const out: unknown[] = []
+  for (const m of messages) {
+    const texts = m.parts.filter((p) => p.type === 'text').map((p) => (p as { text: string }).text)
+    const calls = m.parts.filter((p) => p.type === 'tool_call') as Array<{
+      id: string
+      name: string
+      args: unknown
+    }>
+    if (m.role === 'assistant') {
+      out.push({
+        role: 'assistant',
+        content: texts.join('') || null,
+        ...(calls.length
+          ? {
+              tool_calls: calls.map((c) => ({
+                id: c.id,
+                type: 'function',
+                function: { name: c.name, arguments: JSON.stringify(c.args ?? {}) },
+              })),
+            }
+          : {}),
+      })
+      continue
+    }
+    if (m.role === 'tool') {
+      for (const p of m.parts) {
+        if (p.type === 'tool_result') {
+          out.push({ role: 'tool', tool_call_id: p.id, content: p.content })
+        }
+      }
+      continue
+    }
+    out.push({ role: m.role, content: texts.join('') })
+  }
+  return out
+}
+
+export const openAIChatAdapter: ProviderAdapter = {
+  async *stream(req: ChatRequest, cfg: ProviderConfig, signal?: AbortSignal) {
+    const body = {
+      model: req.model,
+      messages: convertMessages(req.messages),
+      stream: true,
+      ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+      ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+      ...(req.tools?.length
+        ? {
+            tools: req.tools.map((t) => ({
+              type: 'function',
+              function: { name: t.name, description: t.description ?? '', parameters: t.parameters },
+            })),
+          }
+        : {}),
+    }
+    const fetchFn = await getFetch()
+    let res: Response
+    try {
+      res = await fetchFn(joinUrl(cfg.baseUrl, 'chat/completions'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal,
+      })
+    } catch (e) {
+      yield { type: 'error', message: `network error: ${String(e)}` }
+      return
+    }
+    if (!res.ok || !res.body) {
+      yield { type: 'error', message: `HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 400)}` }
+      return
+    }
+
+    const calls = new Map<number, { id: string; name: string; args: string }>()
+    let finish: string | undefined
+    try {
+      for await (const ev of sseEvents(res.body)) {
+        const choice = (ev as { choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: string }> })
+          .choices?.[0]
+        const delta = choice?.delta
+        if (typeof delta?.content === 'string' && delta.content) {
+          yield { type: 'text_delta', text: delta.content }
+        }
+        const tcs = delta?.tool_calls as
+          | Array<{ index: number; id?: string; function?: { name?: string; arguments?: string } }>
+          | undefined
+        for (const tc of tcs ?? []) {
+          const cur = calls.get(tc.index) ?? { id: '', name: '', args: '' }
+          if (tc.id) cur.id = tc.id
+          if (tc.function?.name) cur.name += tc.function.name
+          if (tc.function?.arguments) cur.args += tc.function.arguments
+          calls.set(tc.index, cur)
+        }
+        if (choice?.finish_reason) finish = choice.finish_reason
+      }
+    } catch (e) {
+      yield { type: 'error', message: `stream error: ${String(e)}` }
+      return
+    }
+    for (const c of calls.values()) {
+      let args: unknown = {}
+      try {
+        args = c.args ? JSON.parse(c.args) : {}
+      } catch {
+        args = {}
+      }
+      yield { type: 'tool_call', id: c.id, name: c.name, args }
+    }
+    yield { type: 'done', finishReason: finish }
+  },
+}

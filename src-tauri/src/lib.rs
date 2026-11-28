@@ -1,0 +1,199 @@
+mod mcp;
+mod store;
+
+use mcp::{McpState, ServerConfig};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use store::Store;
+use tauri::{Manager, State};
+
+#[tauri::command]
+fn load_env(path: String) -> Result<HashMap<String, String>, String> {
+    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let value = value.trim().trim_matches('"').trim_matches('\'').to_string();
+            map.insert(key.trim().to_string(), value);
+        }
+    }
+    Ok(map)
+}
+
+#[tauri::command]
+fn list_conversations(store: State<'_, Store>) -> Result<Vec<store::Conversation>, String> {
+    store.list_conversations().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_conversation(id: String, store: State<'_, Store>) -> Result<Option<String>, String> {
+    store.conversation_json(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_conversation(id: String, title: String, json: String, store: State<'_, Store>) -> Result<(), String> {
+    store.save_conversation(&id, &title, &json).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_conversation(id: String, store: State<'_, Store>) -> Result<(), String> {
+    store.delete_conversation(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mcp_list_servers(store: State<'_, Store>) -> Result<Vec<ServerConfig>, String> {
+    let mut out = Vec::new();
+    for raw in store.all_server_configs().map_err(|e| e.to_string())? {
+        if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
+            out.push(cfg);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn mcp_save_server(server: ServerConfig, state: State<'_, McpState>, store: State<'_, Store>) -> Result<(), String> {
+    let raw = serde_json::to_string(&server).map_err(|e| e.to_string())?;
+    store
+        .save_server(&server.id, &server.name, server.enabled, &raw)
+        .map_err(|e| e.to_string())?;
+    if server.enabled {
+        state
+            .servers
+            .lock()
+            .map_err(|e| e.to_string())?
+            .insert(server.id.clone(), server);
+    } else {
+        state.servers.lock().map_err(|e| e.to_string())?.remove(&server.id);
+        state.children.lock().map_err(|e| e.to_string())?.remove(&server.id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn mcp_remove_server(id: String, state: State<'_, McpState>, store: State<'_, Store>) -> Result<(), String> {
+    store.remove_server(&id).map_err(|e| e.to_string())?;
+    state.servers.lock().map_err(|e| e.to_string())?.remove(&id);
+    state.children.lock().map_err(|e| e.to_string())?.remove(&id);
+    Ok(())
+}
+
+#[tauri::command]
+fn mcp_list_tools(state: State<'_, McpState>) -> Result<Vec<mcp::ToolInfo>, String> {
+    mcp::list_tools(&state).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mcp_call_tool(server_id: String, name: String, args: Value, state: State<'_, McpState>) -> Result<Value, String> {
+    mcp::call_tool(&state, &server_id, &name, args).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn kb_list_bases(store: State<'_, Store>) -> Result<Vec<store::KnowledgeBase>, String> {
+    store.list_bases().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn kb_create_base(name: String, embedding_model: String, store: State<'_, Store>) -> Result<i64, String> {
+    store.create_base(&name, &embedding_model).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn kb_add_document(
+    base_id: i64,
+    filename: String,
+    texts: Vec<String>,
+    embeddings: Vec<Vec<f32>>,
+    store: State<'_, Store>,
+) -> Result<usize, String> {
+    store
+        .add_document(base_id, &filename, &texts, &embeddings)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn kb_search(base_id: i64, embedding: Vec<f32>, top_k: i64, store: State<'_, Store>) -> Result<Vec<store::SearchHit>, String> {
+    store.search(base_id, &embedding, top_k).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_upload_file(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("uploads");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join(safe);
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn memory_list(store: State<'_, Store>) -> Result<Vec<Value>, String> {
+    store.list_memories().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn memory_save(entry: Value, store: State<'_, Store>) -> Result<(), String> {
+    store.save_memory(&entry).map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_http::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let store = Store::open(&dir.join("besides.sqlite"))?;
+            let mut servers = HashMap::new();
+            for raw in store.all_server_configs()? {
+                if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
+                    servers.insert(cfg.id.clone(), cfg);
+                }
+            }
+            app.manage(McpState {
+                servers: Mutex::new(servers),
+                ..Default::default()
+            });
+            app.manage(store);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            load_env,
+            list_conversations,
+            get_conversation,
+            save_conversation,
+            delete_conversation,
+            mcp_list_servers,
+            mcp_save_server,
+            mcp_remove_server,
+            mcp_list_tools,
+            mcp_call_tool,
+            kb_list_bases,
+            kb_create_base,
+            kb_add_document,
+            kb_search,
+            write_upload_file,
+            memory_list,
+            memory_save
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running BeSides");
+}

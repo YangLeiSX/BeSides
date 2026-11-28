@@ -1,0 +1,45 @@
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: #e6e6e6;
+  background: #18191d;
+  font-size: 14px;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, input, select, textarea { font: inherit; }
+button {
+  background: #2a2d35; color: #e6e6e6; border: 1px solid #3a3d46;
+  border-radius: 6px; padding: 6px 12px; cursor: pointer;
+}
+button:hover { background: #353944; }
+button.primary { background: #3b6ea5; border-color: #4a80bd; }
+input, select, textarea {
+  background: #202127; color: #e6e6e6; border: 1px solid #3a3d46;
+  border-radius: 6px; padding: 6px 8px;
+}
+.app { display: flex; height: 100vh; }
+.sidebar { width: 230px; background: #202127; border-right: 1px solid #333; display: flex; flex-direction: column; }
+.sidebar header { padding: 12px; font-weight: 700; font-size: 16px; border-bottom: 1px solid #333; }
+.sidebar nav { padding: 8px; display: flex; gap: 4px; flex-wrap: wrap; }
+.sidebar nav button.active { background: #3b6ea5; }
+.conv-list { flex: 1; overflow: auto; padding: 8px; }
+.conv-item { padding: 8px; border-radius: 6px; cursor: pointer; display: flex; justify-content: space-between; }
+.conv-item:hover { background: #2a2d35; }
+.main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.topbar { padding: 10px 16px; border-bottom: 1px solid #333; display: flex; gap: 10px; align-items: center; }
+.messages { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.msg { max-width: 85%; padding: 10px 12px; border-radius: 10px; white-space: pre-wrap; word-break: break-word; }
+.msg.user { align-self: flex-end; background: #2f4f6f; }
+.msg.assistant { align-self: flex-start; background: #26282f; }
+.msg.tool { align-self: flex-start; background: #3a3328; color: #d8c8a8; font-family: monospace; font-size: 12px; }
+.composer { padding: 12px 16px; border-top: 1px solid #333; display: flex; gap: 8px; }
+.composer textarea { flex: 1; resize: none; height: 60px; }
+.page { flex: 1; overflow: auto; padding: 20px; }
+.page h2 { margin-top: 0; }
+.card { background: #202127; border: 1px solid #333; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+.row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+.row label { min-width: 90px; color: #aaa; }
+.row input, .row select { flex: 1; min-width: 120px; }
+.error { color: #ff8a8a; }
+.hint { color: #999; font-size: 12px; }
+.tool-chip { display: inline-block; background: #333741; border-radius: 4px; padding: 2px 6px; margin: 2px; font-size: 12px; }

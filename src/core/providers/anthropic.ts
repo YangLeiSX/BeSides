@@ -1,0 +1,128 @@
+import { getFetch, joinUrl } from '../http'
+import { sseEvents } from '../sse'
+import type { ChatRequest, Message } from '../types'
+import type { ProviderAdapter, ProviderConfig } from './types'
+
+function convertMessages(messages: Message[]): { system: string; messages: unknown[] } {
+  const out: unknown[] = []
+  let system = ''
+  for (const m of messages) {
+    const texts = m.parts.filter((p) => p.type === 'text').map((p) => (p as { text: string }).text)
+    const calls = m.parts.filter((p) => p.type === 'tool_call') as Array<{
+      id: string
+      name: string
+      args: unknown
+    }>
+    if (m.role === 'system') {
+      system += texts.join('')
+      continue
+    }
+    if (m.role === 'tool') {
+      const content = m.parts
+        .filter((p) => p.type === 'tool_result')
+        .map((p) => {
+          const r = p as { id: string; content: string; isError?: boolean }
+          return { type: 'tool_result', tool_use_id: r.id, content: r.content, is_error: Boolean(r.isError) }
+        })
+      out.push({ role: 'user', content })
+      continue
+    }
+    if (m.role === 'assistant') {
+      const content: unknown[] = []
+      if (texts.join('')) content.push({ type: 'text', text: texts.join('') })
+      for (const c of calls) {
+        content.push({ type: 'tool_use', id: c.id, name: c.name, input: c.args ?? {} })
+      }
+      out.push({ role: 'assistant', content })
+      continue
+    }
+    out.push({ role: 'user', content: [{ type: 'text', text: texts.join('') }] })
+  }
+  return { system, messages: out }
+}
+
+export const anthropicAdapter: ProviderAdapter = {
+  async *stream(req: ChatRequest, cfg: ProviderConfig, signal?: AbortSignal) {
+    const { system, messages } = convertMessages(req.messages)
+    const body = {
+      model: req.model,
+      max_tokens: req.maxTokens ?? 4096,
+      messages,
+      stream: true,
+      ...(system ? { system } : {}),
+      ...(req.tools?.length
+        ? {
+            tools: req.tools.map((t) => ({
+              name: t.name,
+              description: t.description ?? '',
+              input_schema: t.parameters,
+            })),
+          }
+        : {}),
+    }
+    const fetchFn = await getFetch()
+    let res: Response
+    try {
+      res = await fetchFn(joinUrl(cfg.baseUrl, 'v1/messages'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': cfg.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(body),
+        signal,
+      })
+    } catch (e) {
+      yield { type: 'error', message: `network error: ${String(e)}` }
+      return
+    }
+    if (!res.ok || !res.body) {
+      yield { type: 'error', message: `HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 400)}` }
+      return
+    }
+
+    const calls = new Map<number, { id: string; name: string; args: string }>()
+    let emittedDone = false
+    try {
+      for await (const ev of sseEvents(res.body)) {
+        const e = ev as {
+          type?: string
+          index?: number
+          content_block?: { type?: string; id?: string; name?: string; input?: unknown }
+          delta?: { type?: string; text?: string; partial_json?: string }
+        }
+        if (e.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
+          calls.set(e.index ?? 0, {
+            id: String(e.content_block.id ?? ''),
+            name: String(e.content_block.name ?? ''),
+            args: '',
+          })
+        } else if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
+          if (e.delta.text) yield { type: 'text_delta', text: e.delta.text }
+        } else if (e.type === 'content_block_delta' && e.delta?.type === 'input_json_delta') {
+          const cur = calls.get(e.index ?? 0) ?? { id: '', name: '', args: '' }
+          cur.args += e.delta.partial_json ?? ''
+          calls.set(e.index ?? 0, cur)
+        } else if (e.type === 'message_stop') {
+          for (const c of calls.values()) {
+            let args: unknown = {}
+            try {
+              args = c.args ? JSON.parse(c.args) : {}
+            } catch {
+              args = {}
+            }
+            yield { type: 'tool_call', id: c.id, name: c.name, args }
+          }
+          calls.clear()
+          emittedDone = true
+          yield { type: 'done', finishReason: 'stop' }
+        }
+      }
+    } catch (e) {
+      yield { type: 'error', message: `stream error: ${String(e)}` }
+      return
+    }
+    if (!emittedDone) yield { type: 'done', finishReason: 'stop' }
+  },
+}

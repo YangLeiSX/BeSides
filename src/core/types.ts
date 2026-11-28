@@ -1,0 +1,54 @@
+export type Role = 'system' | 'user' | 'assistant' | 'tool'
+
+export interface TextPart {
+  type: 'text'
+  text: string
+}
+export interface ToolCallPart {
+  type: 'tool_call'
+  id: string
+  name: string
+  args: unknown
+}
+export interface ToolResultPart {
+  type: 'tool_result'
+  id: string
+  name: string
+  content: string
+  isError?: boolean
+}
+export type MessagePart = TextPart | ToolCallPart | ToolResultPart
+
+export interface Message {
+  id: string
+  role: Role
+  parts: MessagePart[]
+  createdAt: number
+}
+
+export interface ToolSchema {
+  name: string
+  description?: string
+  parameters: Record<string, unknown>
+}
+
+export interface ChatRequest {
+  model: string
+  messages: Message[]
+  tools?: ToolSchema[]
+  temperature?: number
+  maxTokens?: number
+}
+
+export type StreamEvent =
+  | { type: 'text_delta'; text: string }
+  | { type: 'tool_call'; id: string; name: string; args: unknown }
+  | { type: 'done'; finishReason?: string }
+  | { type: 'error'; message: string }
+
+export function textOf(message: Message): string {
+  return message.parts
+    .filter((p): p is TextPart => p.type === 'text')
+    .map((p) => p.text)
+    .join('')
+}

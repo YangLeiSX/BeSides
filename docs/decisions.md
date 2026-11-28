@@ -1,0 +1,71 @@
+# BeSides 关键决策记录
+
+本文件按 grilling 风格记录：问题 → 推荐答案 → 决定 → 理由。`/grill-my-with-docs` 未安装，改用 `grilling` 技能格式整理已完成的问答。
+
+## D1 — 桌面壳选什么？
+
+- 问：Electron / Flutter / 原生 WebView？
+- 推荐：Tauri v2 + React + TypeScript。
+- 决定：**Tauri v2**。
+- 理由：Electron 包体和内存过大；Flutter 桌面端页面优化差、且是移动优先。Tauri 用系统 WebView（Windows WebView2 / macOS WKWebView），包体小、冷启动快，前端仍是 TS。
+- 参考：`refs/pake` 的 `src-tauri/tauri.{macos,windows,linux}.conf.json` 分平台配置、`src-tauri/src/app/local_site.rs` 本地资源装载。不复用其 `src/inject/*`（那是给第三方网页注入的）。
+
+## D2 — 是否 fork 现有项目？
+
+- 问：fork Kelivo/Chatbox，还是重写？
+- 推荐：选 Tauri 就必须重写。
+- 决定：**重写**。Kelivo/Chatbox 作为行为规格和算法参考，不作为代码库继承。
+- 理由：Flutter/Electron 代码无法直接搬进 Tauri；强行 fork 等于同时维护两个栈。
+
+## D3 — 模型协议范围？
+
+- 问：支持哪些供应商协议？
+- 决定：**OpenAI Chat Completions、OpenAI Responses、Anthropic Messages**，外加 OpenAI 兼容端点（`.env` 中的 Qwen3.8-Flash-Next）。
+- 理由：覆盖实际使用面；Gemini 等不做。三种协议必须先收进统一内部消息模型，否则 MCP/记忆/知识库工具要在三处重复接。
+
+## D4 — 知识库形态？
+
+- 问：一会话一库 / 全局多库 / 会话附件？
+- 决定：**全局多库**，会话可选择绑定。
+- 理由：跨会话复用同一份资料，符合个人知识库使用习惯。
+
+## D5 — 嵌入来源？
+
+- 问：Anthropic 没有 embeddings API，向量从哪来？
+- 决定：**远程服务器自托管 bge-m3**（1024 维），走 OpenAI 兼容 `/embeddings`。
+- 理由：`.env` 已提供 `EMBED_BASE_URL` / `EMBED_MODEL_ID=bge-m3`；数据不出内网。换嵌入模型需重建索引。
+
+## D6 — MinerU 怎么接？
+
+- 问：自写 Gradio HTTP 适配器，还是用官方 MCP？
+- 决定：**用官方 MCP**：`gradio`（Streamable HTTP，工具 `convert_handler`）+ `upload_files_to_gradio`（STDIO，`uvx --from gradio[mcp] gradio upload-mcp <url> <dir>`）。
+- 理由：已实测 `http://127.0.0.1:7860/gradio_api/mcp/` 握手成功（Gradio 1.30.0，协议 2025-06-18），工具描述明确要求先上传再转换。省掉自写适配器。
+- 风险：`convert_handler` 返回格式需用真 PDF 实测；解析器放在接口后面以便切换。
+
+## D7 — MCP 范围？
+
+- 问：预置哪些 MCP server？
+- 决定：**只留通用接入能力**，不预置。MinerU 的两个 server 作为知识库依赖由应用自己注册。
+- 理由：用户自定义优先；`.env` 中的 Bailian 网关用于连通性测试。
+
+## D8 — 记忆系统？
+
+- 问：Kelivo 的四阶段记忆管线要不要第一版上？
+- 决定：**要**。Gatekeeper → Extract → Smart Add → Distiller，外加 inline 工具；四类记忆 identity/workflow/voice/instruction。
+- 理由：这是用户明确喜欢、Chatbox 没有对等实现的能力。
+
+## D9 — 联网搜索 / 技能 / 工作目录？
+
+- 决定：不做独立 web search 模块，改用供应商原生服务端工具（DeepSeek `deepseek_web_search` / `deepseek_read_url`，必须官方 endpoint）；技能系统后置；Agent 不绑定工作目录。
+- 理由：用户明确要求。
+
+## D10 — 向量检索实现？
+
+- 决定：**SQLite BLOB 存向量 + Rust 内余弦计算**，不引入向量数据库。
+- 理由：个人规模（万级 chunk）足够；避免 sqlite-vec/LanceDB 的跨平台依赖风险。
+
+## 未决问题（进入 progress.md 跟踪）
+
+- `convert_handler` 对真实 PDF 的返回结构与解析分支。
+- DeepSeek 服务端工具在统一工具模型中的表示形式。
+- macOS 构建机器（本地 Mac 或 CI）。
