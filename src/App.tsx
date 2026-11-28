@@ -25,6 +25,8 @@ import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools
 import { buildMemoryXml, MEMORY_TYPES, type MemoryEntry, type MemoryType } from './core/memory'
 import { runMemoryPipeline } from './core/memory-pipeline'
 import { adapters, type ProviderConfig } from './core/providers'
+import { generateTitle } from './core/title'
+import { detectModelMeta, inferModelMeta } from './core/model-meta'
 import type { ChatRequest, Message, StreamEvent, ToolSchema } from './core/types'
 
 type Page = 'chat' | 'settings' | 'mcp' | 'kb' | 'memory'
@@ -38,10 +40,13 @@ interface Settings {
   activeId: string
   systemPrompt: string
   embedding: { baseUrl: string; apiKey: string; model: string }
-  envPath: string
   mineruBaseUrl: string
   providerTools: string[]
   enableMemory: boolean
+  /** Empty means "follow the active chat provider". */
+  utilityProviderId: string
+  /** Empty means "use that provider's model". */
+  utilityModel: string
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -49,10 +54,11 @@ const DEFAULT_SETTINGS: Settings = {
   activeId: '',
   systemPrompt: '',
   embedding: { baseUrl: '', apiKey: '', model: 'bge-m3' },
-  envPath: 'D:\\Sides\\.env',
   mineruBaseUrl: 'http://127.0.0.1:7860/',
   providerTools: [],
   enableMemory: true,
+  utilityProviderId: '',
+  utilityModel: '',
 }
 
 const STORAGE_KEY = 'besides.settings.v1'
@@ -487,9 +493,11 @@ export default function App() {
   const [importStarted, setImportStarted] = useState(0)
   const [importElapsed, setImportElapsed] = useState(0)
   const importCancelled = useRef(false)
+  const titledRef = useRef<Set<string>>(new Set())
   const [kbHits, setKbHits] = useState<Array<{ text: string; filename: string; score: number }>>([])
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState('')
+  const [metaStatus, setMetaStatus] = useState<Record<string, string>>({})
   const [copiedId, setCopiedId] = useState('')
   const bootstrapped = useRef(false)
   const autoSent = useRef(false)
@@ -603,6 +611,32 @@ export default function App() {
 
   const abortRef = useRef<AbortController | null>(null)
 
+  const maybeGenerateTitle = async (
+    convo: Message[],
+    targetId: string,
+    cfg: ProviderSetting,
+    model: string,
+  ) => {
+    if (!model || titledRef.current.has(targetId)) return
+    const users = convo.filter((m) => m.role === 'user')
+    if (users.length !== 1) return
+    const assistantText = convo
+      .filter((m) => m.role === 'assistant')
+      .map((m) => messageText(m))
+      .join('\n')
+      .trim()
+    if (!assistantText) return
+    titledRef.current.add(targetId)
+    try {
+      const title = await generateTitle(messageText(users[0]), assistantText, cfg, model)
+      if (!title) return
+      await api.renameConversation(targetId, title.slice(0, 30))
+      setConversations(await api.listConversations())
+    } catch {
+      // A title is best-effort; never surface its failure.
+    }
+  }
+
   const stop = () => {
     abortRef.current?.abort()
   }
@@ -676,6 +710,8 @@ export default function App() {
         const request: ChatRequest = {
           model: provider.model,
           messages: requestMessages,
+          maxTokens: provider.maxOutputTokens,
+          reasoningEffort: provider.reasoningEffort,
           tools: toolSchemas.length ? toolSchemas : undefined,
         }
         const generator = adapters[provider.protocol].stream(request, provider, controller.signal)
@@ -908,10 +944,18 @@ export default function App() {
       } catch (e) {
         setError(`会话保存失败: ${String(e)}`)
       }
-      if (!aborted && ok && settings.enableMemory) {
-        void runMemoryPipeline(convo, provider, provider.model)
-          .then(() => refreshAll())
-          .catch((e) => setError(`记忆整理失败: ${String(e)}`))
+      if (!aborted && ok) {
+        const bgProvider =
+          settings.providers.find((p) => p.id === settings.utilityProviderId) ?? provider
+        const bgModel = (settings.utilityModel.trim() || bgProvider.model || '').trim()
+        if (settings.enableMemory && bgModel) {
+          void runMemoryPipeline(convo, bgProvider, bgModel)
+            .then(() => refreshAll())
+            .catch((e) => setError(`记忆整理失败: ${String(e)}`))
+        }
+        if (bgModel) {
+          void maybeGenerateTitle(convo, targetId, bgProvider, bgModel)
+        }
       }
       setBusy(false)
     }
@@ -971,52 +1015,52 @@ export default function App() {
     setNotice('已创建分支对话')
   }
 
-  const loadEnv = async (silent = false) => {
-    try {
-      const env = await api.loadEnv(settings.envPath)
-      const baseUrl = (env.LLM_BASE_URL ?? '').trim()
-      const model = (env.LLM_MODEL_ID ?? '').trim()
-      if (!baseUrl || !model) {
-        throw new Error('.env 缺少 LLM_BASE_URL 或 LLM_MODEL_ID')
-      }
-      const provider: ProviderSetting = {
-        id: 'env-llm',
-        name: `Env · ${model}`,
-        protocol: 'openai-chat',
-        baseUrl,
-        apiKey: (env.LLM_API_KEY ?? '').trim(),
-        models: [model],
-        model,
-      }
-      setSettings((s) => ({
-        ...s,
-        providers: [provider, ...s.providers.filter((p) => p.id !== provider.id)],
-        activeId: provider.id,
-        embedding: {
-          baseUrl: env.EMBED_BASE_URL?.trim() || s.embedding.baseUrl,
-          apiKey: env.EMBED_API_KEY?.trim() || s.embedding.apiKey,
-          model: env.EMBED_MODEL_ID?.trim() || s.embedding.model,
-        },
-        mineruBaseUrl: env.MINERU_BASE_URL?.trim() || s.mineruBaseUrl,
-      }))
-      setError('')
-      setTestResult(`已从 .env 载入 ${model}`)
-      return provider
-    } catch (e) {
-      if (!silent) setError(`读取 .env 失败：${String(e)}`)
-      return null
-    }
-  }
-
-  // First run: pull the provider from .env so chat works without manual setup.
+  // Keep a valid active provider when the provider list changes.
   useEffect(() => {
+    if (settings.providers.length === 0) return
+    if (settings.providers.some((p) => p.id === settings.activeId)) return
+    setSettings((s) => ({ ...s, activeId: s.providers[0]?.id ?? '' }))
+  }, [settings.providers, settings.activeId])
+
+  // Dev-only: the self-test still needs a real endpoint, while the product UI
+  // intentionally has no .env import.
+  useEffect(() => {
+    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
     if (bootstrapped.current) return
     bootstrapped.current = true
-    if (settings.providers.length === 0) {
-      void loadEnv(true)
-    } else if (!settings.providers.some((p) => p.id === settings.activeId)) {
-      setSettings((s) => ({ ...s, activeId: s.providers[0]?.id ?? '' }))
-    }
+    void (async () => {
+      try {
+        const envPath = import.meta.env.VITE_BESIDES_ENV_PATH ?? 'D:\\Sides\\.env'
+        const env = await api.loadEnv(envPath)
+        const baseUrl = (env.LLM_BASE_URL ?? '').trim()
+        const model = (env.LLM_MODEL_ID ?? '').trim()
+        if (!baseUrl || !model) throw new Error('.env 缺少 LLM_BASE_URL 或 LLM_MODEL_ID')
+        setSettings((s) => ({
+          ...s,
+          providers: [
+            {
+              id: 'env-llm',
+              name: `Env · ${model}`,
+              protocol: 'openai-chat',
+              baseUrl,
+              apiKey: (env.LLM_API_KEY ?? '').trim(),
+              models: [model],
+              model,
+            },
+            ...s.providers.filter((p) => p.id !== 'env-llm'),
+          ],
+          activeId: 'env-llm',
+          embedding: {
+            baseUrl: env.EMBED_BASE_URL?.trim() || s.embedding.baseUrl,
+            apiKey: env.EMBED_API_KEY?.trim() || s.embedding.apiKey,
+            model: env.EMBED_MODEL_ID?.trim() || s.embedding.model,
+          },
+          mineruBaseUrl: env.MINERU_BASE_URL?.trim() || s.mineruBaseUrl,
+        }))
+      } catch (e) {
+        setError(`自测读取 .env 失败：${String(e)}`)
+      }
+    })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -1059,6 +1103,11 @@ export default function App() {
           `error=${error || 'none'}`,
         ].join('\n'),
       )
+      window.setTimeout(async () => {
+        const latest = await api.listConversations().catch(() => [])
+        const current = latest.find((c) => c.id === activeId)
+        await api.writeDebugLog('selftest-title.log', `title=${current?.title ?? 'missing'}`)
+      }, 8000)
     })()
   }, [busy, messages, settings.activeId, activeId, error])
 
@@ -1083,6 +1132,8 @@ export default function App() {
             createdAt: Date.now(),
           },
         ],
+        maxTokens: provider.maxOutputTokens,
+        reasoningEffort: provider.reasoningEffort,
       }
       let text = ''
       let failure = ''
@@ -1318,6 +1369,7 @@ export default function App() {
   }, [settings.mineruBaseUrl])
 
   const provider = settings.providers.find((p) => p.id === settings.activeId)
+  const utilityProvider = settings.providers.find((p) => p.id === settings.utilityProviderId) ?? provider
   const title = conversations.find((c) => c.id === activeId)?.title || '新对话'
   const toolErrorCount = Object.keys(toolErrors).length
   const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色' : '深色'
@@ -1341,6 +1393,24 @@ export default function App() {
     setSettings((s) => ({
       ...s,
       providers: s.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    }))
+  }
+
+  const detectMeta = async (p: ProviderSetting) => {
+    if (!p.model.trim()) {
+      setMetaStatus((s) => ({ ...s, [p.id]: '先填写模型 ID' }))
+      return
+    }
+    setMetaStatus((s) => ({ ...s, [p.id]: '检测中…' }))
+    const meta = await detectModelMeta(p, p.model)
+    patchProvider(p.id, {
+      contextWindow: meta.contextWindow,
+      maxOutputTokens: meta.maxOutputTokens,
+      supportsReasoning: meta.supportsReasoning,
+    })
+    setMetaStatus((s) => ({
+      ...s,
+      [p.id]: `${meta.source === 'remote' ? '来自接口元数据' : '来自本地模型表'}：上下文 ${meta.contextWindow.toLocaleString()} / 输出 ${meta.maxOutputTokens.toLocaleString()}`,
     }))
   }
 
@@ -1579,64 +1649,51 @@ export default function App() {
               </div>
 
               <Section
-                title="连接"
-                desc="从 .env 读取供应商、嵌入与 MinerU 配置"
+                title="供应商"
+                desc="OpenAI Chat Completions / Responses / Anthropic Messages"
                 actions={
                   <>
-                    <button className="btn" onClick={() => void loadEnv()}>
-                      从 .env 加载
+                    <button
+                      className="btn"
+                      disabled={testing || !settings.activeId}
+                      onClick={() => void testConnection()}
+                    >
+                      {testing ? '测试中…' : '测试当前模型'}
                     </button>
-                    <button className="btn primary" disabled={testing} onClick={() => void testConnection()}>
-                      {testing ? '测试中…' : '测试连接'}
+                    <button
+                      className="btn"
+                      onClick={() => {
+                        const id = uid()
+                        setSettings({
+                          ...settings,
+                          providers: [
+                            ...settings.providers,
+                            {
+                              id,
+                              name: '新供应商',
+                              protocol: 'openai-chat',
+                              baseUrl: '',
+                              apiKey: '',
+                              models: [],
+                              model: '',
+                            },
+                          ],
+                          activeId: id,
+                        })
+                      }}
+                    >
+                      <Icon name="plus" size={15} /> 添加
                     </button>
                   </>
                 }
               >
-                <Field label=".env 路径" hint="密钥只保存在本机，不会写进代码库。">
-                  <input
-                    value={settings.envPath}
-                    onChange={(e) => setSettings({ ...settings, envPath: e.target.value })}
-                  />
-                </Field>
                 {testResult && (
-                  <div className={`test-result${/成功|已从/.test(testResult) ? ' ok' : ' danger'}`}>
+                  <div className={`test-result${/成功/.test(testResult) ? ' ok' : testResult ? ' danger' : ''}`}>
                     {testResult}
                   </div>
                 )}
-              </Section>
-
-              <Section
-                title="供应商"
-                desc="OpenAI Chat Completions / Responses / Anthropic Messages"
-                actions={
-                  <button
-                    className="btn"
-                    onClick={() => {
-                      const id = uid()
-                      setSettings({
-                        ...settings,
-                        providers: [
-                          ...settings.providers,
-                          {
-                            id,
-                            name: '新供应商',
-                            protocol: 'openai-chat',
-                            baseUrl: '',
-                            apiKey: '',
-                            models: [],
-                            model: '',
-                          },
-                        ],
-                        activeId: id,
-                      })
-                    }}
-                  >
-                    <Icon name="plus" size={15} /> 添加
-                  </button>
-                }
-              >
                 {settings.providers.length === 0 && (
-                  <div className="empty-inline">还没有供应商，先从 .env 加载或手动添加。</div>
+                  <div className="empty-inline">还没有供应商，点右上角添加，手动填写 Base URL、模型和 Key。</div>
                 )}
                 {settings.providers.map((p) => (
                   <div className="provider-card" key={p.id}>
@@ -1655,6 +1712,9 @@ export default function App() {
                         <option value="openai-responses">Responses</option>
                         <option value="anthropic">Anthropic</option>
                       </select>
+                      <button className="btn small" onClick={() => void detectMeta(p)}>
+                        <Icon name="spark" size={14} /> 检测
+                      </button>
                       <button
                         className="icon-btn danger"
                         aria-label="删除供应商"
@@ -1673,7 +1733,19 @@ export default function App() {
                         <input value={p.baseUrl} onChange={(e) => patchProvider(p.id, { baseUrl: e.target.value })} />
                       </Field>
                       <Field label="模型 ID">
-                        <input value={p.model} onChange={(e) => patchProvider(p.id, { model: e.target.value })} />
+                        <input
+                          value={p.model}
+                          onChange={(e) => patchProvider(p.id, { model: e.target.value })}
+                          onBlur={() => {
+                            if (p.contextWindow || p.maxOutputTokens) return
+                            const meta = inferModelMeta(p.model, p.protocol)
+                            patchProvider(p.id, {
+                              contextWindow: meta.contextWindow,
+                              maxOutputTokens: meta.maxOutputTokens,
+                              supportsReasoning: meta.supportsReasoning,
+                            })
+                          }}
+                        />
                       </Field>
                       <Field label="API Key">
                         <input
@@ -1683,8 +1755,82 @@ export default function App() {
                         />
                       </Field>
                     </div>
+                    <div className="provider-grid">
+                      <Field label="上下文窗口" hint="tokens">
+                        <input
+                          type="number"
+                          min={0}
+                          value={p.contextWindow ?? ''}
+                          onChange={(e) =>
+                            patchProvider(p.id, {
+                              contextWindow: Number(e.target.value) > 0 ? Number(e.target.value) : undefined,
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field label="最大输出" hint="tokens">
+                        <input
+                          type="number"
+                          min={0}
+                          value={p.maxOutputTokens ?? ''}
+                          onChange={(e) =>
+                            patchProvider(p.id, {
+                              maxOutputTokens: Number(e.target.value) > 0 ? Number(e.target.value) : undefined,
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field label="思考强度" hint="留作默认可保持供应商行为">
+                        <select
+                          value={p.reasoningEffort ?? 'default'}
+                          onChange={(e) =>
+                            patchProvider(p.id, {
+                              reasoningEffort: e.target.value as ProviderSetting['reasoningEffort'],
+                            })
+                          }
+                        >
+                          <option value="default">默认（不干预）</option>
+                          <option value="off">关闭</option>
+                          <option value="low">低</option>
+                          <option value="medium">中</option>
+                          <option value="high">高</option>
+                        </select>
+                      </Field>
+                    </div>
+                    {metaStatus[p.id] && <div className="field-hint">{metaStatus[p.id]}</div>}
+                    {p.supportsReasoning === false && (
+                      <div className="field-hint">本地模型表未标记该模型支持思考强度，选择非默认值可能被供应商忽略。</div>
+                    )}
                   </div>
                 ))}
+              </Section>
+
+              <Section title="后台模型" desc="记忆整理与对话标题使用，可以和聊天模型不同">
+                <div className="provider-grid">
+                  <Field label="供应商" hint="留空表示跟随当前聊天供应商">
+                    <select
+                      value={settings.utilityProviderId}
+                      onChange={(e) => setSettings({ ...settings, utilityProviderId: e.target.value })}
+                    >
+                      <option value="">跟随当前聊天供应商</option>
+                      {settings.providers.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="模型 ID" hint="留空表示使用该供应商的模型">
+                    <input
+                      value={settings.utilityModel}
+                      onChange={(e) => setSettings({ ...settings, utilityModel: e.target.value })}
+                      placeholder={utilityProvider?.model || '例如 qwen-turbo'}
+                    />
+                  </Field>
+                </div>
+                <div className="field-hint">
+                  聊天可以用大模型，记忆与标题建议用更小更快的模型；失败不会影响聊天。
+                </div>
               </Section>
 
               <Section title="对话" desc="系统提示词与记忆行为">

@@ -87,13 +87,8 @@ function writeDb(db: LocalDb) {
 async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   const db = readDb()
   switch (cmd) {
-    case 'load_env': {
-      // Dev-only bridge configured in vite.config.ts; values stay on localhost.
-      const res = await fetch('/__besides_env')
-      const json = (await res.json()) as Record<string, string> | { error?: string }
-      if (!res.ok) throw new Error((json as { error?: string }).error ?? '无法读取 .env')
-      return json as T
-    }
+    case 'load_env':
+      throw new Error('已移除 .env 导入，请在设置中手动填写供应商')
     case 'list_conversations':
       return db.conversations as T
     case 'get_conversation':
@@ -115,6 +110,15 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       delete db.conversationJson[String(args.id)]
       writeDb(db)
       return undefined as T
+    case 'rename_conversation': {
+      const conv = db.conversations.find((c) => c.id === String(args.id))
+      if (conv) {
+        conv.title = String(args.title)
+        conv.updatedAt = Date.now()
+      }
+      writeDb(db)
+      return undefined as T
+    }
     case 'mcp_list_servers':
       return db.servers as T
     case 'mcp_save_server': {
@@ -245,6 +249,7 @@ export const api = {
   saveConversation: (id: string, title: string, json: string) =>
     call<void>('save_conversation', { id, title, json }),
   deleteConversation: (id: string) => call<void>('delete_conversation', { id }),
+  renameConversation: (id: string, title: string) => call<void>('rename_conversation', { id, title }),
   listServers: () => call<McpServerConfig[]>('mcp_list_servers'),
   saveServer: (server: McpServerConfig) => call<void>('mcp_save_server', { server }),
   removeServer: (id: string) => call<void>('mcp_remove_server', { id }),

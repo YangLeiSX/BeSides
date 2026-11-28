@@ -51,12 +51,23 @@ function parseArgs(raw: string): unknown {
   }
 }
 
+const EFFORT_LABEL: Record<'low' | 'medium' | 'high' | 'off', string> = {
+  off: 'minimal',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+}
+
 export const openAIResponsesAdapter: ProviderAdapter = {
   async *stream(req: ChatRequest, cfg: ProviderConfig, signal?: AbortSignal) {
+    const effort =
+      req.reasoningEffort && req.reasoningEffort !== 'default' ? req.reasoningEffort : undefined
     const body = {
       model: req.model,
       input: convertMessages(req.messages),
       stream: true,
+      ...(req.maxTokens !== undefined ? { max_output_tokens: req.maxTokens } : {}),
+      ...(effort ? { reasoning: { effort: EFFORT_LABEL[effort] } } : {}),
       ...(req.tools?.length
         ? {
             tools: req.tools.map((t) => ({

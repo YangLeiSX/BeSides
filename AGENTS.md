@@ -20,6 +20,8 @@ src/                    React UI + TypeScript core
     kb.ts               chunking, embeddings, cosine search helpers
     memory.ts           memory types, XML injection, pipeline prompts
     memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration
+    model-meta.ts      local model catalog + /models metadata detection
+    title.ts           background conversation title generation
     providers/complete.ts  non-streaming completion for background jobs
     ipc.ts              typed wrappers over Tauri invoke (+ browser dev shim)
 src-tauri/
@@ -37,7 +39,7 @@ refs/                   cloned reference repos (not part of this project's build
 ## Hard rules
 
 1. **Never add a provider-specific branch outside `src/core/providers/`.** The unified `Message` / `ToolSchema` / `StreamEvent` model in `src/core/types.ts` is the only contract. Tool execution, memory, and KB must not know which protocol is in use.
-2. **`.env` is gitignored.** Never commit keys. Never print key values in logs, tests, or agent replies.
+2. **`.env` is gitignored.** Never commit keys. Never print key values in logs, tests, or agent replies. The product UI has no `.env` import: providers are configured manually. `.env` is only used by live tests and the dev-only app self-test.
 3. **MCP tool names are namespaced** as `<serverId>__<toolName>`. Routing uses the structured `serverId` / `remoteName` fields on `McpToolInfo` (not string splitting). Never expose raw MCP tool names to the model.
 4. **KB chunking parameters are fixed** at 1200 chars / 150 overlap for a given embedding model. Changing the embedding model requires rebuilding that library's index.
 5. **MinerU parsing goes through MCP**, not a hand-written HTTP adapter. The parser is behind an interface so the upload/convert path can be swapped.
@@ -91,6 +93,9 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Tool calls and results render as collapsed `<details>` blocks. Keep them folded by default so long JSON does not dominate the transcript.
 - MCP HTTP headers are edited as `Key: Value` lines via `src/core/mcp-headers.ts`; saving a server evicts the old session so new headers take effect immediately.
 - `mcp_list_tools` returns tools plus per-server errors. Keep surfacing those errors in the UI instead of dropping them; the chat header count is the user's signal that tools are actually loaded.
+- Memory and conversation titles run on the optional **utility model** (`utilityProviderId` / `utilityModel`), falling back to the active chat provider only when unset. Never hardcode the chat model for background jobs.
+- Title updates must use `rename_conversation`, never `save_conversation`, so a slow title job cannot overwrite newer messages.
+- Model limits come from `src/core/model-meta.ts`: local catalog first, provider `/models` metadata when it exposes limits. Most gateways do not, so the catalog is the primary source.
 - A knowledge base's embedding model is fixed at creation. Changing it clears every chunk (old vectors are invalid); never silently mix models.
 - Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
 - KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.

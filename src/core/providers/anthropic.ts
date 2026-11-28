@@ -41,15 +41,28 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
   return { system, messages: out }
 }
 
+const EFFORT_BUDGET: Record<'low' | 'medium' | 'high', number> = {
+  low: 1024,
+  medium: 4096,
+  high: 8192,
+}
+
 export const anthropicAdapter: ProviderAdapter = {
   async *stream(req: ChatRequest, cfg: ProviderConfig, signal?: AbortSignal) {
     const { system, messages } = convertMessages(req.messages)
+    const effort =
+      req.reasoningEffort && req.reasoningEffort !== 'default' && req.reasoningEffort !== 'off'
+        ? req.reasoningEffort
+        : undefined
+    const budget = effort ? EFFORT_BUDGET[effort] : 0
+    const maxTokens = Math.max(req.maxTokens ?? 4096, effort ? budget + 2048 : 0)
     const body = {
       model: req.model,
-      max_tokens: req.maxTokens ?? 4096,
+      max_tokens: maxTokens,
       messages,
       stream: true,
       ...(system ? { system } : {}),
+      ...(effort ? { thinking: { type: 'enabled', budget_tokens: budget } } : {}),
       ...(req.tools?.length
         ? {
             tools: req.tools.map((t) => ({

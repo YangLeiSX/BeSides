@@ -41,14 +41,37 @@ function convertMessages(messages: Message[]): unknown[] {
   return out
 }
 
+const EFFORT_BUDGET: Record<'low' | 'medium' | 'high', number> = {
+  low: 1024,
+  medium: 4096,
+  high: 8192,
+}
+
 export const openAIChatAdapter: ProviderAdapter = {
   async *stream(req: ChatRequest, cfg: ProviderConfig, signal?: AbortSignal) {
+    const effort =
+      req.reasoningEffort && req.reasoningEffort !== 'default' ? req.reasoningEffort : undefined
+    const isOpenAIReasoning = /gpt-5|(^|[/:])o[134](-|$)/i.test(req.model)
+    const isQwen = /qwen/i.test(req.model)
+    const effortFields = effort
+      ? isQwen
+        ? {
+            enable_thinking: effort !== 'off',
+            ...(effort === 'off' ? {} : { thinking_budget: EFFORT_BUDGET[effort] }),
+          }
+        : { reasoning_effort: effort }
+      : {}
     const body = {
       model: req.model,
       messages: convertMessages(req.messages),
       stream: true,
       ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-      ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+      ...(req.maxTokens !== undefined
+        ? isOpenAIReasoning
+          ? { max_completion_tokens: req.maxTokens }
+          : { max_tokens: req.maxTokens }
+        : {}),
+      ...effortFields,
       ...(req.tools?.length
         ? {
             tools: req.tools.map((t) =>

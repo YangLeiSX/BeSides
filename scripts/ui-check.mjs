@@ -132,6 +132,34 @@ await context.addInitScript(() => {
   }
   localStorage.setItem('besides.browserdb.v1', JSON.stringify(db))
   if (!localStorage.getItem('besides.theme.v1')) localStorage.setItem('besides.theme.v1', 'dark')
+  localStorage.setItem(
+    'besides.settings.v1',
+    JSON.stringify({
+      providers: [
+        {
+          id: 'demo',
+          name: 'Qwen · 测试',
+          protocol: 'openai-chat',
+          baseUrl: 'http://127.0.0.1:9/v1',
+          apiKey: 'demo',
+          models: ['demo-model'],
+          model: 'Qwen3.8-Flash-Next',
+          contextWindow: 131072,
+          maxOutputTokens: 32768,
+          supportsReasoning: true,
+          reasoningEffort: 'default',
+        },
+      ],
+      activeId: 'demo',
+      systemPrompt: '',
+      embedding: { baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'demo', model: 'bge-m3' },
+      mineruBaseUrl: 'http://127.0.0.1:7860/',
+      providerTools: [],
+      enableMemory: true,
+      utilityProviderId: '',
+      utilityModel: 'qwen-turbo',
+    }),
+  )
 })
 
 const page = await context.newPage()
@@ -168,6 +196,11 @@ const nav = page.locator('.nav-item')
 await nav.nth(1).click()
 await page.waitForTimeout(300)
 await shot('02-settings-dark')
+await page.setViewportSize({ width: 1280, height: 1400 })
+await page.waitForTimeout(300)
+await shot('02b-settings-tall-dark')
+await page.setViewportSize({ width: 1280, height: 820 })
+await page.waitForTimeout(200)
 await nav.nth(2).click()
 await page.waitForTimeout(300)
 await shot('03-mcp-dark')

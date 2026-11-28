@@ -1,4 +1,4 @@
-import type { ChatRequest, StreamEvent } from '../types'
+import type { ChatRequest, ReasoningEffort, StreamEvent } from '../types'
 
 export type Protocol = 'openai-chat' | 'openai-responses' | 'anthropic'
 
@@ -9,6 +9,10 @@ export interface ProviderConfig {
   baseUrl: string
   apiKey: string
   models: string[]
+  contextWindow?: number
+  maxOutputTokens?: number
+  supportsReasoning?: boolean
+  reasoningEffort?: ReasoningEffort
 }
 
 export interface ProviderAdapter {

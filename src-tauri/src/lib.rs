@@ -75,6 +75,11 @@ fn delete_conversation(id: String, store: State<'_, Store>) -> Result<(), String
 }
 
 #[tauri::command]
+fn rename_conversation(id: String, title: String, store: State<'_, Store>) -> Result<(), String> {
+    store.rename_conversation(&id, &title).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn mcp_list_servers(store: State<'_, Store>) -> Result<Vec<ServerConfig>, String> {
     let mut out = Vec::new();
     for raw in store.all_server_configs().map_err(|e| e.to_string())? {
@@ -269,6 +274,7 @@ pub fn run() {
             get_conversation,
             save_conversation,
             delete_conversation,
+            rename_conversation,
             mcp_list_servers,
             mcp_save_server,
             mcp_remove_server,

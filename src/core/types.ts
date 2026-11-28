@@ -47,6 +47,7 @@ export interface ChatRequest {
   tools?: ToolSchema[]
   temperature?: number
   maxTokens?: number
+  reasoningEffort?: ReasoningEffort
 }
 
 export type StreamEvent =
@@ -55,6 +56,8 @@ export type StreamEvent =
   | { type: 'tool_call'; id: string; name: string; args: unknown }
   | { type: 'done'; finishReason?: string }
   | { type: 'error'; message: string }
+
+export type ReasoningEffort = 'default' | 'off' | 'low' | 'medium' | 'high'
 
 export function textOf(message: Message): string {
   return message.parts

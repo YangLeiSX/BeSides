@@ -126,6 +126,17 @@ impl Store {
         Ok(())
     }
 
+    /// Update only the title, so a slow background title job cannot overwrite
+    /// messages saved after it started.
+    pub fn rename_conversation(&self, id: &str, title: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, Self::now(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn save_server(&self, id: &str, name: &str, enabled: bool, config: &str) -> Result<()> {
         let conn = self.conn()?;
         conn.execute(
@@ -364,6 +375,9 @@ mod tests {
         store.save_conversation("c1", "title", "[]").unwrap();
         assert_eq!(store.list_conversations().unwrap().len(), 1);
         assert!(store.conversation_json("c1").unwrap().is_some());
+        store.rename_conversation("c1", "新标题").unwrap();
+        assert_eq!(store.list_conversations().unwrap()[0].title, "新标题");
+        assert_eq!(store.conversation_json("c1").unwrap().unwrap(), "[]");
         let base = store.create_base("kb", "bge-m3").unwrap();
         let texts = vec!["hello".to_string(), "world".to_string()];
         let embeddings = vec![vec![1.0f32, 0.0], vec![0.0, 1.0]];
