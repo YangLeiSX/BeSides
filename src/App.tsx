@@ -1,4 +1,16 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  Children,
+  isValidElement,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
 import { chunkText, embedTexts } from './core/kb'
 import {
   api,
@@ -106,6 +118,17 @@ function bytesToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
   }
   return btoa(binary)
+}
+
+/** Resolve after the browser painted the previous state update. */
+function nextPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => resolve())
+    } else {
+      setTimeout(resolve, 0)
+    }
+  })
 }
 
 function messageText(m: Message): string {
@@ -318,38 +341,6 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   }
 }
 
-function inline(text: string): ReactNode[] {
-  const out: ReactNode[] = []
-  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:[^)\s]+\))/g
-  let last = 0
-  let match: RegExpExecArray | null
-  while ((match = re.exec(text)) !== null) {
-    if (match.index > last) out.push(text.slice(last, match.index))
-    const token = match[0]
-    if (token.startsWith('**')) {
-      out.push(<strong key={match.index}>{token.slice(2, -2)}</strong>)
-    } else if (token.startsWith('`')) {
-      out.push(
-        <code className="inline-code" key={match.index}>
-          {token.slice(1, -1)}
-        </code>,
-      )
-    } else {
-      const parsed = token.match(/\[([^\]]+)\]\((https?:[^)\s]+)\)/)
-      if (parsed) {
-        out.push(
-          <a key={match.index} href={parsed[2]} target="_blank" rel="noreferrer">
-            {parsed[1]}
-          </a>,
-        )
-      }
-    }
-    last = match.index + token.length
-  }
-  if (last < text.length) out.push(text.slice(last))
-  return out
-}
-
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false)
   const copy = async () => {
@@ -377,56 +368,50 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   )
 }
 
-function Prose({ text }: { text: string }) {
-  const lines = text.split(/\r?\n/)
-  const nodes: ReactNode[] = []
-  let list: string[] = []
-  let key = 0
-  const flush = () => {
-    if (list.length === 0) return
-    nodes.push(
-      <ul key={`ul-${key++}`}>
-        {list.map((item, i) => (
-          <li key={i}>{inline(item)}</li>
-        ))}
-      </ul>,
-    )
-    list = []
+function MarkdownCode({ className, children }: { className?: string; children?: ReactNode }) {
+  if (className) return <code className={className}>{children}</code>
+  return <code className="inline-code">{children}</code>
+}
+
+function MarkdownPre({ children }: { children?: ReactNode }) {
+  const first = Children.toArray(children)[0]
+  if (!isValidElement<{ className?: string; children?: ReactNode }>(first)) {
+    return <pre>{children}</pre>
   }
-  for (const raw of lines) {
-    const line = raw.trimEnd()
-    if (/^\s*[-*]\s+/.test(line)) {
-      list.push(line.replace(/^\s*[-*]\s+/, ''))
-      continue
-    }
-    flush()
-    if (!line.trim()) continue
-    if (/^#{1,3}\s+/.test(line)) {
-      nodes.push(<h3 key={key++}>{inline(line.replace(/^#{1,3}\s+/, ''))}</h3>)
-    } else if (/^>\s?/.test(line)) {
-      nodes.push(<blockquote key={key++}>{inline(line.replace(/^>\s?/, ''))}</blockquote>)
-    } else {
-      nodes.push(<p key={key++}>{inline(line)}</p>)
-    }
-  }
-  flush()
-  return <>{nodes}</>
+  const className = first.props.className ?? ''
+  const lang = /language-([\w-]+)/.exec(className)?.[1] ?? ''
+  const code = String(first.props.children ?? '').replace(/\n$/, '')
+  return <CodeBlock lang={lang} code={code} />
+}
+
+function MarkdownTable({ children }: { children?: ReactNode }) {
+  return (
+    <div className="table-wrap">
+      <table>{children}</table>
+    </div>
+  )
 }
 
 function RichText({ text }: { text: string }) {
-  const parts = text.split('```')
   return (
-    <>
-      {parts.map((part, i) => {
-        if (i % 2 === 1) {
-          const nl = part.indexOf('\n')
-          const lang = nl >= 0 ? part.slice(0, nl).trim() : ''
-          const code = (nl >= 0 ? part.slice(nl + 1) : part).replace(/\n$/, '')
-          return <CodeBlock key={i} lang={lang} code={code} />
-        }
-        return <Prose key={i} text={part} />
-      })}
-    </>
+    <div className="markdown">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
+        components={{
+          pre: MarkdownPre,
+          code: MarkdownCode,
+          table: MarkdownTable,
+          a: ({ href, children }) => (
+            <a href={href} target="_blank" rel="noreferrer">
+              {children}
+            </a>
+          ),
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
   )
 }
 
@@ -792,11 +777,36 @@ export default function App() {
             createdAt: Date.now(),
           },
         ]
+        setMessages(convo)
+        await nextPaint()
+
         for (const call of calls) {
           if (controller.signal.aborted) {
             aborted = true
             break
           }
+
+          const toolMessageId = uid()
+          convo = [
+            ...convo,
+            {
+              id: toolMessageId,
+              role: 'tool',
+              parts: [
+                {
+                  type: 'tool_result',
+                  id: call.id,
+                  name: call.name,
+                  content: '',
+                  status: 'running',
+                },
+              ],
+              createdAt: Date.now(),
+            },
+          ]
+          setMessages(convo)
+          await nextPaint()
+
           let content = 'unknown tool'
           let isError = false
           try {
@@ -819,22 +829,51 @@ export default function App() {
             isError = true
             content = `tool error: ${String(e)}`
           }
+
           if (controller.signal.aborted) {
+            convo = convo.map((m) =>
+              m.id === toolMessageId
+                ? {
+                    ...m,
+                    parts: [
+                      {
+                        type: 'tool_result' as const,
+                        id: call.id,
+                        name: call.name,
+                        content: '已取消',
+                        isError: true,
+                        status: 'done' as const,
+                      },
+                    ],
+                  }
+                : m,
+            )
+            setMessages(convo)
             aborted = true
             break
           }
-          convo = [
-            ...convo,
-            {
-              id: uid(),
-              role: 'tool',
-              parts: [{ type: 'tool_result', id: call.id, name: call.name, content, isError }],
-              createdAt: Date.now(),
-            },
-          ]
+
+          convo = convo.map((m) =>
+            m.id === toolMessageId
+              ? {
+                  ...m,
+                  parts: [
+                    {
+                      type: 'tool_result' as const,
+                      id: call.id,
+                      name: call.name,
+                      content,
+                      isError,
+                      status: 'done' as const,
+                    },
+                  ],
+                }
+              : m,
+          )
+          setMessages(convo)
+          await nextPaint()
         }
         if (aborted) break
-        setMessages(convo)
       }
       if (!aborted) {
         const last = convo[convo.length - 1]
@@ -2211,19 +2250,31 @@ function MessageRow({
                   </details>
                 )
               }
-              return (
-                <details className="tool-block" key={i}>
-                  <summary>
-                    <Icon name="tool" size={13} />
-                    <span>
-                      工具结果 <b>{p.name}</b>
-                    </span>
-                    {p.isError && <span className="badge danger-badge">错误</span>}
-                    <Icon name="chevron" size={13} />
-                  </summary>
-                  <pre>{p.content}</pre>
-                </details>
-              )
+              if (p.type === 'tool_result') {
+                if (p.status === 'running') {
+                  return (
+                    <div className="tool-running" key={i}>
+                      <span className="spinner" />
+                      <span>
+                        正在调用 <b>{p.name}</b>…
+                      </span>
+                    </div>
+                  )
+                }
+                return (
+                  <details className="tool-block" key={i}>
+                    <summary>
+                      <Icon name="tool" size={13} />
+                      <span>
+                        工具结果 <b>{p.name}</b>
+                      </span>
+                      {p.isError && <span className="badge danger-badge">错误</span>}
+                      <Icon name="chevron" size={13} />
+                    </summary>
+                    <pre>{p.content}</pre>
+                  </details>
+                )
+              }
             })}
           </div>
         )}
@@ -2258,7 +2309,7 @@ function ReasoningBlock({
         <Icon name="chevron" size={13} />
       </summary>
       <div className="reasoning-body">
-        <Prose text={text} />
+        <RichText text={text} />
       </div>
     </details>
   )

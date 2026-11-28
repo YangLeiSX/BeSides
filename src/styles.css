@@ -935,6 +935,109 @@ select {
   color: var(--text-2);
 }
 
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown h1,
+.markdown h2 {
+  margin: 1.1em 0 0.5em;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.markdown h1 {
+  font-size: 19px;
+}
+
+.markdown h2 {
+  font-size: 16.5px;
+}
+
+.markdown ul,
+.markdown ol {
+  margin: 0.35em 0 0.85em;
+  padding-left: 1.35em;
+}
+
+.markdown li > p {
+  margin: 0;
+}
+
+.markdown li + li {
+  margin-top: 0.18em;
+}
+
+.markdown hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 1.3em 0;
+}
+
+.markdown strong {
+  font-weight: 650;
+}
+
+.markdown del {
+  color: var(--text-3);
+}
+
+.markdown input[type='checkbox'] {
+  accent-color: var(--accent-fill);
+  margin-right: 0.4em;
+}
+
+.markdown .table-wrap {
+  margin: 0.9em 0;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.markdown table {
+  width: 100%;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.markdown th,
+.markdown td {
+  padding: 8px 12px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+
+.markdown th {
+  background: var(--surface-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.markdown tr:last-child td {
+  border-bottom: none;
+}
+
+.markdown .katex-display {
+  margin: 0.7em 0;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.markdown .katex {
+  font-size: 1.04em;
+}
+
 .msg-body a {
   color: var(--accent);
   text-decoration: none;
@@ -1105,6 +1208,32 @@ select {
   color: var(--danger);
   border-color: rgba(255, 110, 110, 0.3);
   background: var(--danger-soft);
+}
+
+.tool-running {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px dashed var(--accent-line);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.tool-running b {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+.tool-running .spinner {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
 }
 
 .typing {

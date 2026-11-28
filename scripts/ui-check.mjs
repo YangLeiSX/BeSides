@@ -46,6 +46,9 @@ await context.addInitScript(() => {
             '- 统一页面标题的字号与间距\n' +
             '- 输入框聚焦时补一圈柔和的光晕\n' +
             '- 把知识库绑定状态放进对话头部\n\n' +
+            '| 模块 | 状态 | 负责人 |\n| --- | --- | --- |\n| 导航 | 通过 | 李遥 |\n| 输入区 | 调整中 | 王珂 |\n| 知识库 | 待验收 | 陈默 |\n\n' +
+            '行内公式：$a^2 + b^2 = c^2$。\n\n' +
+            '$$\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n$$\n\n' +
             '```ts\nconst layout = { sidebar: 268, thread: 800 }\nconst gutter = layout.sidebar > 240 ? 24 : 14\nconsole.log(`gutter: ${gutter}px`)\n```',
         },
       ],

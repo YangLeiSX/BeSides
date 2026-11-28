@@ -21,6 +21,8 @@ export interface ToolResultPart {
   name: string
   content: string
   isError?: boolean
+  /** `running` while the tool has been announced but has not returned yet. */
+  status?: 'running' | 'done'
 }
 export type MessagePart = TextPart | ReasoningPart | ToolCallPart | ToolResultPart
 

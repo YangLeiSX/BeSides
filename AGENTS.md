@@ -84,7 +84,9 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Dark graphite workspace, warm paper light mode, one periwinkle ink accent, hairline dividers, serif wordmark and page titles.
 - Tokens live at the top of `src/styles.css`; theme is `data-theme="dark|light"` on `<html>`, persisted in `besides.theme.v1`, default follows the system.
 - No UI framework and no icon package: inline SVG icons in `App.tsx`.
-- Message text uses a small safe renderer (`RichText`): code fences, lists, headings, bold, inline code, links. Do not switch to `dangerouslySetInnerHTML`.
+- Message text renders through `react-markdown` with `remark-gfm` (tables, task lists, strikethrough) and `remark-math` + `rehype-katex` (inline `$...$`, block `$$...$$`). `katex/dist/katex.min.css` is imported in `main.tsx`; fonts are bundled and CSP allows `font-src 'self' data:`.
+- Custom Markdown components keep the product's code block (language label + copy) and wrap tables in a horizontally scrollable container. Do not switch to `dangerouslySetInnerHTML`; `rehype-raw` must not be added.
+- Tool execution is announced before it runs: `runChat` writes the assistant tool-call message, then a `tool_result` part with `status: 'running'` ("正在调用 …"), waits one paint frame, executes, then replaces it with the collapsed result. Keep this ordering when changing the loop.
 - Reasoning (`reasoning_content` / Anthropic thinking / Responses reasoning) is stored as a `reasoning` part for display only. It is auto-collapsed after the answer starts and **must never be sent back to a provider**; the adapters ignore it when converting messages.
 - Tool calls and results render as collapsed `<details>` blocks. Keep them folded by default so long JSON does not dominate the transcript.
 - MCP HTTP headers are edited as `Key: Value` lines via `src/core/mcp-headers.ts`; saving a server evicts the old session so new headers take effect immediately.
