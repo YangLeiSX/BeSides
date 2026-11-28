@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseActions, parseExtracted, parseGatekeeper } from '../src/core/memory-pipeline'
+import { normalizeActions, parseActions, parseExtracted, parseGatekeeper } from '../src/core/memory-pipeline'
 
 describe('memory pipeline parsers', () => {
   it('parses gatekeeper XML with tolerance', () => {
@@ -24,5 +24,21 @@ describe('memory pipeline parsers', () => {
       { index: 1, action: 'MERGE', targetId: 'mem_1' },
     ])
     expect(parseActions('no json')).toEqual([])
+  })
+
+  it('shifts 1-based indices and falls back to NEW when output is unusable', () => {
+    expect(normalizeActions([{ index: 1, action: 'NEW' }, { index: 2, action: 'SKIP' }], 2)).toEqual([
+      { index: 0, action: 'NEW' },
+      { index: 1, action: 'SKIP' },
+    ])
+    expect(normalizeActions([], 3)).toEqual([
+      { index: 0, action: 'NEW' },
+      { index: 1, action: 'NEW' },
+      { index: 2, action: 'NEW' },
+    ])
+    expect(normalizeActions([{ index: 9, action: 'NEW' }], 2)).toEqual([
+      { index: 0, action: 'NEW' },
+      { index: 1, action: 'NEW' },
+    ])
   })
 })

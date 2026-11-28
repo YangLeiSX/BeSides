@@ -46,6 +46,25 @@ export function parseActions(text: string): MemoryAction[] {
   }
 }
 
+/**
+ * Repair model output: some models answer with 1-based indices, and a broken
+ * response should never silently drop every extracted fact.
+ */
+export function normalizeActions(decisions: MemoryAction[], itemCount: number): MemoryAction[] {
+  const valid = (d: MemoryAction) =>
+    Number.isInteger(d.index) && d.index >= 0 && d.index < itemCount
+  // A response that never mentions index 0 and stays within 1..itemCount is 1-based.
+  const looksOneBased =
+    itemCount > 1 &&
+    decisions.length > 0 &&
+    decisions.every((d) => Number.isInteger(d.index) && d.index >= 1 && d.index <= itemCount)
+  const list = (looksOneBased ? decisions.map((d) => ({ ...d, index: d.index - 1 })) : decisions).filter(valid)
+  if (list.length === 0) {
+    return Array.from({ length: itemCount }, (_, index) => ({ index, action: 'NEW' as const }))
+  }
+  return list
+}
+
 function conversationText(messages: Message[]): string {
   return messages
     .filter((m) => m.role === 'user' || m.role === 'assistant')
@@ -54,12 +73,18 @@ function conversationText(messages: Message[]): string {
     .slice(-8000)
 }
 
+export interface MemoryStore {
+  listMemories(): Promise<Array<Record<string, unknown>>>
+  saveMemory(entry: Record<string, unknown>): Promise<void>
+}
+
 /** Kelivo-style four-stage background pipeline: Gatekeeper -> Extract -> Smart Add -> (Distill is deferred). */
 export async function runMemoryPipeline(
   messages: Message[],
   config: ProviderConfig,
   model: string,
   scope: 'global' | 'assistant' = 'global',
+  store: MemoryStore = api,
 ): Promise<number> {
   if (messages.length === 0) return 0
   const convo = conversationText(messages)
@@ -72,7 +97,7 @@ export async function runMemoryPipeline(
   )
   if (!parseGatekeeper(gate)) return 0
 
-  const existing = await api.listMemories()
+  const existing = await store.listMemories()
   const extracted = parseExtracted(
     await complete(
       EXTRACT_PROMPT.replace('{{existingMemory}}', JSON.stringify(existing)).replace('{{conversation}}', convo),
@@ -83,16 +108,19 @@ export async function runMemoryPipeline(
   )
   if (extracted.length === 0) return 0
 
-  const decisions = parseActions(
-    await complete(
-      SMART_ADD_BATCH_PROMPT.replace('{{entriesText}}', JSON.stringify(existing)).replace(
-        '{{itemsText}}',
-        JSON.stringify(extracted.map((item, index) => ({ index, ...item }))),
+  const decisions = normalizeActions(
+    parseActions(
+      await complete(
+        SMART_ADD_BATCH_PROMPT.replace('{{entriesText}}', JSON.stringify(existing)).replace(
+          '{{itemsText}}',
+          JSON.stringify(extracted.map((item, index) => ({ index, ...item }))),
+        ),
+        config,
+        model,
+        512,
       ),
-      config,
-      model,
-      512,
     ),
+    extracted.length,
   )
 
   let saved = 0
@@ -110,7 +138,7 @@ export async function runMemoryPipeline(
       relatedIds: decision.action === 'MERGE' && decision.targetId ? [decision.targetId] : [],
       createdAt: now,
     }
-    await api.saveMemory(entry as Record<string, unknown>)
+    await store.saveMemory(entry as Record<string, unknown>)
     saved += 1
   }
   return saved

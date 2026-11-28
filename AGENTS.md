@@ -17,12 +17,15 @@ src/                    React UI + TypeScript core
     providers/          openai-chat / openai-responses / anthropic adapters
     kb.ts               chunking, embeddings, cosine search helpers
     memory.ts           memory types, XML injection, pipeline prompts
-    ipc.ts              typed wrappers over Tauri invoke
+    memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration
+    providers/complete.ts  non-streaming completion for background jobs
+    ipc.ts              typed wrappers over Tauri invoke (+ browser dev shim)
 src-tauri/
   src/mcp.rs            MCP client: Streamable HTTP + STDIO, JSON-RPC, tool registry
   src/store.rs          SQLite: conversations, servers, KB, memories
   src/lib.rs            command handlers + app bootstrap
-tests/                  vitest unit tests for TS core
+  capabilities/         Tauri ACL (http scope is required or every fetch is denied)
+tests/                  vitest unit tests; live-*.test.ts are gated by BESIDES_LIVE=1
 docs/decisions.md       key decisions in grilling Q&A format
 progress.md             cross-session handoff ledger (always update before ending a session)
 refs/                   cloned reference repos (not part of this project's build)
@@ -47,13 +50,29 @@ refs/                   cloned reference repos (not part of this project's build
 | `npm run build` | typecheck + vite bundle |
 | `npm run tauri dev` | desktop dev mode |
 | `cd src-tauri && cargo test` | Rust unit tests |
+| `cd src-tauri && cargo test -- --ignored` | live MCP tests (needs MinerU + uvx) |
+| `BESIDES_LIVE=1 npx vitest run tests/live-*.test.ts` | live chat / tools / embeddings / memory against `.env` |
 | `npm run tauri:build` | release bundles |
+
+On Windows PowerShell use `$env:BESIDES_LIVE='1'; npx vitest run tests/live-*.test.ts`.
+
+### End-to-end self-test inside the real app
+
+```powershell
+$env:VITE_BESIDES_SELFTEST='1'; npm run tauri dev
+```
+
+It drives the real send path, KB add/search (real embeddings), and MCP registration/upload, then writes
+`%APPDATA%\com.local.besides\selftest*.log`. Omit the variable for normal runs; the code is dead otherwise.
 
 ## Verification surface
 
-- TS: SSE parsing, three provider adapters, chunking/cosine/search, memory XML.
-- Rust: SSE JSON-RPC parsing, SQLite round-trip, KB cosine search.
-- Manual: real endpoint from `.env`, MCP handshake with MinerU Gradio server, one PDF through KB.
+- TS unit: SSE parsing, three provider adapters, chunking/cosine/search, memory XML, embedding batch, memory pipeline repair.
+- TS live (`BESIDES_LIVE=1`): real streaming chat, real function-call round trip, real bge-m3 1024-dim embeddings, real memory extraction.
+- Rust unit: SSE/JSON-RPC parsing, SQLite round-trip, KB cosine search.
+- Rust live (`--ignored`): Gradio HTTP `tools/list` and uvx STDIO `tools/list` (proves no notification deadlock).
+- App self-test: send + SQLite save, KB create/embed/add/search/delete, MCP register/list/upload.
+- Known server-side blocker: MinerU `convert_handler` over Gradio MCP returns `pop index out of range` on this deployment; the native Gradio call works. See `progress.md`.
 
 ## Notes
 

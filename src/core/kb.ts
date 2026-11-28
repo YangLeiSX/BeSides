@@ -37,18 +37,29 @@ export interface EmbeddingConfig {
 export async function embedTexts(texts: string[], cfg: EmbeddingConfig): Promise<number[][]> {
   if (texts.length === 0) return []
   const fetchFn = await getFetch()
-  const res = await fetchFn(joinUrl(cfg.baseUrl, 'embeddings'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
-    body: JSON.stringify({ input: texts, model: cfg.model }),
-  })
-  if (!res.ok) throw new Error(`embedding HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)
-  const json = (await res.json()) as { data?: Array<{ embedding?: number[]; index?: number }> }
-  const rows = json.data ?? []
-  return rows
-    .slice()
-    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
-    .map((r) => r.embedding ?? [])
+  const batchSize = 50
+  const out: number[][] = []
+  for (let start = 0; start < texts.length; start += batchSize) {
+    const batch = texts.slice(start, start + batchSize)
+    const res = await fetchFn(joinUrl(cfg.baseUrl, 'embeddings'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+      body: JSON.stringify({ input: batch, model: cfg.model }),
+    })
+    if (!res.ok) {
+      throw new Error(`embedding HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)
+    }
+    const json = (await res.json()) as { data?: Array<{ embedding?: number[]; index?: number }> }
+    const rows = (json.data ?? [])
+      .slice()
+      .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+      .map((r) => r.embedding ?? [])
+    if (rows.length !== batch.length) {
+      throw new Error(`embedding 返回 ${rows.length} 条，但请求了 ${batch.length} 条`)
+    }
+    out.push(...rows)
+  }
+  return out
 }
 
 export interface Scored {

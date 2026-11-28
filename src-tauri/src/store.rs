@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 #[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct Conversation {
     pub id: String,
     pub title: String,
@@ -14,6 +15,7 @@ pub struct Conversation {
 }
 
 #[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct KnowledgeBase {
     pub id: i64,
     pub name: String,
@@ -22,6 +24,7 @@ pub struct KnowledgeBase {
 }
 
 #[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     pub text: String,
     pub filename: String,
@@ -131,10 +134,6 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    pub fn server_configs(&self) -> Result<Vec<String>> {
-        self.configs("SELECT config FROM mcp_servers WHERE enabled = 1")
-    }
-
     pub fn all_server_configs(&self) -> Result<Vec<String>> {
         self.configs("SELECT config FROM mcp_servers")
     }
@@ -142,6 +141,13 @@ impl Store {
     pub fn remove_server(&self, id: &str) -> Result<()> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn delete_base(&self, id: i64) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM kb_chunks WHERE base_id = ?1", params![id])?;
+        conn.execute("DELETE FROM kb_bases WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -251,6 +257,12 @@ impl Store {
                 get("assistantId"), get("status"), related, created_at
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
         Ok(())
     }
 

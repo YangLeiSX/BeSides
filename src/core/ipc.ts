@@ -75,9 +75,13 @@ function writeDb(db: LocalDb) {
 async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   const db = readDb()
   switch (cmd) {
-    case 'load_env':
-      // Browsers cannot read arbitrary local files. Configure providers manually in Settings.
-      return {} as T
+    case 'load_env': {
+      // Dev-only bridge configured in vite.config.ts; values stay on localhost.
+      const res = await fetch('/__besides_env')
+      const json = (await res.json()) as Record<string, string> | { error?: string }
+      if (!res.ok) throw new Error((json as { error?: string }).error ?? '无法读取 .env')
+      return json as T
+    }
     case 'list_conversations':
       return db.conversations as T
     case 'get_conversation':
@@ -128,6 +132,13 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       writeDb(db)
       return base.id as T
     }
+    case 'kb_delete_base': {
+      const id = Number(args.baseId)
+      db.bases = db.bases.filter((b) => b.id !== id)
+      db.chunks = db.chunks.filter((c) => c.baseId !== id)
+      writeDb(db)
+      return undefined as T
+    }
     case 'kb_add_document': {
       const texts = args.texts as string[]
       const embeddings = args.embeddings as number[][]
@@ -160,6 +171,10 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
     }
     case 'upload_dir':
       return '/tmp/besides-uploads' as T
+    case 'write_debug_log':
+      console.log(`[besides ${String(args.name)}]`, args.text)
+      localStorage.setItem(`besides.${String(args.name)}`, String(args.text))
+      return `localStorage:besides.${String(args.name)}` as T
     case 'write_upload_file':
       throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
     case 'memory_list':
@@ -168,6 +183,11 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       const entry = args.entry as Record<string, unknown>
       const id = String(entry.id)
       db.memories = [entry, ...db.memories.filter((m) => String(m.id) !== id)]
+      writeDb(db)
+      return undefined as T
+    }
+    case 'memory_delete': {
+      db.memories = db.memories.filter((m) => String(m.id) !== String(args.id))
       writeDb(db)
       return undefined as T
     }
@@ -195,7 +215,8 @@ export const api = {
     call<unknown>('mcp_call_tool', { serverId, name, args }),
   listBases: () => call<KnowledgeBase[]>('kb_list_bases'),
   createBase: (name: string, embeddingModel: string) =>
-    call<KnowledgeBase>('kb_create_base', { name, embeddingModel }),
+    call<number>('kb_create_base', { name, embeddingModel }),
+  deleteBase: (baseId: number) => call<void>('kb_delete_base', { baseId }),
   addDocument: (baseId: number, filename: string, texts: string[], embeddings: number[][]) =>
     call<number>('kb_add_document', { baseId, filename, texts, embeddings }),
   searchBase: (baseId: number, embedding: number[], topK: number) =>
@@ -205,7 +226,9 @@ export const api = {
       topK,
     }),
   uploadDir: () => call<string>('upload_dir'),
+  writeDebugLog: (name: string, text: string) => call<string>('write_debug_log', { name, text }),
   writeUploadFile: (name: string, data: number[]) => call<string>('write_upload_file', { name, data }),
   listMemories: () => call<Array<Record<string, unknown>>>('memory_list'),
   saveMemory: (entry: Record<string, unknown>) => call<void>('memory_save', { entry }),
+  deleteMemory: (id: string) => call<void>('memory_delete', { id }),
 }

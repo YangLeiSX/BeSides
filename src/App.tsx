@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { chunkText, embedTexts } from './core/kb'
 import {
   api,
@@ -7,7 +7,7 @@ import {
   type McpServerConfig,
   type McpToolInfo,
 } from './core/ipc'
-import { buildMemoryXml, type MemoryEntry } from './core/memory'
+import { buildMemoryXml, MEMORY_TYPES, type MemoryEntry, type MemoryType } from './core/memory'
 import { runMemoryPipeline } from './core/memory-pipeline'
 import { adapters, type ProviderConfig } from './core/providers'
 import type { ChatRequest, Message, StreamEvent, ToolSchema } from './core/types'
@@ -90,6 +90,13 @@ export default function App() {
   const [servers, setServers] = useState<McpServerConfig[]>([])
   const [kbSearch, setKbSearch] = useState('')
   const [kbHits, setKbHits] = useState<Array<{ text: string; filename: string; score: number }>>([])
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState('')
+  const bootstrapped = useRef(false)
+  const autoSent = useRef(false)
+  const autoLogged = useRef(false)
+  const kbRan = useRef(false)
+  const mcpRan = useRef(false)
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings))
@@ -147,6 +154,10 @@ export default function App() {
       setError('请先在设置中配置并选择一个模型供应商')
       return
     }
+    if (!provider.model.trim()) {
+      setError('当前供应商没有填写模型 ID，请在设置中补全')
+      return
+    }
     const userMessage: Message = {
       id: uid(),
       role: 'user',
@@ -154,6 +165,7 @@ export default function App() {
       createdAt: Date.now(),
     }
     let convo: Message[] = [...messages, userMessage]
+    let ok = true
     const targetId = activeId || uid()
     setMessages(convo)
     setInput('')
@@ -207,6 +219,7 @@ export default function App() {
         }
         const generator = adapters[provider.protocol].stream(request, provider)
         let answer = ''
+        let streamError = ''
         const calls: Array<{ id: string; name: string; args: unknown }> = []
         for await (const event of generator as AsyncGenerator<StreamEvent>) {
           if (event.type === 'text_delta') {
@@ -223,8 +236,14 @@ export default function App() {
           } else if (event.type === 'tool_call') {
             calls.push({ id: event.id, name: event.name, args: event.args })
           } else if (event.type === 'error') {
+            streamError = event.message
             setError(event.message)
           }
+        }
+        if (streamError && !answer && calls.length === 0) {
+          // Never persist a fake empty assistant turn for a failed request.
+          ok = false
+          break
         }
         if (calls.length === 0) {
           convo = [
@@ -292,6 +311,7 @@ export default function App() {
         setMessages(convo)
       }
     } catch (e) {
+      ok = false
       setError(String(e))
     } finally {
       if (!activeId) setActiveId(targetId)
@@ -301,7 +321,7 @@ export default function App() {
       } catch (e) {
         setError(`会话保存失败: ${String(e)}`)
       }
-      if (settings.enableMemory) {
+      if (ok && settings.enableMemory) {
         void runMemoryPipeline(convo, provider, provider.model)
           .then(() => refreshAll())
           .catch((e) => setError(`记忆整理失败: ${String(e)}`))
@@ -310,32 +330,223 @@ export default function App() {
     }
   }
 
-  const loadEnv = async () => {
+  const loadEnv = async (silent = false) => {
     try {
       const env = await api.loadEnv(settings.envPath)
+      const baseUrl = (env.LLM_BASE_URL ?? '').trim()
+      const model = (env.LLM_MODEL_ID ?? '').trim()
+      if (!baseUrl || !model) {
+        throw new Error('.env 缺少 LLM_BASE_URL 或 LLM_MODEL_ID')
+      }
       const provider: ProviderSetting = {
         id: 'env-llm',
-        name: 'Env Provider',
+        name: `Env · ${model}`,
         protocol: 'openai-chat',
-        baseUrl: env.LLM_BASE_URL ?? '',
-        apiKey: env.LLM_API_KEY ?? '',
-        models: [env.LLM_MODEL_ID ?? ''],
-        model: env.LLM_MODEL_ID ?? '',
+        baseUrl,
+        apiKey: (env.LLM_API_KEY ?? '').trim(),
+        models: [model],
+        model,
       }
       setSettings((s) => ({
         ...s,
         providers: [provider, ...s.providers.filter((p) => p.id !== provider.id)],
         activeId: provider.id,
         embedding: {
-          baseUrl: env.EMBED_BASE_URL ?? s.embedding.baseUrl,
-          apiKey: env.EMBED_API_KEY ?? s.embedding.apiKey,
-          model: env.EMBED_MODEL_ID ?? s.embedding.model,
+          baseUrl: env.EMBED_BASE_URL?.trim() || s.embedding.baseUrl,
+          apiKey: env.EMBED_API_KEY?.trim() || s.embedding.apiKey,
+          model: env.EMBED_MODEL_ID?.trim() || s.embedding.model,
         },
-        mineruBaseUrl: env.MINERU_BASE_URL ?? s.mineruBaseUrl,
+        mineruBaseUrl: env.MINERU_BASE_URL?.trim() || s.mineruBaseUrl,
       }))
       setError('')
+      setTestResult(`已从 .env 载入 ${model}`)
+      return provider
     } catch (e) {
+      if (!silent) setError(`读取 .env 失败：${String(e)}`)
+      return null
+    }
+  }
+
+  // First run: pull the provider from .env so chat works without manual setup.
+  useEffect(() => {
+    if (bootstrapped.current) return
+    bootstrapped.current = true
+    if (settings.providers.length === 0) {
+      void loadEnv(true)
+    } else if (!settings.providers.some((p) => p.id === settings.activeId)) {
+      setSettings((s) => ({ ...s, activeId: s.providers[0]?.id ?? '' }))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Dev-only end-to-end probe that drives the real send() path:
+  //   $env:VITE_BESIDES_SELFTEST='1'; npm run tauri dev
+  useEffect(() => {
+    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
+    if (!settings.activeId || busy || autoSent.current) return
+    autoSent.current = true
+    setInput('只回复两个字母：ok')
+  }, [settings.activeId, busy])
+
+  useEffect(() => {
+    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
+    if (input !== '只回复两个字母：ok' || busy) return
+    void send()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [input, busy])
+
+  useEffect(() => {
+    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
+    if (busy || messages.length < 2 || autoLogged.current) return
+    autoLogged.current = true
+    void (async () => {
+      const last = messages[messages.length - 1]
+      const text = last.parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
+      const conversations = await api.listConversations().catch(() => [])
+      const stored = conversations.find((c) => c.id === activeId)
+      await api.writeDebugLog(
+        'selftest.log',
+        [
+          `provider=${settings.activeId}`,
+          `messages=${messages.length}`,
+          `lastRole=${last.role}`,
+          `lastText=${JSON.stringify(text.slice(0, 80))}`,
+          `savedConversation=${stored ? 'yes' : 'no'}`,
+          `error=${error || 'none'}`,
+        ].join('\n'),
+      )
+    })()
+  }, [busy, messages, settings.activeId, activeId, error])
+
+  // Dev-only KB probe: real embeddings -> SQLite add -> cosine search -> cleanup.
+  useEffect(() => {
+    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
+    if (!settings.embedding.baseUrl || !settings.embedding.model || kbRan.current) return
+    kbRan.current = true
+    void (async () => {
+      const lines: string[] = []
+      let baseId = 0
+      try {
+        baseId = await api.createBase('selftest-kb', settings.embedding.model)
+        lines.push(`createBase=${baseId}`)
+        const texts = [
+          'BeSides 使用 Tauri v2 和 React 构建桌面应用。',
+          '知识库使用 bge-m3 远程嵌入模型。',
+          'MinerU 负责解析 PDF 与扫描件。',
+        ]
+        const vectors = await embedTexts(texts, settings.embedding)
+        lines.push(`vectors=${vectors.length}x${vectors[0]?.length ?? 0}`)
+        const count = await api.addDocument(baseId, 'selftest.txt', texts, vectors)
+        lines.push(`addDocument=${count}`)
+        const query = (await embedTexts(['嵌入模型是什么'], settings.embedding))[0] ?? []
+        const hits = await api.searchBase(baseId, query, 2)
+        lines.push(
+          `hits=${JSON.stringify(
+            hits.map((h) => ({ file: h.filename, score: Number(h.score.toFixed(3)), text: h.text.slice(0, 18) })),
+          )}`,
+        )
+      } catch (e) {
+        lines.push(`exception=${String(e)}`)
+      } finally {
+        if (baseId) {
+          try {
+            await api.deleteBase(baseId)
+            lines.push('cleaned up')
+          } catch (e) {
+            lines.push(`cleanup failed=${String(e)}`)
+          }
+        }
+      }
+      await api.writeDebugLog('selftest-kb.log', lines.join('\n'))
+    })()
+  }, [settings.embedding])
+
+  // Dev-only MCP probe: register both MinerU servers, list tools, upload one file.
+  useEffect(() => {
+    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
+    if (!settings.mineruBaseUrl || mcpRan.current) return
+    mcpRan.current = true
+    void (async () => {
+      const lines: string[] = []
+      const base = settings.mineruBaseUrl.replace(/\/+$/, '')
+      try {
+        await api.saveServer({
+          id: 'selftest-gradio',
+          name: 'selftest gradio',
+          enabled: true,
+          transport: { type: 'http', url: `${base}/gradio_api/mcp/`, headers: {} },
+        })
+        const dir = await api.uploadDir()
+        await api.saveServer({
+          id: 'selftest-upload',
+          name: 'selftest upload',
+          enabled: true,
+          transport: {
+            type: 'stdio',
+            command: 'uvx',
+            args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', `${base}/`, dir],
+            env: {},
+          },
+        })
+        const listed = await api.listTools()
+        lines.push(`tools=${JSON.stringify(listed.map((t) => t.name))}`)
+        const uploadTool = listed.find((t) => t.remoteName === 'upload_file_to_gradio')
+        if (uploadTool) {
+          const path = await api.writeUploadFile('selftest.txt', Array.from(new TextEncoder().encode('hello mineru')))
+          const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
+          lines.push(`upload=${resultText(uploaded).slice(0, 120)}`)
+        } else {
+          lines.push('upload tool missing')
+        }
+      } catch (e) {
+        lines.push(`exception=${String(e)}`)
+      } finally {
+        await api.removeServer('selftest-upload').catch(() => undefined)
+        await api.removeServer('selftest-gradio').catch(() => undefined)
+      }
+      await api.writeDebugLog('selftest-mcp.log', lines.join('\n'))
+    })()
+  }, [settings.mineruBaseUrl])
+
+  const testConnection = async () => {
+    const provider = settings.providers.find((p) => p.id === settings.activeId)
+    if (!provider) {
+      setTestResult('')
+      setError('请先选择一个模型供应商')
+      return
+    }
+    setTesting(true)
+    setTestResult('测试中…')
+    setError('')
+    try {
+      const request: ChatRequest = {
+        model: provider.model,
+        messages: [
+          {
+            id: 'test',
+            role: 'user',
+            parts: [{ type: 'text', text: '只回复两个字母：ok' }],
+            createdAt: Date.now(),
+          },
+        ],
+      }
+      let text = ''
+      let failure = ''
+      for await (const event of adapters[provider.protocol].stream(request, provider)) {
+        if (event.type === 'text_delta') text += event.text
+        if (event.type === 'error') failure = event.message
+      }
+      if (failure) {
+        setTestResult(`连接失败：${failure}`)
+        setError(failure)
+      } else {
+        setTestResult(`连接成功：${(text.trim() || '(空回复)').slice(0, 60)}`)
+      }
+    } catch (e) {
+      setTestResult(`连接失败：${String(e)}`)
       setError(String(e))
+    } finally {
+      setTesting(false)
     }
   }
 
@@ -350,16 +561,23 @@ export default function App() {
       if (mineru) {
         const bytes = new Uint8Array(await file.arrayBuffer())
         const path = await api.writeUploadFile(file.name, Array.from(bytes))
-        const uploadTool = tools.find((t) => t.remoteName.toLowerCase().includes('upload'))
+        const uploadTool = tools.find((t) => t.remoteName === 'upload_file_to_gradio')
         const convertTool = tools.find((t) => t.remoteName === 'convert_handler')
         if (!uploadTool || !convertTool) throw new Error('MinerU MCP 工具未就绪，请先在 MCP 页面注册并刷新工具')
-        const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { path })
+        // The official Gradio uploader takes `file` (absolute local path), not `path`.
+        const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
+        if ((uploaded as { isError?: boolean })?.isError) {
+          throw new Error(`MinerU 上传失败：${resultText(uploaded)}`)
+        }
         const url = String(
           (uploaded as { url?: string; path?: string })?.url ??
             (uploaded as { path?: string })?.path ??
             resultText(uploaded),
         )
         const converted = await api.callTool(convertTool.serverId, convertTool.remoteName, { file_path: url })
+        if ((converted as { isError?: boolean })?.isError) {
+          throw new Error(`MinerU 转换失败：${resultText(converted)}`)
+        }
         texts = chunkText(resultText(converted))
       } else {
         texts = chunkText(await file.text())
@@ -485,7 +703,17 @@ export default function App() {
               {error && <div className="error">{error}</div>}
             </div>
             <div className="composer">
-              <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder="输入消息…" />
+              <textarea
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    void send()
+                  }
+                }}
+                placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
+              />
               <button className="primary" disabled={busy} onClick={() => void send()}>
                 {busy ? '生成中…' : '发送'}
               </button>
@@ -501,8 +729,12 @@ export default function App() {
                 <label>.env 路径</label>
                 <input value={settings.envPath} onChange={(e) => setSettings({ ...settings, envPath: e.target.value })} />
                 <button onClick={() => void loadEnv()}>从 .env 加载</button>
+                <button disabled={testing} onClick={() => void testConnection()}>
+                  {testing ? '测试中…' : '测试连接'}
+                </button>
               </div>
               <div className="hint">密钥只保存在本机 localStorage，不会写进代码库。</div>
+              {testResult && <div className={testResult.startsWith('连接成功') ? 'hint' : 'error'}>{testResult}</div>}
             </div>
             {settings.providers.map((p) => (
               <div className="card" key={p.id}>
@@ -597,7 +829,7 @@ export default function App() {
             <h2>MCP 服务</h2>
             <button onClick={() => void refreshAll()}>刷新工具</button>
             <button onClick={() => void registerMineru()}>一键注册 MinerU MCP</button>
-            <div className="hint">会注册 gradio（HTTP）与 upload_files_to_gradio（STDIO，需要 uvx）两个服务。</div>
+            <div className="hint">会注册 gradio（HTTP）与 upload_file_to_gradio（STDIO，需要 uvx）两个服务。</div>
             <div className="card">
               <h3>已注册工具（{tools.length}）</h3>
               {tools.map((t) => <span className="tool-chip" key={t.name}>{t.name}</span>)}
@@ -640,7 +872,19 @@ export default function App() {
             </div>
             {bases.map((b) => (
               <div className="card" key={b.id}>
-                <strong>{b.name}</strong> <span className="hint">{b.embeddingModel}</span>
+                <div className="row">
+                  <strong>{b.name}</strong> <span className="hint">{b.embeddingModel}</span>
+                  <button
+                    onClick={async () => {
+                      if (!confirm(`删除知识库「${b.name}」及其全部分块？`)) return
+                      await api.deleteBase(b.id)
+                      if (activeBase === b.id) setActiveBase(0)
+                      await refreshAll()
+                    }}
+                  >
+                    删除
+                  </button>
+                </div>
               </div>
             ))}
             <div className="card">
@@ -680,9 +924,54 @@ export default function App() {
           <div className="page">
             <h2>长期记忆</h2>
             <button onClick={() => void refreshAll()}>刷新</button>
+            <div className="card">
+              <h3>手动添加</h3>
+              <div className="row">
+                <select id="mem-type" defaultValue="identity">
+                  {MEMORY_TYPES.map((t) => (
+                    <option key={t} value={t}>{t}</option>
+                  ))}
+                </select>
+                <input id="mem-content" placeholder="记忆内容" style={{ flex: 1 }} />
+                <button
+                  onClick={async () => {
+                    const type = (document.getElementById('mem-type') as HTMLSelectElement | null)?.value as
+                      | MemoryType
+                      | undefined
+                    const content = (document.getElementById('mem-content') as HTMLInputElement | null)?.value.trim()
+                    if (!type || !content) return
+                    const entry: MemoryEntry = {
+                      id: `mem_${Date.now()}`,
+                      type,
+                      content,
+                      source: 'manual',
+                      scope: 'global',
+                      status: 'active',
+                      createdAt: Date.now(),
+                    }
+                    await api.saveMemory(entry as unknown as Record<string, unknown>)
+                    const el = document.getElementById('mem-content') as HTMLInputElement | null
+                    if (el) el.value = ''
+                    await refreshAll()
+                  }}
+                >
+                  添加
+                </button>
+              </div>
+            </div>
             {memories.map((m) => (
               <div className="card" key={String(m.id)}>
-                <span className="hint">{String(m.type)} · {String(m.scope)} · {String(m.status)}</span>
+                <div className="row">
+                  <span className="hint">{String(m.type)} · {String(m.scope)} · {String(m.status)}</span>
+                  <button
+                    onClick={async () => {
+                      await api.deleteMemory(String(m.id))
+                      await refreshAll()
+                    }}
+                  >
+                    删除
+                  </button>
+                </div>
                 <div>{String(m.content)}</div>
               </div>
             ))}

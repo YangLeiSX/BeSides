@@ -34,6 +34,7 @@ pub struct ServerConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolInfo {
     pub name: String,
     pub description: Option<String>,
@@ -342,5 +343,69 @@ mod tests {
         assert_eq!(parse_response(sse, 8, true).unwrap()["id"], 8);
         let stdio = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n";
         assert_eq!(parse_response(stdio, 9, false).unwrap()["id"], 9);
+    }
+
+    #[test]
+    #[ignore = "spawns uvx and needs the MinerU Gradio server"]
+    fn lists_tools_from_live_stdio_uploader() {
+        use super::{list_tools, McpState, ServerConfig, Transport};
+
+        let dir = std::env::temp_dir().join("besides-mcp-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = McpState::default();
+        state.servers.lock().unwrap().insert(
+            "upload".to_string(),
+            ServerConfig {
+                id: "upload".to_string(),
+                name: "Upload".to_string(),
+                enabled: true,
+                transport: Transport::Stdio {
+                    command: "uvx".to_string(),
+                    args: vec![
+                        "--from".to_string(),
+                        "gradio[mcp]".to_string(),
+                        "gradio".to_string(),
+                        "upload-mcp".to_string(),
+                        "http://127.0.0.1:7860/".to_string(),
+                        dir.to_string_lossy().to_string(),
+                    ],
+                    env: Default::default(),
+                },
+            },
+        );
+        let tools = list_tools(&state).expect("stdio tools/list should not hang");
+        assert!(tools.iter().any(|t| t.remote_name == "upload_file_to_gradio"));
+        let mut children = state.children.lock().unwrap();
+        if let Some(mut child) = children.remove("upload") {
+            let _ = child.kill();
+        }
+        drop(children);
+    }
+
+    #[test]
+    #[ignore = "requires the self-hosted MinerU Gradio server (set MINERU_MCP_URL to override)"]
+    fn lists_tools_from_live_gradio_mcp() {
+        use super::{list_tools, McpState, ServerConfig, Transport};
+        use std::collections::HashMap;
+
+        let state = McpState::default();
+        let url = std::env::var("MINERU_MCP_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:7860/gradio_api/mcp/".to_string());
+        state.servers.lock().unwrap().insert(
+            "mineru".to_string(),
+            ServerConfig {
+                id: "mineru".to_string(),
+                name: "MinerU".to_string(),
+                enabled: true,
+                transport: Transport::Http { url, headers: HashMap::new() },
+            },
+        );
+        let tools = list_tools(&state).expect("tools/list should succeed");
+        assert!(
+            tools.iter().any(|t| t.remote_name == "convert_handler"),
+            "expected convert_handler, got {:?}",
+            tools.iter().map(|t| t.remote_name.clone()).collect::<Vec<_>>()
+        );
+        assert!(tools.iter().all(|t| t.name.starts_with("mineru__")));
     }
 }

@@ -8,13 +8,38 @@ use std::sync::Mutex;
 use store::Store;
 use tauri::{Manager, State};
 
-#[tauri::command]
-fn load_env(path: String) -> Result<HashMap<String, String>, String> {
-    let path = std::path::Path::new(&path);
-    if path.file_name().and_then(|n| n.to_str()) != Some(".env") {
-        return Err("only a file named .env may be loaded".to_string());
+/// Resolve the `.env` file: use the requested path when it exists, otherwise fall back
+/// to the app data dir, the executable dir, the working dir and its parent.
+fn resolve_env_path(requested: &str, app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    let mut candidates = vec![std::path::PathBuf::from(requested)];
+    if let Ok(dir) = app.path().app_data_dir() {
+        candidates.push(dir.join(".env"));
     }
-    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join(".env"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(".env"));
+        candidates.push(cwd.join("..").join(".env"));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(".env") && p.is_file())
+}
+
+#[tauri::command]
+fn load_env(path: String, app: tauri::AppHandle) -> Result<HashMap<String, String>, String> {
+    if std::path::Path::new(&path).file_name().and_then(|n| n.to_str()) != Some(".env") {
+        return Err("只能加载名为 .env 的文件".to_string());
+    }
+    let path = resolve_env_path(&path, &app).ok_or_else(|| {
+        format!(
+            "未找到 .env：请把 .env 放到应用数据目录，或在设置中填写正确的绝对路径（当前：{path}）"
+        )
+    })?;
+    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut map = HashMap::new();
     for line in content.lines() {
         let line = line.trim();
@@ -118,13 +143,33 @@ fn kb_add_document(
 }
 
 #[tauri::command]
+fn kb_delete_base(base_id: i64, store: State<'_, Store>) -> Result<(), String> {
+    store.delete_base(base_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn kb_search(base_id: i64, embedding: Vec<f32>, top_k: i64, store: State<'_, Store>) -> Result<Vec<store::SearchHit>, String> {
     store.search(base_id, &embedding, top_k).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn upload_dir(app: tauri::AppHandle) -> Result<String, String> {
-    let dir = app
+fn write_debug_log(name: String, text: String, app: tauri::AppHandle) -> Result<String, String> {
+    let safe: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe.is_empty() {
+        return Err("invalid log name".to_string());
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(safe);
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn upload_dir(app: tauri::AppHandle) -> Result<String, String> {    let dir = app
         .path()
         .app_data_dir()
         .map_err(|e| e.to_string())?
@@ -166,6 +211,11 @@ fn memory_save(entry: Value, store: State<'_, Store>) -> Result<(), String> {
     store.save_memory(&entry).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn memory_delete(id: String, store: State<'_, Store>) -> Result<(), String> {
+    store.delete_memory(&id).map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -202,11 +252,26 @@ pub fn run() {
             kb_create_base,
             kb_add_document,
             kb_search,
+            kb_delete_base,
             upload_dir,
+            write_debug_log,
             write_upload_file,
             memory_list,
-            memory_save
+            memory_save,
+            memory_delete
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BeSides");
+        .build(tauri::generate_context!())
+        .expect("error while building BeSides")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Never leave uvx/python MCP children orphaned on Windows.
+                if let Some(state) = app_handle.try_state::<McpState>() {
+                    if let Ok(mut children) = state.children.lock() {
+                        for (_, mut child) in children.drain() {
+                            let _ = child.kill();
+                        }
+                    }
+                }
+            }
+        });
 }
