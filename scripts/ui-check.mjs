@@ -97,7 +97,10 @@ await context.addInitScript(() => {
         },
       },
     ],
-    bases: [{ id: 1, name: '产品文档', embeddingModel: 'bge-m3', createdAt: now }],
+    bases: [
+      { id: 1, name: '产品文档', embeddingModel: 'bge-m3', createdAt: now },
+      { id: 2, name: '旧项目存档', embeddingModel: 'text-embedding-3-small', createdAt: now - 5000 },
+    ],
     chunks: [],
     memories: [
       {

@@ -110,7 +110,7 @@ fn mcp_remove_server(id: String, state: State<'_, McpState>, store: State<'_, St
 }
 
 #[tauri::command]
-fn mcp_list_tools(state: State<'_, McpState>) -> Result<Vec<mcp::ToolInfo>, String> {
+fn mcp_list_tools(state: State<'_, McpState>) -> Result<mcp::ToolsResult, String> {
     mcp::list_tools(&state).map_err(|e| e.to_string())
 }
 
@@ -145,6 +145,13 @@ fn kb_add_document(
 #[tauri::command]
 fn kb_delete_base(base_id: i64, store: State<'_, Store>) -> Result<(), String> {
     store.delete_base(base_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn kb_update_embedding_model(base_id: i64, model: String, store: State<'_, Store>) -> Result<i64, String> {
+    store
+        .update_base_embedding_model(base_id, &model)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -253,6 +260,7 @@ pub fn run() {
             kb_add_document,
             kb_search,
             kb_delete_base,
+            kb_update_embedding_model,
             upload_dir,
             write_debug_log,
             write_upload_file,

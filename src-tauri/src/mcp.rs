@@ -95,7 +95,10 @@ fn send(state: &McpState, cfg: &ServerConfig, body: Value) -> Result<String> {
     let has_id = body.get("id").is_some();
     match &cfg.transport {
         Transport::Http { url, headers } => {
-            let client = reqwest::blocking::Client::new();
+            let client = reqwest::blocking::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(8))
+                .timeout(std::time::Duration::from_secs(25))
+                .build()?;
             let mut builder = client
                 .post(url)
                 .header("Content-Type", "application/json")
@@ -250,7 +253,15 @@ pub fn evict(state: &McpState, id: &str) {
     }
 }
 
-pub fn list_tools(state: &McpState) -> Result<Vec<ToolInfo>> {
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolsResult {
+    pub tools: Vec<ToolInfo>,
+    /// server id -> connection/tools-list error, so the UI can explain an empty list.
+    pub errors: HashMap<String, String>,
+}
+
+pub fn list_tools(state: &McpState) -> Result<ToolsResult> {
     let servers: Vec<ServerConfig> = state
         .servers
         .lock()
@@ -260,20 +271,21 @@ pub fn list_tools(state: &McpState) -> Result<Vec<ToolInfo>> {
         .cloned()
         .collect();
     let mut out = Vec::new();
+    let mut errors = HashMap::new();
     for cfg in servers {
         if let Err(e) = ensure_initialized(state, &cfg) {
-            eprintln!("[mcp] init {} failed: {}", cfg.id, e);
+            errors.insert(cfg.id.clone(), format!("初始化失败：{e}"));
             continue;
         }
         let response = match rpc(state, &cfg, "tools/list", json!({})) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("[mcp] tools/list {} failed: {}", cfg.id, e);
+                errors.insert(cfg.id.clone(), format!("tools/list 失败：{e}"));
                 continue;
             }
         };
-        if response.get("error").is_some() {
-            eprintln!("[mcp] tools/list {} error: {}", cfg.id, response);
+        if let Some(error) = response.get("error") {
+            errors.insert(cfg.id.clone(), format!("tools/list 返回错误：{error}"));
             continue;
         }
         let tools = response
@@ -299,7 +311,7 @@ pub fn list_tools(state: &McpState) -> Result<Vec<ToolInfo>> {
             });
         }
     }
-    Ok(out)
+    Ok(ToolsResult { tools: out, errors })
 }
 
 pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> Result<Value> {
@@ -373,8 +385,9 @@ mod tests {
                 },
             },
         );
-        let tools = list_tools(&state).expect("stdio tools/list should not hang");
-        assert!(tools.iter().any(|t| t.remote_name == "upload_file_to_gradio"));
+        let listed = list_tools(&state).expect("stdio tools/list should not hang");
+        assert!(listed.errors.is_empty(), "errors: {:?}", listed.errors);
+        assert!(listed.tools.iter().any(|t| t.remote_name == "upload_file_to_gradio"));
         let mut children = state.children.lock().unwrap();
         if let Some(mut child) = children.remove("upload") {
             let _ = child.kill();
@@ -400,12 +413,13 @@ mod tests {
                 transport: Transport::Http { url, headers: HashMap::new() },
             },
         );
-        let tools = list_tools(&state).expect("tools/list should succeed");
+        let listed = list_tools(&state).expect("tools/list should succeed");
+        assert!(listed.errors.is_empty(), "errors: {:?}", listed.errors);
         assert!(
-            tools.iter().any(|t| t.remote_name == "convert_handler"),
+            listed.tools.iter().any(|t| t.remote_name == "convert_handler"),
             "expected convert_handler, got {:?}",
-            tools.iter().map(|t| t.remote_name.clone()).collect::<Vec<_>>()
+            listed.tools.iter().map(|t| t.remote_name.clone()).collect::<Vec<_>>()
         );
-        assert!(tools.iter().all(|t| t.name.starts_with("mineru__")));
+        assert!(listed.tools.iter().all(|t| t.name.starts_with("mineru__")));
     }
 }

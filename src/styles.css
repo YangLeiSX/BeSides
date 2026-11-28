@@ -722,6 +722,22 @@ select {
   flex: 0 0 auto;
 }
 
+.control.static {
+  padding: 0 12px;
+  cursor: pointer;
+}
+
+.control.static:hover {
+  border-color: var(--line-strong);
+  color: var(--text-2);
+}
+
+.control.static.warn {
+  color: var(--warn);
+  border-color: rgba(230, 170, 80, 0.35);
+  background: rgba(230, 170, 80, 0.08);
+}
+
 .messages {
   flex: 1 1 auto;
   min-height: 0;
@@ -1499,12 +1515,110 @@ select {
 
 .kb-base {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--surface-2);
+}
+
+.kb-create {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.kb-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kb-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.kb-meta em {
+  margin-top: 3px;
+  font-style: normal;
+  font-size: 10.5px;
+  color: var(--warn);
+}
+
+.kb-model-edit {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 10px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--line);
+}
+
+.kb-model-edit input {
+  flex: 1;
+  min-width: 0;
+}
+
+.btn.small {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.alert-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 12px;
+  border: 1px solid rgba(255, 110, 110, 0.28);
+  border-radius: 9px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.alert-row svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.alert-row div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.alert-row strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.alert-row span {
+  word-break: break-word;
+}
+
+.server-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 0 16px 12px;
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.server-error svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
 }
 
 .kb-icon {
@@ -1830,6 +1944,17 @@ select {
 
   .provider-grid {
     grid-template-columns: 1fr;
+  }
+
+  .kb-create {
+    grid-template-columns: 1fr;
+  }
+
+  .kb-actions {
+    margin-left: 0;
+    width: 100%;
+    justify-content: flex-start;
+    flex-wrap: wrap;
   }
 
   .suggestions button {

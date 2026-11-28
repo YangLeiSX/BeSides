@@ -18,6 +18,11 @@ export interface McpToolInfo {
   remoteName: string
 }
 
+export interface McpToolsResult {
+  tools: McpToolInfo[]
+  errors: Record<string, string>
+}
+
 export interface Conversation {
   id: string
   title: string
@@ -116,7 +121,7 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       writeDb(db)
       return undefined as T
     case 'mcp_list_tools':
-      return [] as T
+      return { tools: [], errors: {} } as T
     case 'mcp_call_tool':
       throw new Error('浏览器模式下无法调用 MCP；请用 npm run tauri dev 测试')
     case 'kb_list_bases':
@@ -138,6 +143,15 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       db.chunks = db.chunks.filter((c) => c.baseId !== id)
       writeDb(db)
       return undefined as T
+    }
+    case 'kb_update_embedding_model': {
+      const id = Number(args.baseId)
+      const base = db.bases.find((b) => b.id === id)
+      if (base) base.embeddingModel = String(args.model)
+      const before = db.chunks.length
+      db.chunks = db.chunks.filter((c) => c.baseId !== id)
+      writeDb(db)
+      return (before - db.chunks.length) as T
     }
     case 'kb_add_document': {
       const texts = args.texts as string[]
@@ -210,13 +224,15 @@ export const api = {
   listServers: () => call<McpServerConfig[]>('mcp_list_servers'),
   saveServer: (server: McpServerConfig) => call<void>('mcp_save_server', { server }),
   removeServer: (id: string) => call<void>('mcp_remove_server', { id }),
-  listTools: () => call<McpToolInfo[]>('mcp_list_tools'),
+  listTools: () => call<McpToolsResult>('mcp_list_tools'),
   callTool: (serverId: string, name: string, args: Record<string, unknown>) =>
     call<unknown>('mcp_call_tool', { serverId, name, args }),
   listBases: () => call<KnowledgeBase[]>('kb_list_bases'),
   createBase: (name: string, embeddingModel: string) =>
     call<number>('kb_create_base', { name, embeddingModel }),
   deleteBase: (baseId: number) => call<void>('kb_delete_base', { baseId }),
+  updateBaseModel: (baseId: number, model: string) =>
+    call<number>('kb_update_embedding_model', { baseId, model }),
   addDocument: (baseId: number, filename: string, texts: string[], embeddings: number[][]) =>
     call<number>('kb_add_document', { baseId, filename, texts, embeddings }),
   searchBase: (baseId: number, embedding: number[], topK: number) =>

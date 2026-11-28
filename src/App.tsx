@@ -445,12 +445,15 @@ export default function App() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [tools, setTools] = useState<McpToolInfo[]>([])
+  const [toolErrors, setToolErrors] = useState<Record<string, string>>({})
   const [memories, setMemories] = useState<Array<Record<string, unknown>>>([])
   const [bases, setBases] = useState<KnowledgeBase[]>([])
   const [activeBase, setActiveBase] = useState(0)
   const [servers, setServers] = useState<McpServerConfig[]>([])
   const [kbSearch, setKbSearch] = useState('')
   const [pendingFile, setPendingFile] = useState<File | null>(null)
+  const [newBaseName, setNewBaseName] = useState('')
+  const [newBaseModel, setNewBaseModel] = useState('')
   const [kbHits, setKbHits] = useState<Array<{ text: string; filename: string; score: number }>>([])
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState('')
@@ -511,7 +514,7 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [cs, ts, ms, bs, ss] = await Promise.all([
+      const [cs, tr, ms, bs, ss] = await Promise.all([
         api.listConversations(),
         api.listTools(),
         api.listMemories(),
@@ -519,7 +522,8 @@ export default function App() {
         api.listServers(),
       ])
       setConversations(cs)
-      setTools(ts)
+      setTools(tr.tools)
+      setToolErrors(tr.errors)
       setMemories(ms)
       setBases(bs)
       setServers(ss)
@@ -1046,7 +1050,7 @@ export default function App() {
             env: {},
           },
         })
-        const listed = await api.listTools()
+        const listed = (await api.listTools()).tools
         lines.push(`tools=${JSON.stringify(listed.map((t) => t.name))}`)
         const uploadTool = listed.find((t) => t.remoteName === 'upload_file_to_gradio')
         if (uploadTool) {
@@ -1068,6 +1072,7 @@ export default function App() {
 
   const provider = settings.providers.find((p) => p.id === settings.activeId)
   const title = conversations.find((c) => c.id === activeId)?.title || '新对话'
+  const toolErrorCount = Object.keys(toolErrors).length
   const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色' : '深色'
   const themeIcon: IconName = theme === 'system' ? 'monitor' : theme === 'light' ? 'sun' : 'moon'
 
@@ -1218,6 +1223,20 @@ export default function App() {
                 </label>
                 <button className="icon-btn" title="刷新工具" onClick={() => void refreshAll()}>
                   <Icon name="refresh" size={16} />
+                </button>
+                <button
+                  className={`control static${toolErrorCount > 0 ? ' warn' : ''}`}
+                  onClick={() => setPage('mcp')}
+                  title={
+                    tools.length > 0
+                      ? tools.map((t) => t.name).join('\n')
+                      : toolErrorCount > 0
+                        ? 'MCP 连接失败，点开查看原因'
+                        : '没有可用工具'
+                  }
+                >
+                  <Icon name="plug" size={15} />
+                  <span>工具 {tools.length}</span>
                 </button>
               </div>
             </header>
@@ -1446,7 +1465,7 @@ export default function App() {
                       }
                     />
                   </Field>
-                  <Field label="模型">
+                  <Field label="模型" hint="新建知识库默认使用此模型；每个库创建后固定。">
                     <input
                       value={settings.embedding.model}
                       onChange={(e) =>
@@ -1518,7 +1537,11 @@ export default function App() {
                 }
               >
                 {tools.length === 0 ? (
-                  <div className="empty-inline">还没有可用工具。注册 MinerU 或手动添加服务后刷新。</div>
+                  <div className="empty-inline">
+                    {toolErrorCount > 0
+                      ? '已启用的服务都无法提供工具，原因见下方。'
+                      : '还没有可用工具。检查服务地址与 Headers 后点刷新。'}
+                  </div>
                 ) : (
                   <div className="tool-cloud">
                     {tools.map((t) => (
@@ -1529,6 +1552,15 @@ export default function App() {
                     ))}
                   </div>
                 )}
+                {Object.entries(toolErrors).map(([id, message]) => (
+                  <div className="alert-row" key={id}>
+                    <Icon name="x" size={14} />
+                    <div>
+                      <strong>{servers.find((s) => s.id === id)?.name ?? id}</strong>
+                      <span>{message}</span>
+                    </div>
+                  </div>
+                ))}
                 <div className="field-hint">
                   一键注册会同时创建 gradio（HTTP）与 upload_file_to_gradio（STDIO，需要 uvx）两个服务。
                 </div>
@@ -1543,6 +1575,7 @@ export default function App() {
                       <span>{s.id}</span>
                     </div>
                     <span className="badge">{s.transport.type === 'http' ? 'HTTP' : 'STDIO'}</span>
+                    {toolErrors[s.id] && <span className="badge danger-badge">连接失败</span>}
                     <button
                       className={`switch small${s.enabled ? ' on' : ''}`}
                       role="switch"
@@ -1559,6 +1592,12 @@ export default function App() {
                       <Icon name="trash" size={15} />
                     </button>
                   </div>
+                  {toolErrors[s.id] && (
+                    <div className="server-error">
+                      <Icon name="x" size={13} />
+                      <span>{toolErrors[s.id]}</span>
+                    </div>
+                  )}
                   <details className="server-details">
                     <summary>传输配置与 Headers</summary>
                     <div className="server-detail-body">
@@ -1585,46 +1624,65 @@ export default function App() {
               </div>
 
               <Section title="全部知识库" desc={`${bases.length} 个库`}>
-                <div className="inline-form">
-                  <input id="kb-name" placeholder="知识库名称" />
+                <div className="kb-create">
+                  <Field label="名称">
+                    <input
+                      value={newBaseName}
+                      onChange={(e) => setNewBaseName(e.target.value)}
+                      placeholder="例如 产品文档"
+                    />
+                  </Field>
+                  <Field label="嵌入模型" hint="创建后固定；更换会清空该库分块">
+                    <input
+                      value={newBaseModel}
+                      onChange={(e) => setNewBaseModel(e.target.value)}
+                      placeholder={settings.embedding.model || 'bge-m3'}
+                    />
+                  </Field>
                   <button
                     className="btn primary"
                     onClick={async () => {
-                      const el = document.getElementById('kb-name') as HTMLInputElement | null
-                      if (!el?.value.trim()) return
-                      await api.createBase(el.value.trim(), settings.embedding.model)
-                      el.value = ''
+                      const name = newBaseName.trim()
+                      const model = (newBaseModel.trim() || settings.embedding.model).trim()
+                      if (!name) {
+                        setError('请填写知识库名称')
+                        return
+                      }
+                      if (!model) {
+                        setError('请填写嵌入模型，例如 bge-m3')
+                        return
+                      }
+                      const id = await api.createBase(name, model)
+                      setNewBaseName('')
+                      if (!activeBase) setActiveBase(id)
                       await refreshAll()
+                      setError('')
+                      setNotice(`已创建「${name}」，嵌入模型 ${model}`)
                     }}
                   >
                     <Icon name="plus" size={15} /> 创建
                   </button>
                 </div>
                 {bases.map((b) => (
-                  <div className="kb-base" key={b.id}>
-                    <div className="kb-icon">
-                      <Icon name="library" size={18} />
-                    </div>
-                    <div className="kb-meta">
-                      <strong>{b.name}</strong>
-                      <span>{b.embeddingModel || '未指定嵌入模型'}</span>
-                    </div>
-                    <span className={`badge${activeBase === b.id ? ' accent' : ''}`}>
-                      {activeBase === b.id ? '已绑定' : '未绑定'}
-                    </span>
-                    <button
-                      className="icon-btn danger"
-                      aria-label="删除知识库"
-                      onClick={async () => {
-                        if (!confirm(`删除知识库「${b.name}」及其全部分块？`)) return
-                        await api.deleteBase(b.id)
-                        if (activeBase === b.id) setActiveBase(0)
-                        await refreshAll()
-                      }}
-                    >
-                      <Icon name="trash" size={15} />
-                    </button>
-                  </div>
+                  <BaseRow
+                    key={b.id}
+                    base={b}
+                    bound={activeBase === b.id}
+                    currentModel={settings.embedding.model}
+                    onBind={() => {
+                      setActiveBase(b.id)
+                      setPage('chat')
+                      setNotice(`已将「${b.name}」绑定到当前对话`)
+                    }}
+                    onDelete={async () => {
+                      if (!confirm(`删除知识库「${b.name}」及其全部分块？`)) return
+                      await api.deleteBase(b.id)
+                      if (activeBase === b.id) setActiveBase(0)
+                      await refreshAll()
+                    }}
+                    onChanged={refreshAll}
+                    onNotice={setNotice}
+                  />
                 ))}
                 {bases.length === 0 && <div className="empty-inline">还没有知识库，先创建一个。</div>}
               </Section>
@@ -1996,6 +2054,92 @@ function HeaderEditor({ server, onSaved }: { server: McpServerConfig; onSaved: (
           <Icon name={saved ? 'check' : 'link'} size={15} /> {saved ? '已保存' : '保存 Headers'}
         </button>
       </div>
+    </div>
+  )
+}
+
+function BaseRow({
+  base,
+  bound,
+  currentModel,
+  onBind,
+  onDelete,
+  onChanged,
+  onNotice,
+}: {
+  base: KnowledgeBase
+  bound: boolean
+  currentModel: string
+  onBind: () => void
+  onDelete: () => Promise<void> | void
+  onChanged: () => Promise<void> | void
+  onNotice: (text: string) => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [model, setModel] = useState(base.embeddingModel)
+  const [saving, setSaving] = useState(false)
+  const mismatch = Boolean(
+    base.embeddingModel && currentModel && base.embeddingModel !== currentModel,
+  )
+
+  const saveModel = async () => {
+    const next = model.trim()
+    if (!next) return
+    if (
+      !confirm(
+        `把「${base.name}」的嵌入模型改为 ${next}？现有分块会被清空，需要重新导入文档。`,
+      )
+    ) {
+      return
+    }
+    setSaving(true)
+    try {
+      const removed = await api.updateBaseModel(base.id, next)
+      setEditing(false)
+      await onChanged()
+      onNotice(`已更换嵌入模型，清空 ${removed} 个分块`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="kb-base">
+      <div className="kb-icon">
+        <Icon name="library" size={18} />
+      </div>
+      <div className="kb-meta">
+        <div className="kb-name-row">
+          <strong>{base.name}</strong>
+          {bound && <span className="badge accent">当前对话</span>}
+        </div>
+        <span>{base.embeddingModel || '未设置嵌入模型'}</span>
+        {mismatch && <em>与当前嵌入设置（{currentModel}）不一致，检索前需统一</em>}
+      </div>
+      <div className="kb-actions">
+        <button className="btn small" disabled={bound} onClick={onBind}>
+          <Icon name="link" size={14} /> {bound ? '已绑定' : '绑定到对话'}
+        </button>
+        <button className="btn small" onClick={() => setEditing((v) => !v)}>
+          <Icon name="settings" size={14} /> 嵌入模型
+        </button>
+        <button className="icon-btn danger" aria-label="删除知识库" onClick={() => void onDelete()}>
+          <Icon name="trash" size={15} />
+        </button>
+      </div>
+      {editing && (
+        <div className="kb-model-edit">
+          <input
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            placeholder="bge-m3"
+            aria-label="嵌入模型"
+          />
+          <button className="btn small primary" disabled={saving} onClick={() => void saveModel()}>
+            {saving ? '保存中…' : '保存并清空分块'}
+          </button>
+        </div>
+      )}
     </div>
   )
 }

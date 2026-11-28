@@ -88,6 +88,8 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Reasoning (`reasoning_content` / Anthropic thinking / Responses reasoning) is stored as a `reasoning` part for display only. It is auto-collapsed after the answer starts and **must never be sent back to a provider**; the adapters ignore it when converting messages.
 - Tool calls and results render as collapsed `<details>` blocks. Keep them folded by default so long JSON does not dominate the transcript.
 - MCP HTTP headers are edited as `Key: Value` lines via `src/core/mcp-headers.ts`; saving a server evicts the old session so new headers take effect immediately.
+- `mcp_list_tools` returns tools plus per-server errors. Keep surfacing those errors in the UI instead of dropping them; the chat header count is the user's signal that tools are actually loaded.
+- A knowledge base's embedding model is fixed at creation. Changing it clears every chunk (old vectors are invalid); never silently mix models.
 
 ## Notes
 

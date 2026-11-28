@@ -151,6 +151,17 @@ impl Store {
         Ok(())
     }
 
+    /// Changing the embedding model invalidates every stored vector, so clear the index.
+    pub fn update_base_embedding_model(&self, id: i64, model: &str) -> Result<i64> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM kb_chunks WHERE base_id = ?1", params![id])? as i64;
+        conn.execute(
+            "UPDATE kb_bases SET embedding_model = ?1 WHERE id = ?2",
+            params![model, id],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn create_base(&self, name: &str, embedding_model: &str) -> Result<i64> {
         let conn = self.conn()?;
         conn.execute(
@@ -333,5 +344,9 @@ mod tests {
         let hits = store.search(base, &[1.0, 0.0], 2).unwrap();
         assert_eq!(hits[0].text, "hello");
         assert!(hits[0].score > 0.9);
+        let removed = store.update_base_embedding_model(base, "other-model").unwrap();
+        assert_eq!(removed, 2);
+        assert!(store.search(base, &[1.0, 0.0], 2).unwrap().is_empty());
+        assert_eq!(store.list_bases().unwrap()[0].embedding_model, "other-model");
     }
 }
