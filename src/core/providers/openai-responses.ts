@@ -117,6 +117,12 @@ export const openAIResponsesAdapter: ProviderAdapter = {
         }
         if (e.type === 'response.output_text.delta' && typeof e.delta === 'string') {
           yield { type: 'text_delta', text: e.delta }
+        } else if (
+          (e.type === 'response.reasoning_summary_text.delta' ||
+            e.type === 'response.reasoning_text.delta') &&
+          typeof e.delta === 'string'
+        ) {
+          yield { type: 'reasoning_delta', text: e.delta }
         } else if (e.type === 'response.output_item.added' && e.item?.type === 'function_call') {
           const itemId = String(e.item_id ?? e.item.id ?? e.item.call_id ?? '')
           calls.set(itemId, {

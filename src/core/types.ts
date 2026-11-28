@@ -4,6 +4,11 @@ export interface TextPart {
   type: 'text'
   text: string
 }
+/** Provider reasoning / thinking trace. Never sent back to the model. */
+export interface ReasoningPart {
+  type: 'reasoning'
+  text: string
+}
 export interface ToolCallPart {
   type: 'tool_call'
   id: string
@@ -17,7 +22,7 @@ export interface ToolResultPart {
   content: string
   isError?: boolean
 }
-export type MessagePart = TextPart | ToolCallPart | ToolResultPart
+export type MessagePart = TextPart | ReasoningPart | ToolCallPart | ToolResultPart
 
 export interface Message {
   id: string
@@ -44,6 +49,7 @@ export interface ChatRequest {
 
 export type StreamEvent =
   | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
   | { type: 'tool_call'; id: string; name: string; args: unknown }
   | { type: 'done'; finishReason?: string }
   | { type: 'error'; message: string }

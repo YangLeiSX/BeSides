@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { chunkText, embedTexts } from './core/kb'
-import {
-  api,
-  type Conversation,
-  type KnowledgeBase,
-  type McpServerConfig,
-  type McpToolInfo,
-} from './core/ipc'
+import { api, type Conversation, type KnowledgeBase, type McpServerConfig, type McpToolInfo } from './core/ipc'
+import { formatHeaderLines, parseHeaderLines } from './core/mcp-headers'
 import { buildMemoryXml, MEMORY_TYPES, type MemoryEntry, type MemoryType } from './core/memory'
 import { runMemoryPipeline } from './core/memory-pipeline'
 import { adapters, type ProviderConfig } from './core/providers'
@@ -122,6 +117,7 @@ type IconName =
   | 'tool'
   | 'spark'
   | 'link'
+  | 'chevron'
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   const common = {
@@ -269,6 +265,12 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
         <svg {...common}>
           <path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1" />
           <path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1" />
+        </svg>
+      )
+    case 'chevron':
+      return (
+        <svg {...common}>
+          <path d="m6 9 6 6 6-6" />
         </svg>
       )
   }
@@ -628,17 +630,35 @@ export default function App() {
         }
         const generator = adapters[provider.protocol].stream(request, provider)
         let answer = ''
+        let reasoning = ''
         let streamError = ''
         const calls: Array<{ id: string; name: string; args: unknown }> = []
+        const streamingParts = () => {
+          const parts: Message['parts'] = []
+          if (reasoning) parts.push({ type: 'reasoning', text: reasoning })
+          if (answer) parts.push({ type: 'text', text: answer })
+          return parts
+        }
         for await (const event of generator as AsyncGenerator<StreamEvent>) {
-          if (event.type === 'text_delta') {
+          if (event.type === 'reasoning_delta') {
+            reasoning += event.text
+            setMessages([
+              ...convo,
+              {
+                id: 'streaming',
+                role: 'assistant',
+                parts: streamingParts(),
+                createdAt: Date.now(),
+              },
+            ])
+          } else if (event.type === 'text_delta') {
             answer += event.text
             setMessages([
               ...convo,
               {
                 id: 'streaming',
                 role: 'assistant',
-                parts: [{ type: 'text', text: answer }],
+                parts: streamingParts(),
                 createdAt: Date.now(),
               },
             ])
@@ -656,7 +676,12 @@ export default function App() {
         if (calls.length === 0) {
           convo = [
             ...convo,
-            { id: uid(), role: 'assistant', parts: [{ type: 'text', text: answer }], createdAt: Date.now() },
+            {
+              id: uid(),
+              role: 'assistant',
+              parts: streamingParts(),
+              createdAt: Date.now(),
+            },
           ]
           setMessages(convo)
           break
@@ -667,7 +692,7 @@ export default function App() {
             id: uid(),
             role: 'assistant',
             parts: [
-              { type: 'text', text: answer },
+              ...streamingParts(),
               ...calls.map((c) => ({ type: 'tool_call' as const, id: c.id, name: c.name, args: c.args })),
             ],
             createdAt: Date.now(),
@@ -810,6 +835,10 @@ export default function App() {
       const last = messages[messages.length - 1]
       const conversationsNow = await api.listConversations().catch(() => [])
       const stored = conversationsNow.find((c) => c.id === activeId)
+      const reasoningChars = last.parts.reduce(
+        (n, p) => n + (p.type === 'reasoning' ? p.text.length : 0),
+        0,
+      )
       await api.writeDebugLog(
         'selftest.log',
         [
@@ -817,6 +846,7 @@ export default function App() {
           `messages=${messages.length}`,
           `lastRole=${last.role}`,
           `lastText=${JSON.stringify(messageText(last).slice(0, 80))}`,
+          `reasoningChars=${reasoningChars}`,
           `savedConversation=${stored ? 'yes' : 'no'}`,
           `error=${error || 'none'}`,
         ].join('\n'),
@@ -1530,8 +1560,11 @@ export default function App() {
                     </button>
                   </div>
                   <details className="server-details">
-                    <summary>传输配置</summary>
-                    <pre>{JSON.stringify(maskTransport(s.transport), null, 2)}</pre>
+                    <summary>传输配置与 Headers</summary>
+                    <div className="server-detail-body">
+                      <pre>{JSON.stringify(maskTransport(s.transport), null, 2)}</pre>
+                      <HeaderEditor server={s} onSaved={refreshAll} />
+                    </div>
                   </details>
                 </section>
               ))}
@@ -1759,6 +1792,7 @@ function MessageRow({
   const isUser = message.role === 'user'
   const isTool = message.role === 'tool'
   const label = isUser ? '你' : isTool ? '工具' : 'BeSides'
+  const hasAnswer = message.parts.some((p) => p.type === 'text' && p.text.trim().length > 0)
   return (
     <article className={`msg ${message.role}`}>
       <div className={`avatar${isUser ? ' user' : ''}`}>
@@ -1782,19 +1816,33 @@ function MessageRow({
               if (!p.text) return null
               return <RichText key={i} text={p.text} />
             }
+            if (p.type === 'reasoning') {
+              return <ReasoningBlock key={i} text={p.text} streaming={streaming} hasAnswer={hasAnswer} />
+            }
             if (p.type === 'tool_call') {
               return (
-                <div className="tool-call" key={i}>
-                  <Icon name="plug" size={14} />
-                  <span>
-                    调用 <b>{p.name}</b>
-                  </span>
-                </div>
+                <details className="tool-block" key={i}>
+                  <summary>
+                    <Icon name="plug" size={13} />
+                    <span>
+                      调用 <b>{p.name}</b>
+                    </span>
+                    <Icon name="chevron" size={13} />
+                  </summary>
+                  <pre>{JSON.stringify(p.args ?? {}, null, 2)}</pre>
+                </details>
               )
             }
             return (
-              <details className="tool-result" key={i}>
-                <summary>工具结果</summary>
+              <details className="tool-block" key={i}>
+                <summary>
+                  <Icon name="tool" size={13} />
+                  <span>
+                    工具结果 <b>{p.name}</b>
+                  </span>
+                  {p.isError && <span className="badge danger-badge">错误</span>}
+                  <Icon name="chevron" size={13} />
+                </summary>
                 <pre>{p.content}</pre>
               </details>
             )
@@ -1805,11 +1853,44 @@ function MessageRow({
   )
 }
 
+function ReasoningBlock({
+  text,
+  streaming,
+  hasAnswer,
+}: {
+  text: string
+  streaming: boolean
+  hasAnswer: boolean
+}) {
+  const [open, setOpen] = useState(streaming && !hasAnswer)
+  useEffect(() => {
+    if (!streaming || hasAnswer) setOpen(false)
+  }, [streaming, hasAnswer])
+  return (
+    <details
+      className={`reasoning${streaming && !hasAnswer ? ' live' : ''}`}
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary>
+        <Icon name="spark" size={13} />
+        <span>{streaming && !hasAnswer ? '正在思考' : '思考过程'}</span>
+        <em>{text.length} 字</em>
+        <Icon name="chevron" size={13} />
+      </summary>
+      <div className="reasoning-body">
+        <Prose text={text} />
+      </div>
+    </details>
+  )
+}
+
 function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void }) {
   const [id, setId] = useState('')
   const [name, setName] = useState('')
   const [kind, setKind] = useState<'http' | 'stdio'>('http')
   const [url, setUrl] = useState('')
+  const [headers, setHeaders] = useState('')
   const [command, setCommand] = useState('')
   const [args, setArgs] = useState('')
 
@@ -1817,11 +1898,12 @@ function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void }) {
     if (!id.trim() || !name.trim()) return
     const transport: McpServerConfig['transport'] =
       kind === 'http'
-        ? { type: 'http', url, headers: {} }
+        ? { type: 'http', url, headers: parseHeaderLines(headers) }
         : { type: 'stdio', command, args: args.split(/\s+/).filter(Boolean), env: {} }
     await api.saveServer({ id, name, enabled: true, transport })
     setId('')
     setName('')
+    setHeaders('')
     await onAdded()
   }
 
@@ -1842,9 +1924,19 @@ function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void }) {
         </Field>
       </div>
       {kind === 'http' ? (
-        <Field label="URL">
-          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://host/mcp" />
-        </Field>
+        <>
+          <Field label="URL">
+            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://host/mcp" />
+          </Field>
+          <Field label="Headers" hint="每行一个，例如 Authorization: Bearer <token>；值会保存在本机。">
+            <textarea
+              rows={3}
+              value={headers}
+              onChange={(e) => setHeaders(e.target.value)}
+              placeholder={'Authorization: Bearer ...\nX-API-Key: ...'}
+            />
+          </Field>
+        </>
       ) : (
         <div className="provider-grid">
           <Field label="命令">
@@ -1858,6 +1950,50 @@ function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void }) {
       <div className="form-actions">
         <button className="btn primary" onClick={() => void submit()}>
           <Icon name="plus" size={15} /> 添加服务
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function HeaderEditor({ server, onSaved }: { server: McpServerConfig; onSaved: () => Promise<void> | void }) {
+  const headersKey = server.transport.type === 'http' ? JSON.stringify(server.transport.headers ?? {}) : ''
+  const [text, setText] = useState(
+    server.transport.type === 'http' ? formatHeaderLines(server.transport.headers) : '',
+  )
+  const [saved, setSaved] = useState(false)
+
+  useEffect(() => {
+    setText(server.transport.type === 'http' ? formatHeaderLines(server.transport.headers) : '')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [headersKey])
+
+  if (server.transport.type !== 'http') return null
+
+  const save = async () => {
+    if (server.transport.type !== 'http') return
+    await api.saveServer({
+      ...server,
+      transport: { ...server.transport, headers: parseHeaderLines(text) },
+    })
+    setSaved(true)
+    window.setTimeout(() => setSaved(false), 1600)
+    await onSaved()
+  }
+
+  return (
+    <div className="header-editor">
+      <Field label="Headers" hint="每行一个 Key: Value。保存后会清空旧的 MCP 会话并重新握手。">
+        <textarea
+          rows={3}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={'Authorization: Bearer ...\nX-API-Key: ...'}
+        />
+      </Field>
+      <div className="form-actions">
+        <button className="btn primary" onClick={() => void save()}>
+          <Icon name={saved ? 'check' : 'link'} size={15} /> {saved ? '已保存' : '保存 Headers'}
         </button>
       </div>
     </div>

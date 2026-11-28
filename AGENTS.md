@@ -71,7 +71,7 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 
 ## Verification surface
 
-- TS unit: SSE parsing, three provider adapters, chunking/cosine/search, memory XML, embedding batch, memory pipeline repair.
+- TS unit: SSE parsing, three provider adapters, reasoning deltas, chunking/cosine/search, memory XML, embedding batch, memory pipeline repair, MCP header parsing.
 - TS live (`BESIDES_LIVE=1`): real streaming chat, real function-call round trip, real bge-m3 1024-dim embeddings, real memory extraction.
 - Rust unit: SSE/JSON-RPC parsing, SQLite round-trip, KB cosine search.
 - Rust live (`--ignored`): Gradio HTTP `tools/list` and uvx STDIO `tools/list` (proves no notification deadlock).
@@ -85,6 +85,9 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Tokens live at the top of `src/styles.css`; theme is `data-theme="dark|light"` on `<html>`, persisted in `besides.theme.v1`, default follows the system.
 - No UI framework and no icon package: inline SVG icons in `App.tsx`.
 - Message text uses a small safe renderer (`RichText`): code fences, lists, headings, bold, inline code, links. Do not switch to `dangerouslySetInnerHTML`.
+- Reasoning (`reasoning_content` / Anthropic thinking / Responses reasoning) is stored as a `reasoning` part for display only. It is auto-collapsed after the answer starts and **must never be sent back to a provider**; the adapters ignore it when converting messages.
+- Tool calls and results render as collapsed `<details>` blocks. Keep them folded by default so long JSON does not dominate the transcript.
+- MCP HTTP headers are edited as `Key: Value` lines via `src/core/mcp-headers.ts`; saving a server evicts the old session so new headers take effect immediately.
 
 ## Notes
 

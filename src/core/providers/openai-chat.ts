@@ -89,13 +89,26 @@ export const openAIChatAdapter: ProviderAdapter = {
       for await (const ev of sseEvents(res.body)) {
         const choice = (ev as { choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: string }> })
           .choices?.[0]
-        const delta = choice?.delta
+        const delta = choice?.delta as
+          | {
+              content?: unknown
+              reasoning_content?: unknown
+              reasoning?: unknown
+              tool_calls?: Array<{
+                index?: number
+                id?: string
+                function?: { name?: string; arguments?: string }
+              }>
+            }
+          | undefined
+        const reasoning = delta?.reasoning_content ?? delta?.reasoning
+        if (typeof reasoning === 'string' && reasoning) {
+          yield { type: 'reasoning_delta', text: reasoning }
+        }
         if (typeof delta?.content === 'string' && delta.content) {
           yield { type: 'text_delta', text: delta.content }
         }
-        const tcs = delta?.tool_calls as
-          | Array<{ index: number; id?: string; function?: { name?: string; arguments?: string } }>
-          | undefined
+        const tcs = delta?.tool_calls
         for (const [position, tc] of (tcs ?? []).entries()) {
           const index = tc.index ?? position
           const cur = calls.get(index) ?? { id: '', name: '', args: '' }

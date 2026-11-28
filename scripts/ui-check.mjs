@@ -34,6 +34,11 @@ await context.addInitScript(() => {
       role: 'assistant',
       parts: [
         {
+          type: 'reasoning',
+          text:
+            '用户要的是评审总结。先把结论放前面，再列三条可执行的待办；代码示例只保留和布局相关的常量，避免太长。',
+        },
+        {
           type: 'text',
           text:
             '**结论**：新的导航结构通过评审，侧边栏保留 268px，移动端折叠为图标栏。\n\n' +
@@ -78,7 +83,7 @@ await context.addInitScript(() => {
         id: 'mineru-gradio',
         name: 'MinerU Gradio',
         enabled: true,
-        transport: { type: 'http', url: 'http://127.0.0.1:7860/gradio_api/mcp/', headers: {} },
+        transport: { type: 'http', url: 'http://127.0.0.1:7860/gradio_api/mcp/', headers: { Authorization: 'Bearer demo' } },
       },
       {
         id: 'mineru-upload',
@@ -136,6 +141,12 @@ await page.waitForTimeout(700)
 await page.locator('.conv-item').first().click()
 await page.waitForTimeout(500)
 await shot('01-chat-dark')
+const reasoning = page.locator('.reasoning summary').first()
+await reasoning.click()
+await page.waitForTimeout(250)
+await shot('01b-reasoning-open-dark')
+await reasoning.click()
+await page.waitForTimeout(150)
 
 const nav = page.locator('.nav-item')
 await nav.nth(1).click()
@@ -144,6 +155,9 @@ await shot('02-settings-dark')
 await nav.nth(2).click()
 await page.waitForTimeout(300)
 await shot('03-mcp-dark')
+await page.locator('.server-details summary').first().click()
+await page.waitForTimeout(300)
+await shot('03b-mcp-headers-dark')
 await nav.nth(3).click()
 await page.waitForTimeout(300)
 await shot('04-kb-dark')

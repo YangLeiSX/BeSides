@@ -47,10 +47,12 @@ describe.skipIf(!live)('live chat against the configured endpoint', () => {
     }
 
     let text = ''
+    let reasoning = ''
     let done = false
     let error = ''
     for await (const ev of openAIChatAdapter.stream(req, cfg)) {
       if (ev.type === 'text_delta') text += ev.text
+      if (ev.type === 'reasoning_delta') reasoning += ev.text
       if (ev.type === 'error') error = ev.message
       if (ev.type === 'done') done = true
     }
@@ -58,5 +60,6 @@ describe.skipIf(!live)('live chat against the configured endpoint', () => {
     expect(error).toBe('')
     expect(done).toBe(true)
     expect(text.trim().length).toBeGreaterThan(0)
+    expect(reasoning.trim().length).toBeGreaterThan(0)
   }, 60_000)
 })

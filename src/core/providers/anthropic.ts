@@ -90,8 +90,8 @@ export const anthropicAdapter: ProviderAdapter = {
         const e = ev as {
           type?: string
           index?: number
-          content_block?: { type?: string; id?: string; name?: string; input?: unknown }
-          delta?: { type?: string; text?: string; partial_json?: string }
+          content_block?: { type?: string; id?: string; name?: string; input?: unknown; thinking?: string }
+          delta?: { type?: string; text?: string; partial_json?: string; thinking?: string }
         }
         if (e.type === 'error') {
           failed = true
@@ -103,6 +103,12 @@ export const anthropicAdapter: ProviderAdapter = {
             name: String(e.content_block.name ?? ''),
             args: '',
           })
+        } else if (e.type === 'content_block_start' && e.content_block?.type === 'thinking') {
+          if (e.content_block.thinking) {
+            yield { type: 'reasoning_delta', text: e.content_block.thinking }
+          }
+        } else if (e.type === 'content_block_delta' && e.delta?.type === 'thinking_delta') {
+          if (e.delta.thinking) yield { type: 'reasoning_delta', text: e.delta.thinking }
         } else if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
           if (e.delta.text) yield { type: 'text_delta', text: e.delta.text }
         } else if (e.type === 'content_block_delta' && e.delta?.type === 'input_json_delta') {
