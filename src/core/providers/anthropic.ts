@@ -74,6 +74,7 @@ export const anthropicAdapter: ProviderAdapter = {
         signal,
       })
     } catch (e) {
+      if (signal?.aborted) return
       yield { type: 'error', message: `network error: ${String(e)}` }
       return
     }
@@ -133,6 +134,7 @@ export const anthropicAdapter: ProviderAdapter = {
         }
       }
     } catch (e) {
+      if (signal?.aborted) return
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }

@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { chunkText, embedTexts } from './core/kb'
-import { api, type Conversation, type KnowledgeBase, type McpServerConfig, type McpToolInfo } from './core/ipc'
+import {
+  api,
+  type Conversation,
+  type KbFile,
+  type KnowledgeBase,
+  type McpServerConfig,
+  type McpToolInfo,
+} from './core/ipc'
 import { formatHeaderLines, parseHeaderLines } from './core/mcp-headers'
+import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
 import { buildMemoryXml, MEMORY_TYPES, type MemoryEntry, type MemoryType } from './core/memory'
 import { runMemoryPipeline } from './core/memory-pipeline'
 import { adapters, type ProviderConfig } from './core/providers'
@@ -91,6 +99,15 @@ function formatTime(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
+}
+
 function messageText(m: Message): string {
   return m.parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
 }
@@ -118,6 +135,9 @@ type IconName =
   | 'spark'
   | 'link'
   | 'chevron'
+  | 'stop'
+  | 'edit'
+  | 'branch'
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   const common = {
@@ -271,6 +291,28 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
       return (
         <svg {...common}>
           <path d="m6 9 6 6 6-6" />
+        </svg>
+      )
+    case 'stop':
+      return (
+        <svg {...common}>
+          <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none" />
+        </svg>
+      )
+    case 'edit':
+      return (
+        <svg {...common}>
+          <path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16v4Z" />
+          <path d="m13.5 6.5 4 4" />
+        </svg>
+      )
+    case 'branch':
+      return (
+        <svg {...common}>
+          <circle cx="6" cy="5" r="2" />
+          <circle cx="6" cy="19" r="2" />
+          <circle cx="18" cy="9" r="2" />
+          <path d="M6 7v10M6 13a5 5 0 0 0 5-5h5" />
         </svg>
       )
   }
@@ -454,6 +496,12 @@ export default function App() {
   const [pendingFile, setPendingFile] = useState<File | null>(null)
   const [newBaseName, setNewBaseName] = useState('')
   const [newBaseModel, setNewBaseModel] = useState('')
+  const [importing, setImporting] = useState(false)
+  const [importStage, setImportStage] = useState('')
+  const [importName, setImportName] = useState('')
+  const [importStarted, setImportStarted] = useState(0)
+  const [importElapsed, setImportElapsed] = useState(0)
+  const importCancelled = useRef(false)
   const [kbHits, setKbHits] = useState<Array<{ text: string; filename: string; score: number }>>([])
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState('')
@@ -536,6 +584,14 @@ export default function App() {
     void refreshAll()
   }, [refreshAll])
 
+  useEffect(() => {
+    if (!importing) return
+    const timer = window.setInterval(() => {
+      setImportElapsed(Math.floor((Date.now() - importStarted) / 1000))
+    }, 500)
+    return () => window.clearInterval(timer)
+  }, [importing, importStarted])
+
   const openConversation = async (id: string) => {
     setActiveId(id)
     const raw = await api.getConversation(id)
@@ -560,9 +616,13 @@ export default function App() {
     setConversations(await api.listConversations())
   }
 
-  const send = async () => {
-    const text = input.trim()
-    if (!text || busy) return
+  const abortRef = useRef<AbortController | null>(null)
+
+  const stop = () => {
+    abortRef.current?.abort()
+  }
+
+  const runChat = async (base: Message[], targetId: string) => {
     const provider = settings.providers.find((p) => p.id === settings.activeId)
     if (!provider) {
       setError('请先在设置中配置并选择一个模型供应商')
@@ -572,26 +632,23 @@ export default function App() {
       setError('当前供应商没有填写模型 ID，请在设置中补全')
       return
     }
-    const userMessage: Message = {
-      id: uid(),
-      role: 'user',
-      parts: [{ type: 'text', text }],
-      createdAt: Date.now(),
-    }
-    let convo: Message[] = [...messages, userMessage]
+    let convo: Message[] = base
     let ok = true
-    const targetId = activeId || uid()
-    setMessages(convo)
-    setInput('')
+    let aborted = false
+    const controller = new AbortController()
+    abortRef.current = controller
     setBusy(true)
     setError('')
     setNotice('')
     try {
-      const toolSchemas: ToolSchema[] = tools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        parameters: t.inputSchema as Record<string, unknown>,
-      }))
+      const toolSchemas: ToolSchema[] = [
+        ...localToolSchemas(),
+        ...tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.inputSchema as Record<string, unknown>,
+        })),
+      ]
       for (const type of settings.providerTools) {
         toolSchemas.push({
           name: `provider:${type}`,
@@ -615,6 +672,10 @@ export default function App() {
       const systemText = [settings.systemPrompt, memoryXml].filter(Boolean).join('\n')
 
       for (let step = 0; step < 8; step += 1) {
+        if (controller.signal.aborted) {
+          aborted = true
+          break
+        }
         const requestMessages: Message[] =
           step === 0 && systemText
             ? [
@@ -632,7 +693,7 @@ export default function App() {
           messages: requestMessages,
           tools: toolSchemas.length ? toolSchemas : undefined,
         }
-        const generator = adapters[provider.protocol].stream(request, provider)
+        const generator = adapters[provider.protocol].stream(request, provider, controller.signal)
         let answer = ''
         let reasoning = ''
         let streamError = ''
@@ -643,36 +704,65 @@ export default function App() {
           if (answer) parts.push({ type: 'text', text: answer })
           return parts
         }
-        for await (const event of generator as AsyncGenerator<StreamEvent>) {
-          if (event.type === 'reasoning_delta') {
-            reasoning += event.text
-            setMessages([
-              ...convo,
-              {
-                id: 'streaming',
-                role: 'assistant',
-                parts: streamingParts(),
-                createdAt: Date.now(),
-              },
-            ])
-          } else if (event.type === 'text_delta') {
-            answer += event.text
-            setMessages([
-              ...convo,
-              {
-                id: 'streaming',
-                role: 'assistant',
-                parts: streamingParts(),
-                createdAt: Date.now(),
-              },
-            ])
-          } else if (event.type === 'tool_call') {
-            calls.push({ id: event.id, name: event.name, args: event.args })
-          } else if (event.type === 'error') {
-            streamError = event.message
-            setError(event.message)
+        try {
+          for await (const event of generator as AsyncGenerator<StreamEvent>) {
+            if (event.type === 'reasoning_delta') {
+              reasoning += event.text
+              setMessages([
+                ...convo,
+                {
+                  id: 'streaming',
+                  role: 'assistant',
+                  parts: streamingParts(),
+                  createdAt: Date.now(),
+                },
+              ])
+            } else if (event.type === 'text_delta') {
+              answer += event.text
+              setMessages([
+                ...convo,
+                {
+                  id: 'streaming',
+                  role: 'assistant',
+                  parts: streamingParts(),
+                  createdAt: Date.now(),
+                },
+              ])
+            } else if (event.type === 'tool_call') {
+              calls.push({ id: event.id, name: event.name, args: event.args })
+            } else if (event.type === 'error') {
+              streamError = event.message
+              setError(event.message)
+            }
           }
+        } catch (e) {
+          if (controller.signal.aborted) {
+            aborted = true
+            const partial = streamingParts()
+            if (partial.length > 0) {
+              convo = [
+                ...convo,
+                { id: uid(), role: 'assistant', parts: partial, createdAt: Date.now() },
+              ]
+              setMessages(convo)
+            }
+            break
+          }
+          throw e
         }
+        if (controller.signal.aborted) {
+          aborted = true
+          const partial = streamingParts()
+          if (partial.length > 0) {
+            convo = [
+              ...convo,
+              { id: uid(), role: 'assistant', parts: partial, createdAt: Date.now() },
+            ]
+            setMessages(convo)
+          }
+          break
+        }
+        if (aborted) break
         if (streamError && !answer && calls.length === 0) {
           ok = false
           break
@@ -703,10 +793,17 @@ export default function App() {
           },
         ]
         for (const call of calls) {
+          if (controller.signal.aborted) {
+            aborted = true
+            break
+          }
           let content = 'unknown tool'
           let isError = false
           try {
-            if (call.name === 'query_knowledge_base') {
+            const localTool = findLocalTool(call.name)
+            if (localTool) {
+              content = await localTool.run(call.args as Record<string, unknown>)
+            } else if (call.name === 'query_knowledge_base') {
               const query = String((call.args as { query?: string })?.query ?? '')
               const vector = (await embedTexts([query], settings.embedding))[0] ?? []
               const hits = await api.searchBase(activeBase, vector, 5)
@@ -722,6 +819,10 @@ export default function App() {
             isError = true
             content = `tool error: ${String(e)}`
           }
+          if (controller.signal.aborted) {
+            aborted = true
+            break
+          }
           convo = [
             ...convo,
             {
@@ -732,39 +833,103 @@ export default function App() {
             },
           ]
         }
+        if (aborted) break
         setMessages(convo)
       }
-      const last = convo[convo.length - 1]
-      if (last?.role === 'tool') {
-        convo = [
-          ...convo,
-          {
-            id: uid(),
-            role: 'assistant',
-            parts: [{ type: 'text', text: '已达到工具调用步数上限，停止继续调用。' }],
-            createdAt: Date.now(),
-          },
-        ]
-        setMessages(convo)
+      if (!aborted) {
+        const last = convo[convo.length - 1]
+        if (last?.role === 'tool') {
+          convo = [
+            ...convo,
+            {
+              id: uid(),
+              role: 'assistant',
+              parts: [{ type: 'text', text: '已达到工具调用步数上限，停止继续调用。' }],
+              createdAt: Date.now(),
+            },
+          ]
+          setMessages(convo)
+        }
       }
     } catch (e) {
-      ok = false
-      setError(String(e))
+      if (controller.signal.aborted) {
+        aborted = true
+      } else {
+        ok = false
+        setError(String(e))
+      }
     } finally {
+      abortRef.current = null
       if (!activeId) setActiveId(targetId)
+      const lastUser = [...convo].reverse().find((m) => m.role === 'user')
+      const title = (lastUser ? messageText(lastUser) : '').slice(0, 30) || '新对话'
       try {
-        await api.saveConversation(targetId, text.slice(0, 30), JSON.stringify(convo))
+        await api.saveConversation(targetId, title, JSON.stringify(convo))
         setConversations(await api.listConversations())
       } catch (e) {
         setError(`会话保存失败: ${String(e)}`)
       }
-      if (ok && settings.enableMemory) {
+      if (!aborted && ok && settings.enableMemory) {
         void runMemoryPipeline(convo, provider, provider.model)
           .then(() => refreshAll())
           .catch((e) => setError(`记忆整理失败: ${String(e)}`))
       }
       setBusy(false)
     }
+  }
+
+  const send = async () => {
+    const text = input.trim()
+    if (!text || busy) return
+    const provider = settings.providers.find((p) => p.id === settings.activeId)
+    if (!provider) {
+      setError('请先在设置中配置并选择一个模型供应商')
+      return
+    }
+    const userMessage: Message = {
+      id: uid(),
+      role: 'user',
+      parts: [{ type: 'text', text }],
+      createdAt: Date.now(),
+    }
+    const next = [...messages, userMessage]
+    setMessages(next)
+    setInput('')
+    await runChat(next, activeId || uid())
+  }
+
+  const regenerate = async () => {
+    if (busy) return
+    const idx = messages.map((m) => m.role).lastIndexOf('user')
+    if (idx < 0) return
+    const base = messages.slice(0, idx + 1)
+    setMessages(base)
+    await runChat(base, activeId || uid())
+  }
+
+  const editAndRerun = async (id: string, text: string) => {
+    if (busy || !text.trim()) return
+    const idx = messages.findIndex((m) => m.id === id)
+    if (idx < 0) return
+    const edited = messages
+      .slice(0, idx + 1)
+      .map((m, i) => (i === idx ? { ...m, parts: [{ type: 'text' as const, text: text.trim() }] } : m))
+    setMessages(edited)
+    await runChat(edited, activeId || uid())
+  }
+
+  const branchFrom = async (id: string) => {
+    const idx = messages.findIndex((m) => m.id === id)
+    if (idx < 0) return
+    const slice = messages.slice(0, idx + 1)
+    const newId = uid()
+    const title = messageText(slice[idx]).slice(0, 30) || '分支对话'
+    await api.saveConversation(newId, title, JSON.stringify(slice))
+    setActiveId(newId)
+    setMessages(slice)
+    setConversations(await api.listConversations())
+    setPage('chat')
+    setNotice('已创建分支对话')
   }
 
   const loadEnv = async (silent = false) => {
@@ -905,40 +1070,76 @@ export default function App() {
       setError('请先创建并选择一个知识库')
       return
     }
+    if (importing) return
+    importCancelled.current = false
+    setImporting(true)
+    setImportName(file.name)
+    setImportStage('读取文件')
+    setImportStarted(Date.now())
+    setImportElapsed(0)
+    setError('')
+    setNotice('')
+    const guard = () => {
+      if (importCancelled.current) throw new Error('__cancelled__')
+    }
     try {
-      setError('')
-      setNotice('')
       let texts: string[]
       if (mineru) {
         const bytes = new Uint8Array(await file.arrayBuffer())
-        const path = await api.writeUploadFile(file.name, Array.from(bytes))
+        guard()
+        setImportStage('写入本地临时文件')
+        const path = await api.writeUploadFileBase64(file.name, bytesToBase64(bytes))
+        guard()
         const uploadTool = tools.find((t) => t.remoteName === 'upload_file_to_gradio')
         const convertTool = tools.find((t) => t.remoteName === 'convert_handler')
         if (!uploadTool || !convertTool) throw new Error('MinerU MCP 工具未就绪，请先在 MCP 页面注册并刷新工具')
+        setImportStage('上传到 MinerU')
         const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
         if ((uploaded as { isError?: boolean })?.isError) {
           throw new Error(`MinerU 上传失败：${resultText(uploaded)}`)
         }
+        guard()
         const url = String(
           (uploaded as { url?: string; path?: string })?.url ??
             (uploaded as { path?: string })?.path ??
             resultText(uploaded),
         )
+        setImportStage('MinerU 解析中，大文件可能需要一分钟以上')
         const converted = await api.callTool(convertTool.serverId, convertTool.remoteName, { file_path: url })
         if ((converted as { isError?: boolean })?.isError) {
           throw new Error(`MinerU 转换失败：${resultText(converted)}`)
         }
+        guard()
         texts = chunkText(resultText(converted))
       } else {
+        setImportStage('读取文本')
         texts = chunkText(await file.text())
       }
+      guard()
+      setImportStage(`生成向量（${texts.length} 个分块）`)
       const embeddings = await embedTexts(texts, settings.embedding)
+      guard()
+      setImportStage('写入知识库')
       const count = await api.addDocument(activeBase, file.name, texts, embeddings)
       setPendingFile(null)
-      setNotice(`已写入 ${count} 个分块`)
+      setNotice(`已写入 ${file.name}：${count} 个分块`)
+      setPage('kb')
     } catch (e) {
-      setError(String(e))
+      if (String(e).includes('__cancelled__')) {
+        setNotice('已取消导入')
+      } else {
+        setError(String(e))
+      }
+    } finally {
+      setImporting(false)
+      setImportStage('')
+      setImportName('')
     }
+  }
+
+  const cancelImport = () => {
+    importCancelled.current = true
+    setImportStage('正在取消…')
   }
 
   const runKbSearch = async () => {
@@ -1000,6 +1201,10 @@ export default function App() {
         lines.push(`vectors=${vectors.length}x${vectors[0]?.length ?? 0}`)
         const count = await api.addDocument(baseId, 'selftest.txt', texts, vectors)
         lines.push(`addDocument=${count}`)
+        const listedFiles = await api.listFiles(baseId)
+        lines.push(`files=${JSON.stringify(listedFiles)}`)
+        const base = (await api.listBases()).find((b) => b.id === baseId)
+        lines.push(`stats=${base?.fileCount ?? '?'}f/${base?.chunkCount ?? '?'}c`)
         const query = (await embedTexts(['嵌入模型是什么'], settings.embedding))[0] ?? []
         const hits = await api.searchBase(baseId, query, 2)
         lines.push(
@@ -1054,7 +1259,10 @@ export default function App() {
         lines.push(`tools=${JSON.stringify(listed.map((t) => t.name))}`)
         const uploadTool = listed.find((t) => t.remoteName === 'upload_file_to_gradio')
         if (uploadTool) {
-          const path = await api.writeUploadFile('selftest.txt', Array.from(new TextEncoder().encode('hello mineru')))
+          const path = await api.writeUploadFileBase64(
+            'selftest.txt',
+            btoa('hello mineru'),
+          )
           const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
           lines.push(`upload=${resultText(uploaded).slice(0, 120)}`)
         } else {
@@ -1228,15 +1436,15 @@ export default function App() {
                   className={`control static${toolErrorCount > 0 ? ' warn' : ''}`}
                   onClick={() => setPage('mcp')}
                   title={
-                    tools.length > 0
-                      ? tools.map((t) => t.name).join('\n')
+                    tools.length > 0 || LOCAL_TOOLS.length > 0
+                      ? [...tools.map((t) => t.name), ...LOCAL_TOOLS.map((t) => t.name)].join('\n')
                       : toolErrorCount > 0
                         ? 'MCP 连接失败，点开查看原因'
                         : '没有可用工具'
                   }
                 >
                   <Icon name="plug" size={15} />
-                  <span>工具 {tools.length}</span>
+                  <span>工具 {tools.length + LOCAL_TOOLS.length}</span>
                 </button>
               </div>
             </header>
@@ -1268,13 +1476,17 @@ export default function App() {
                 </div>
               ) : (
                 <div className="thread">
-                  {messages.map((m) => (
+                  {messages.map((m, index) => (
                     <MessageRow
                       key={m.id}
                       message={m}
                       streaming={m.id === 'streaming'}
                       copied={copiedId === m.id}
+                      isLast={index === messages.length - 1}
                       onCopy={() => void copyMessage(m)}
+                      onRegenerate={() => void regenerate()}
+                      onEdit={(text) => void editAndRerun(m.id, text)}
+                      onBranch={() => void branchFrom(m.id)}
                     />
                   ))}
                 </div>
@@ -1296,14 +1508,20 @@ export default function App() {
                   }}
                   placeholder="输入消息，Enter 发送"
                 />
-                <button
-                  className={`send-btn${busy ? ' busy' : ''}`}
-                  disabled={busy || !input.trim()}
-                  onClick={() => void send()}
-                  aria-label="发送"
-                >
-                  <Icon name={busy ? 'refresh' : 'send'} size={18} />
-                </button>
+                {busy ? (
+                  <button className="send-btn stop" onClick={stop} aria-label="停止生成">
+                    <Icon name="stop" size={18} />
+                  </button>
+                ) : (
+                  <button
+                    className="send-btn"
+                    disabled={!input.trim()}
+                    onClick={() => void send()}
+                    aria-label="发送"
+                  >
+                    <Icon name="send" size={18} />
+                  </button>
+                )}
               </div>
               <div className="composer-hint">
                 <span>Enter 发送 · Shift+Enter 换行</span>
@@ -1523,8 +1741,8 @@ export default function App() {
               </div>
 
               <Section
-                title={`工具 · ${tools.length}`}
-                desc="已从所有启用的服务加载"
+                title={`工具 · ${tools.length + LOCAL_TOOLS.length}`}
+                desc="本地工具始终可用，MCP 工具按服务命名空间隔离"
                 actions={
                   <>
                     <button className="btn" onClick={() => void refreshAll()}>
@@ -1561,6 +1779,17 @@ export default function App() {
                     </div>
                   </div>
                 ))}
+                <div className="tool-cloud">
+                  {LOCAL_TOOLS.map((t) => (
+                    <span className="tool-chip local" key={t.name} title={t.description}>
+                      <Icon name="spark" size={13} />
+                      {t.name}
+                    </span>
+                  ))}
+                </div>
+                <div className="field-hint">
+                  本地工具：当前时间、四则运算、设备信息。它们不需要 MCP，也不会联网。
+                </div>
                 <div className="field-hint">
                   一键注册会同时创建 gradio（HTTP）与 upload_file_to_gradio（STDIO，需要 uvx）两个服务。
                 </div>
@@ -1696,7 +1925,7 @@ export default function App() {
                     onDrop={(e) => {
                       e.preventDefault()
                       const file = e.dataTransfer.files?.[0]
-                      if (file) setPendingFile(file)
+                      if (file && !importing) setPendingFile(file)
                     }}
                   >
                     <span className="dropzone-icon">
@@ -1709,17 +1938,40 @@ export default function App() {
                     <input
                       type="file"
                       id="kb-file"
+                      disabled={importing}
                       onChange={(e) => setPendingFile(e.target.files?.[0] ?? null)}
                     />
                   </label>
                   <div className="import-actions">
-                    <button className="btn" disabled={!pendingFile} onClick={() => pendingFile && void addDocument(pendingFile, false)}>
+                    <button
+                      className="btn"
+                      disabled={!pendingFile || importing}
+                      onClick={() => pendingFile && void addDocument(pendingFile, false)}
+                    >
                       <Icon name="upload" size={15} /> 文本 / Markdown
                     </button>
-                    <button className="btn" disabled={!pendingFile} onClick={() => pendingFile && void addDocument(pendingFile, true)}>
+                    <button
+                      className="btn"
+                      disabled={!pendingFile || importing}
+                      onClick={() => pendingFile && void addDocument(pendingFile, true)}
+                    >
                       <Icon name="spark" size={15} /> 用 MinerU 解析
                     </button>
                   </div>
+                  {importing && (
+                    <div className="import-progress">
+                      <span className="spinner" />
+                      <div className="import-progress-text">
+                        <strong>{importName || '正在导入'}</strong>
+                        <span>
+                          {importStage} · 已用 {importElapsed}s
+                        </span>
+                      </div>
+                      <button className="btn small" onClick={cancelImport}>
+                        取消
+                      </button>
+                    </div>
+                  )}
                 </div>
               </Section>
 
@@ -1840,17 +2092,27 @@ function MessageRow({
   message,
   streaming,
   copied,
+  isLast,
   onCopy,
+  onRegenerate,
+  onEdit,
+  onBranch,
 }: {
   message: Message
   streaming: boolean
   copied: boolean
+  isLast: boolean
   onCopy: () => void
+  onRegenerate: () => void
+  onEdit: (text: string) => void
+  onBranch: () => void
 }) {
   const isUser = message.role === 'user'
   const isTool = message.role === 'tool'
   const label = isUser ? '你' : isTool ? '工具' : 'BeSides'
   const hasAnswer = message.parts.some((p) => p.type === 'text' && p.text.trim().length > 0)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
   return (
     <article className={`msg ${message.role}`}>
       <div className={`avatar${isUser ? ' user' : ''}`}>
@@ -1861,51 +2123,110 @@ function MessageRow({
           <span className="msg-label">{label}</span>
           {message.createdAt > 0 && <time>{formatTime(message.createdAt)}</time>}
           {!streaming && !isTool && (
-            <button className="msg-copy" onClick={onCopy} aria-label="复制">
-              <Icon name={copied ? 'check' : 'copy'} size={13} />
-              {copied ? '已复制' : '复制'}
-            </button>
+            <>
+              <button className="msg-copy" onClick={onCopy} aria-label="复制">
+                <Icon name={copied ? 'check' : 'copy'} size={13} />
+                {copied ? '已复制' : '复制'}
+              </button>
+              {isUser && (
+                <button
+                  className="msg-copy"
+                  onClick={() => {
+                    setDraft(messageText(message))
+                    setEditing(true)
+                  }}
+                >
+                  <Icon name="edit" size={13} />
+                  编辑
+                </button>
+              )}
+              {isUser && (
+                <button className="msg-copy" onClick={onBranch}>
+                  <Icon name="branch" size={13} />
+                  分支
+                </button>
+              )}
+              {!isUser && isLast && (
+                <button className="msg-copy" onClick={onRegenerate}>
+                  <Icon name="refresh" size={13} />
+                  重新生成
+                </button>
+              )}
+              {isUser && isLast && (
+                <button className="msg-copy" onClick={onRegenerate}>
+                  <Icon name="refresh" size={13} />
+                  重新生成
+                </button>
+              )}
+            </>
           )}
           {streaming && <span className="typing" />}
         </div>
-        <div className="msg-body">
-          {message.parts.map((p, i) => {
-            if (p.type === 'text') {
-              if (!p.text) return null
-              return <RichText key={i} text={p.text} />
-            }
-            if (p.type === 'reasoning') {
-              return <ReasoningBlock key={i} text={p.text} streaming={streaming} hasAnswer={hasAnswer} />
-            }
-            if (p.type === 'tool_call') {
+        {isUser && editing ? (
+          <div className="msg-edit">
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              rows={Math.min(10, Math.max(2, draft.split('\n').length))}
+              autoFocus
+            />
+            <div className="msg-edit-actions">
+              <button
+                className="btn small primary"
+                onClick={() => {
+                  const next = draft.trim()
+                  if (!next) return
+                  setEditing(false)
+                  onEdit(next)
+                }}
+              >
+                保存并重新生成
+              </button>
+              <button className="btn small" onClick={() => setEditing(false)}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="msg-body">
+            {message.parts.map((p, i) => {
+              if (p.type === 'text') {
+                if (!p.text) return null
+                return <RichText key={i} text={p.text} />
+              }
+              if (p.type === 'reasoning') {
+                return <ReasoningBlock key={i} text={p.text} streaming={streaming} hasAnswer={hasAnswer} />
+              }
+              if (p.type === 'tool_call') {
+                return (
+                  <details className="tool-block" key={i}>
+                    <summary>
+                      <Icon name="plug" size={13} />
+                      <span>
+                        调用 <b>{p.name}</b>
+                      </span>
+                      <Icon name="chevron" size={13} />
+                    </summary>
+                    <pre>{JSON.stringify(p.args ?? {}, null, 2)}</pre>
+                  </details>
+                )
+              }
               return (
                 <details className="tool-block" key={i}>
                   <summary>
-                    <Icon name="plug" size={13} />
+                    <Icon name="tool" size={13} />
                     <span>
-                      调用 <b>{p.name}</b>
+                      工具结果 <b>{p.name}</b>
                     </span>
+                    {p.isError && <span className="badge danger-badge">错误</span>}
                     <Icon name="chevron" size={13} />
                   </summary>
-                  <pre>{JSON.stringify(p.args ?? {}, null, 2)}</pre>
+                  <pre>{p.content}</pre>
                 </details>
               )
-            }
-            return (
-              <details className="tool-block" key={i}>
-                <summary>
-                  <Icon name="tool" size={13} />
-                  <span>
-                    工具结果 <b>{p.name}</b>
-                  </span>
-                  {p.isError && <span className="badge danger-badge">错误</span>}
-                  <Icon name="chevron" size={13} />
-                </summary>
-                <pre>{p.content}</pre>
-              </details>
-            )
-          })}
-        </div>
+            })}
+          </div>
+        )}
       </div>
     </article>
   )
@@ -2078,9 +2399,14 @@ function BaseRow({
   const [editing, setEditing] = useState(false)
   const [model, setModel] = useState(base.embeddingModel)
   const [saving, setSaving] = useState(false)
+  const [files, setFiles] = useState<KbFile[] | null>(null)
   const mismatch = Boolean(
     base.embeddingModel && currentModel && base.embeddingModel !== currentModel,
   )
+
+  useEffect(() => {
+    setFiles(null)
+  }, [base.id, base.chunkCount])
 
   const saveModel = async () => {
     const next = model.trim()
@@ -2113,12 +2439,27 @@ function BaseRow({
           <strong>{base.name}</strong>
           {bound && <span className="badge accent">当前对话</span>}
         </div>
-        <span>{base.embeddingModel || '未设置嵌入模型'}</span>
+        <span>
+          {base.embeddingModel || '未设置嵌入模型'} · {base.fileCount ?? 0} 文件 ·{' '}
+          {base.chunkCount ?? 0} 切片
+        </span>
         {mismatch && <em>与当前嵌入设置（{currentModel}）不一致，检索前需统一</em>}
       </div>
       <div className="kb-actions">
         <button className="btn small" disabled={bound} onClick={onBind}>
           <Icon name="link" size={14} /> {bound ? '已绑定' : '绑定到对话'}
+        </button>
+        <button
+          className="btn small"
+          onClick={async () => {
+            if (files) {
+              setFiles(null)
+              return
+            }
+            setFiles(await api.listFiles(base.id))
+          }}
+        >
+          <Icon name="library" size={14} /> {files ? '收起' : `${base.fileCount ?? 0} 文件`}
         </button>
         <button className="btn small" onClick={() => setEditing((v) => !v)}>
           <Icon name="settings" size={14} /> 嵌入模型
@@ -2127,6 +2468,17 @@ function BaseRow({
           <Icon name="trash" size={15} />
         </button>
       </div>
+      {files && (
+        <div className="kb-files">
+          {files.length === 0 && <span className="field-hint">还没有导入文件。</span>}
+          {files.map((f) => (
+            <div className="kb-file-row" key={f.filename}>
+              <span>{f.filename}</span>
+              <em>{f.chunks} 切片</em>
+            </div>
+          ))}
+        </div>
+      )}
       {editing && (
         <div className="kb-model-edit">
           <input

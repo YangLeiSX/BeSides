@@ -91,13 +91,18 @@ fn parse_response(text: &str, id: i64, is_http: bool) -> Result<Value> {
         .ok_or_else(|| anyhow!("no rpc response for {} in {}", id, &text[..text.len().min(300)]))
 }
 
-fn send(state: &McpState, cfg: &ServerConfig, body: Value) -> Result<String> {
+fn send(
+    state: &McpState,
+    cfg: &ServerConfig,
+    body: Value,
+    timeout: std::time::Duration,
+) -> Result<String> {
     let has_id = body.get("id").is_some();
     match &cfg.transport {
         Transport::Http { url, headers } => {
             let client = reqwest::blocking::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(8))
-                .timeout(std::time::Duration::from_secs(25))
+                .timeout(timeout)
                 .build()?;
             let mut builder = client
                 .post(url)
@@ -179,17 +184,23 @@ fn send(state: &McpState, cfg: &ServerConfig, body: Value) -> Result<String> {
     }
 }
 
-fn rpc(state: &McpState, cfg: &ServerConfig, method: &str, params: Value) -> Result<Value> {
+fn rpc(
+    state: &McpState,
+    cfg: &ServerConfig,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Result<Value> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-    let text = send(state, cfg, body)?;
+    let text = send(state, cfg, body, timeout)?;
     let is_http = matches!(cfg.transport, Transport::Http { .. });
     parse_response(&text, id, is_http)
 }
 
 fn notify(state: &McpState, cfg: &ServerConfig, method: &str, params: Value) -> Result<()> {
     let body = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-    send(state, cfg, body)?;
+    send(state, cfg, body, std::time::Duration::from_secs(25))?;
     Ok(())
 }
 
@@ -207,7 +218,13 @@ fn ensure_initialized(state: &McpState, cfg: &ServerConfig) -> Result<()> {
         "capabilities": {},
         "clientInfo": { "name": "assistant", "version": "0.1.0" }
     });
-    let response = rpc(state, cfg, "initialize", init)?;
+    let response = rpc(
+        state,
+        cfg,
+        "initialize",
+        init,
+        std::time::Duration::from_secs(25),
+    )?;
     if let Some(error) = response.get("error") {
         return Err(anyhow!("initialize failed: {}", error));
     }
@@ -277,7 +294,13 @@ pub fn list_tools(state: &McpState) -> Result<ToolsResult> {
             errors.insert(cfg.id.clone(), format!("初始化失败：{e}"));
             continue;
         }
-        let response = match rpc(state, &cfg, "tools/list", json!({})) {
+        let response = match rpc(
+            state,
+            &cfg,
+            "tools/list",
+            json!({}),
+            std::time::Duration::from_secs(25),
+        ) {
             Ok(v) => v,
             Err(e) => {
                 errors.insert(cfg.id.clone(), format!("tools/list 失败：{e}"));
@@ -328,6 +351,7 @@ pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> 
         &cfg,
         "tools/call",
         json!({ "name": name, "arguments": args }),
+        std::time::Duration::from_secs(600),
     )?;
     if let Some(error) = response.get("error") {
         return Ok(json!({ "isError": true, "content": [{ "type": "text", "text": error.to_string() }] }));

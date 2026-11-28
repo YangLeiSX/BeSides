@@ -101,7 +101,11 @@ await context.addInitScript(() => {
       { id: 1, name: '产品文档', embeddingModel: 'bge-m3', createdAt: now },
       { id: 2, name: '旧项目存档', embeddingModel: 'text-embedding-3-small', createdAt: now - 5000 },
     ],
-    chunks: [],
+    chunks: [
+      { baseId: 1, filename: '设计规范.md', chunkIndex: 0, text: '侧边栏宽度 268px', embedding: [1, 0] },
+      { baseId: 1, filename: '设计规范.md', chunkIndex: 1, text: '正文最大宽度 800px', embedding: [0, 1] },
+      { baseId: 1, filename: 'API 文档.md', chunkIndex: 0, text: 'MCP 工具命名空间', embedding: [1, 1] },
+    ],
     memories: [
       {
         id: 'm1',
@@ -150,6 +154,12 @@ await page.waitForTimeout(250)
 await shot('01b-reasoning-open-dark')
 await reasoning.click()
 await page.waitForTimeout(150)
+await page.locator('.msg.user').first().hover()
+await page.waitForTimeout(200)
+await shot('01c-user-actions-dark')
+await page.locator('.msg.assistant').last().hover()
+await page.waitForTimeout(200)
+await shot('01d-assistant-actions-dark')
 
 const nav = page.locator('.nav-item')
 await nav.nth(1).click()

@@ -21,6 +21,15 @@ pub struct KnowledgeBase {
     pub name: String,
     pub embedding_model: String,
     pub created_at: i64,
+    pub file_count: i64,
+    pub chunk_count: i64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct KbFile {
+    pub filename: String,
+    pub chunks: i64,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -173,15 +182,33 @@ impl Store {
 
     pub fn list_bases(&self) -> Result<Vec<KnowledgeBase>> {
         let conn = self.conn()?;
-        let mut stmt = conn
-            .prepare("SELECT id,name,embedding_model,created_at FROM kb_bases ORDER BY id")?;
+        let mut stmt = conn.prepare(
+            "SELECT b.id,b.name,b.embedding_model,b.created_at,
+                (SELECT COUNT(DISTINCT filename) FROM kb_chunks c WHERE c.base_id=b.id),
+                (SELECT COUNT(*) FROM kb_chunks c WHERE c.base_id=b.id)
+             FROM kb_bases b ORDER BY b.id",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok(KnowledgeBase {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 embedding_model: row.get(2)?,
                 created_at: row.get(3)?,
+                file_count: row.get(4)?,
+                chunk_count: row.get(5)?,
             })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_files(&self, base_id: i64) -> Result<Vec<KbFile>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT filename, COUNT(*) FROM kb_chunks WHERE base_id = ?1
+             GROUP BY filename ORDER BY filename",
+        )?;
+        let rows = stmt.query_map(params![base_id], |row| {
+            Ok(KbFile { filename: row.get(0)?, chunks: row.get(1)? })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }

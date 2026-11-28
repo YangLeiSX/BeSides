@@ -35,6 +35,13 @@ export interface KnowledgeBase {
   name: string
   embeddingModel: string
   createdAt: number
+  fileCount?: number
+  chunkCount?: number
+}
+
+export interface KbFile {
+  filename: string
+  chunks: number
 }
 
 interface LocalDb {
@@ -125,7 +132,14 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
     case 'mcp_call_tool':
       throw new Error('浏览器模式下无法调用 MCP；请用 npm run tauri dev 测试')
     case 'kb_list_bases':
-      return db.bases as T
+      return db.bases.map((b) => {
+        const chunks = db.chunks.filter((c) => c.baseId === b.id)
+        return {
+          ...b,
+          fileCount: new Set(chunks.map((c) => c.filename)).size,
+          chunkCount: chunks.length,
+        }
+      }) as T
     case 'kb_create_base': {
       const base: KnowledgeBase = {
         id: Math.max(0, ...db.bases.map((b) => b.id)) + 1,
@@ -136,6 +150,14 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       db.bases.push(base)
       writeDb(db)
       return base.id as T
+    }
+    case 'kb_list_files': {
+      const counts = new Map<string, number>()
+      for (const c of db.chunks) {
+        if (c.baseId !== Number(args.baseId)) continue
+        counts.set(c.filename, (counts.get(c.filename) ?? 0) + 1)
+      }
+      return [...counts.entries()].map(([filename, chunks]) => ({ filename, chunks })) as T
     }
     case 'kb_delete_base': {
       const id = Number(args.baseId)
@@ -191,6 +213,8 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       return `localStorage:besides.${String(args.name)}` as T
     case 'write_upload_file':
       throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
+    case 'write_upload_file_base64':
+      throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
     case 'memory_list':
       return db.memories as T
     case 'memory_save': {
@@ -228,6 +252,7 @@ export const api = {
   callTool: (serverId: string, name: string, args: Record<string, unknown>) =>
     call<unknown>('mcp_call_tool', { serverId, name, args }),
   listBases: () => call<KnowledgeBase[]>('kb_list_bases'),
+  listFiles: (baseId: number) => call<KbFile[]>('kb_list_files', { baseId }),
   createBase: (name: string, embeddingModel: string) =>
     call<number>('kb_create_base', { name, embeddingModel }),
   deleteBase: (baseId: number) => call<void>('kb_delete_base', { baseId }),
@@ -244,6 +269,8 @@ export const api = {
   uploadDir: () => call<string>('upload_dir'),
   writeDebugLog: (name: string, text: string) => call<string>('write_debug_log', { name, text }),
   writeUploadFile: (name: string, data: number[]) => call<string>('write_upload_file', { name, data }),
+  writeUploadFileBase64: (name: string, data: string) =>
+    call<string>('write_upload_file_base64', { name, data }),
   listMemories: () => call<Array<Record<string, unknown>>>('memory_list'),
   saveMemory: (entry: Record<string, unknown>) => call<void>('memory_save', { entry }),
   deleteMemory: (id: string) => call<void>('memory_delete', { id }),

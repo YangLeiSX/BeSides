@@ -854,6 +854,37 @@ select {
   color: var(--text);
 }
 
+.msg-edit {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.msg-edit textarea {
+  width: 100%;
+  min-width: 0;
+  background: var(--surface-2);
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  font-size: 14px;
+}
+
+.msg-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.msg.user .msg-edit {
+  align-items: flex-end;
+}
+
+.msg.user .msg-edit textarea {
+  min-width: 320px;
+  max-width: 100%;
+}
+
 .msg-body {
   font-size: 14.5px;
   line-height: 1.75;
@@ -1222,6 +1253,15 @@ select {
   animation: spin 0.9s linear infinite;
 }
 
+.send-btn.stop {
+  background: var(--danger);
+  color: #fff;
+}
+
+.send-btn.stop:hover {
+  background: color-mix(in srgb, var(--danger), black 12%);
+}
+
 .composer-hint {
   max-width: 800px;
   margin: 8px auto 0;
@@ -1431,6 +1471,12 @@ select {
 }
 
 .tool-chip svg {
+  color: var(--accent);
+}
+
+.tool-chip.local {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 
@@ -1714,6 +1760,72 @@ select {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.import-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  border: 2px solid var(--accent-line);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.import-progress-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.import-progress-text strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-progress-text span {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.kb-files {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.kb-file-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.kb-file-row em {
+  font-style: normal;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
 }
 
 .hit {

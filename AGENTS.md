@@ -90,6 +90,9 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - MCP HTTP headers are edited as `Key: Value` lines via `src/core/mcp-headers.ts`; saving a server evicts the old session so new headers take effect immediately.
 - `mcp_list_tools` returns tools plus per-server errors. Keep surfacing those errors in the UI instead of dropping them; the chat header count is the user's signal that tools are actually loaded.
 - A knowledge base's embedding model is fixed at creation. Changing it clears every chunk (old vectors are invalid); never silently mix models.
+- Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
+- KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.
+- Chat abort is a first-class path: adapters must return silently on `signal.aborted`, and `runChat` finalizes the partial assistant message. Do not turn aborts into error banners.
 
 ## Notes
 

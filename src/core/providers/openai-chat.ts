@@ -75,10 +75,12 @@ export const openAIChatAdapter: ProviderAdapter = {
         signal,
       })
     } catch (e) {
+      if (signal?.aborted) return
       yield { type: 'error', message: `network error: ${String(e)}` }
       return
     }
     if (!res.ok || !res.body) {
+      if (signal?.aborted) return
       yield { type: 'error', message: `HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 400)}` }
       return
     }
@@ -120,6 +122,7 @@ export const openAIChatAdapter: ProviderAdapter = {
         if (choice?.finish_reason) finish = choice.finish_reason
       }
     } catch (e) {
+      if (signal?.aborted) return
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }

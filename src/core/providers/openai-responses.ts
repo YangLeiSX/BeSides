@@ -78,6 +78,7 @@ export const openAIResponsesAdapter: ProviderAdapter = {
         signal,
       })
     } catch (e) {
+      if (signal?.aborted) return
       yield { type: 'error', message: `network error: ${String(e)}` }
       return
     }
@@ -153,6 +154,7 @@ export const openAIResponsesAdapter: ProviderAdapter = {
         }
       }
     } catch (e) {
+      if (signal?.aborted) return
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }

@@ -125,6 +125,11 @@ fn kb_list_bases(store: State<'_, Store>) -> Result<Vec<store::KnowledgeBase>, S
 }
 
 #[tauri::command]
+fn kb_list_files(base_id: i64, store: State<'_, Store>) -> Result<Vec<store::KbFile>, String> {
+    store.list_files(base_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn kb_create_base(name: String, embedding_model: String, store: State<'_, Store>) -> Result<i64, String> {
     store.create_base(&name, &embedding_model).map_err(|e| e.to_string())
 }
@@ -186,7 +191,7 @@ fn upload_dir(app: tauri::AppHandle) -> Result<String, String> {    let dir = ap
 }
 
 #[tauri::command]
-fn write_upload_file(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<String, String> {
+fn write_upload(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<String, String> {
     let dir = app
         .path()
         .app_data_dir()
@@ -206,6 +211,20 @@ fn write_upload_file(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Resu
     let path = dir.join(safe);
     std::fs::write(&path, data).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn write_upload_file(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<String, String> {
+    write_upload(name, data, app)
+}
+
+#[tauri::command]
+fn write_upload_file_base64(name: String, data: String, app: tauri::AppHandle) -> Result<String, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .map_err(|e| e.to_string())?;
+    write_upload(name, bytes, app)
 }
 
 #[tauri::command]
@@ -256,6 +275,7 @@ pub fn run() {
             mcp_list_tools,
             mcp_call_tool,
             kb_list_bases,
+            kb_list_files,
             kb_create_base,
             kb_add_document,
             kb_search,
@@ -264,6 +284,7 @@ pub fn run() {
             upload_dir,
             write_debug_log,
             write_upload_file,
+            write_upload_file_base64,
             memory_list,
             memory_save,
             memory_delete
