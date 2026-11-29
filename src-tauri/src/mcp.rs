@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(10);
 
@@ -47,10 +48,33 @@ pub struct ToolInfo {
 pub struct McpState {
     pub servers: Mutex<HashMap<String, ServerConfig>>,
     pub children: Mutex<HashMap<String, Child>>,
-    pub readers: Mutex<HashMap<String, BufReader<ChildStdout>>>,
+    /// JSON-RPC id -> one-shot receiver. A dedicated reader thread per child
+    /// dispatches responses so concurrent calls never share a stdout lock.
+    pub waiters: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>>,
     pub sessions: Mutex<HashMap<String, String>>,
     pub initialized: Mutex<HashSet<String>>,
     pub versions: Mutex<HashMap<String, String>>,
+}
+
+/// Read one child's stdout forever, routing responses to their waiting callers.
+fn spawn_reader(stdout: ChildStdout, waiters: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>>) {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(id) = value.get("id").and_then(|v| v.as_i64()) {
+                let sender = waiters.lock().ok().and_then(|mut map| map.remove(&id));
+                if let Some(sender) = sender {
+                    let _ = sender.send(value);
+                }
+            }
+            // Requests/notifications initiated by the server have no matching
+            // waiter and are ignored; the client never sends them a response.
+        }
+    });
 }
 
 pub fn parse_sse_data(text: &str) -> Vec<Value> {
@@ -88,7 +112,10 @@ fn parse_response(text: &str, id: i64, is_http: bool) -> Result<Value> {
     values
         .into_iter()
         .find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(id))
-        .ok_or_else(|| anyhow!("no rpc response for {} in {}", id, &text[..text.len().min(300)]))
+        .ok_or_else(|| {
+            let preview: String = text.chars().take(300).collect();
+            anyhow!("no rpc response for {} in {}", id, preview)
+        })
 }
 
 fn send(
@@ -97,7 +124,6 @@ fn send(
     body: Value,
     timeout: std::time::Duration,
 ) -> Result<String> {
-    let has_id = body.get("id").is_some();
     match &cfg.transport {
         Transport::Http { url, headers } => {
             let client = reqwest::blocking::Client::builder()
@@ -114,6 +140,11 @@ fn send(
             if let Ok(sessions) = state.sessions.lock() {
                 if let Some(sid) = sessions.get(&cfg.id) {
                     builder = builder.header("Mcp-Session-Id", sid);
+                }
+            }
+            if let Ok(versions) = state.versions.lock() {
+                if let Some(version) = versions.get(&cfg.id) {
+                    builder = builder.header("MCP-Protocol-Version", version);
                 }
             }
             let response = builder.body(body.to_string()).send()?;
@@ -137,21 +168,35 @@ fn send(
                     .map_err(|_| anyhow!("children lock poisoned"))?;
                 if !children.contains_key(&cfg.id) {
                     let mut cmd = Command::new(command);
-                    cmd.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+                    cmd.args(args)
+                        .envs(env)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
                     let mut child = cmd.spawn()?;
                     let stdout = child
                         .stdout
                         .take()
                         .ok_or_else(|| anyhow!("no stdout pipe"))?;
-                    state
-                        .readers
-                        .lock()
-                        .map_err(|_| anyhow!("readers lock poisoned"))?
-                        .insert(cfg.id.clone(), BufReader::new(stdout));
+                    spawn_reader(stdout, Arc::clone(&state.waiters));
                     children.insert(cfg.id.clone(), child);
                 }
             }
-            {
+
+            let wanted = body.get("id").and_then(|v| v.as_i64());
+            let receiver = if let Some(id) = wanted {
+                let (tx, rx) = mpsc::channel();
+                state
+                    .waiters
+                    .lock()
+                    .map_err(|_| anyhow!("waiters lock poisoned"))?
+                    .insert(id, tx);
+                Some((id, rx))
+            } else {
+                None
+            };
+
+            let write_result = (|| -> Result<()> {
                 let mut children = state
                     .children
                     .lock()
@@ -160,26 +205,31 @@ fn send(
                 let stdin = child.stdin.as_mut().ok_or_else(|| anyhow!("no stdin"))?;
                 writeln!(stdin, "{}", body)?;
                 stdin.flush()?;
-            }
-            // Notifications have no id: compliant servers never reply. Return immediately.
-            if !has_id {
-                return Ok(String::new());
-            }
-            let wanted = body.get("id").and_then(|v| v.as_i64());
-            let mut readers = state
-                .readers
-                .lock()
-                .map_err(|_| anyhow!("readers lock poisoned"))?;
-            let reader = readers.get_mut(&cfg.id).ok_or_else(|| anyhow!("no reader"))?;
-            for line in reader.lines() {
-                let line = line?;
-                if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                    if value.get("id").and_then(|v| v.as_i64()) == wanted {
-                        return Ok(line);
+                Ok(())
+            })();
+            if let Err(e) = write_result {
+                if let Some((id, _)) = &receiver {
+                    if let Ok(mut waiters) = state.waiters.lock() {
+                        waiters.remove(id);
                     }
                 }
+                return Err(e);
             }
-            Err(anyhow!("stdio closed"))
+
+            // Notifications have no id: compliant servers never reply. Return immediately.
+            let Some((id, rx)) = receiver else {
+                return Ok(String::new());
+            };
+            match rx.recv_timeout(timeout) {
+                Ok(value) => Ok(value.to_string()),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Ok(mut waiters) = state.waiters.lock() {
+                        waiters.remove(&id);
+                    }
+                    Err(anyhow!("stdio response timed out after {:?}", timeout))
+                }
+                Err(RecvTimeoutError::Disconnected) => Err(anyhow!("stdio closed before response")),
+            }
         }
     }
 }
@@ -252,9 +302,6 @@ pub fn evict(state: &McpState, id: &str) {
         if let Some(mut child) = children.remove(id) {
             let _ = child.kill();
         }
-    }
-    if let Ok(mut readers) = state.readers.lock() {
-        readers.remove(id);
     }
     if let Ok(mut sessions) = state.sessions.lock() {
         sessions.remove(id);
@@ -345,6 +392,9 @@ pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> 
         .get(server_id)
         .cloned()
         .ok_or_else(|| anyhow!("unknown server {}", server_id))?;
+    if !cfg.enabled {
+        return Err(anyhow!("MCP server {} is disabled", server_id));
+    }
     ensure_initialized(state, &cfg)?;
     let response = rpc(
         state,
