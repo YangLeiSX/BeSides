@@ -1452,6 +1452,7 @@ export default function App() {
       )
       setPendingFile(null)
       setPendingPath('')
+      setBases(await api.listBases())
       setNotice(`已写入 ${pendingName}：${count} 个分块`)
       setPage('kb')
     } catch (e) {
@@ -1524,6 +1525,9 @@ export default function App() {
       const lines: string[] = []
       let baseId = 0
       try {
+        for (const old of await api.listBases()) {
+          if (old.name === 'selftest-kb') await api.deleteBase(old.id).catch(() => undefined)
+        }
         baseId = await api.createBase('selftest-kb', settings.embedding.model)
         lines.push(`createBase=${baseId}`)
         const texts = [
@@ -2417,7 +2421,18 @@ export default function App() {
                 <p>全局多库，会话可绑定其中一个</p>
               </div>
 
-              <Section title="全部知识库" desc={`${bases.length} 个库`}>
+              <Section
+                title="全部知识库"
+                desc={`${bases.length} 个库`}
+                actions={
+                  <button
+                    className="btn"
+                    onClick={async () => setBases(await api.listBases())}
+                  >
+                    <Icon name="refresh" size={15} /> 刷新
+                  </button>
+                }
+              >
                 <div className="kb-create">
                   <Field label="名称">
                     <input
