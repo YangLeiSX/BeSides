@@ -166,13 +166,19 @@ function migrateSettings(raw: Record<string, unknown>): Settings {
     utilityModelId = ''
     const legacyProvider = providers.find((p) => p.id === raw.utilityProviderId)
     const legacyModel = typeof raw.utilityModel === 'string' ? raw.utilityModel.trim() : ''
-    if (legacyProvider && legacyModel) {
-      let match = legacyProvider.models.find((m) => m.model === legacyModel)
-      if (!match) {
-        match = { id: uid(), model: legacyModel }
-        legacyProvider.models.push(match)
+    if (legacyProvider) {
+      if (legacyModel) {
+        let match = legacyProvider.models.find((m) => m.model === legacyModel)
+        if (!match) {
+          match = { id: uid(), model: legacyModel }
+          legacyProvider.models.push(match)
+        }
+        utilityModelId = match.id
+      } else {
+        // Old settings could point at a provider without a model; use its default
+        // instead of silently falling back to the chat model.
+        utilityModelId = legacyProvider.models[0]?.id ?? ''
       }
-      utilityModelId = match.id
     }
   }
 
@@ -589,6 +595,7 @@ export default function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const [loadingConversation, setLoadingConversation] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [tools, setTools] = useState<McpToolInfo[]>([])
@@ -622,6 +629,12 @@ export default function App() {
   const autoLogged = useRef(false)
   const kbRan = useRef(false)
   const mcpRan = useRef(false)
+  /** Increments whenever the visible conversation changes; stale runs stop publishing. */
+  const viewTokenRef = useRef(0)
+  /** Ignores results from conversation loads that were superseded by another click. */
+  const loadTokenRef = useRef(0)
+  /** A just-created KB id that must survive the stale `bases` state. */
+  const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const activeSelection = findModelSelection(settings, settings.activeModelId)
@@ -704,6 +717,11 @@ export default function App() {
   }, [refreshAll])
 
   useEffect(() => {
+    if (pendingBaseRef.current !== null) {
+      // Keep a freshly created base selected until refreshAll publishes it.
+      if (bases.some((b) => b.id === pendingBaseRef.current)) pendingBaseRef.current = null
+      return
+    }
     if (bases.some((b) => b.id === selectedBase)) return
     setSelectedBase(bases[0]?.id ?? 0)
   }, [bases, selectedBase])
@@ -717,12 +735,29 @@ export default function App() {
   }, [importing, importStarted])
 
   const openConversation = async (id: string) => {
-    setActiveId(id)
-    const raw = await api.getConversation(id)
-    setMessages(raw ? (JSON.parse(raw) as Message[]) : [])
+    const token = ++loadTokenRef.current
+    setLoadingConversation(true)
+    setError('')
+    setNotice('')
+    try {
+      const raw = await api.getConversation(id)
+      if (token !== loadTokenRef.current) return
+      const parsed = raw ? (JSON.parse(raw) as Message[]) : []
+      if (!Array.isArray(parsed)) throw new Error('会话数据格式无效')
+      viewTokenRef.current += 1
+      setActiveId(id)
+      setMessages(parsed)
+    } catch (e) {
+      if (token === loadTokenRef.current) setError(`会话读取失败: ${String(e)}`)
+    } finally {
+      if (token === loadTokenRef.current) setLoadingConversation(false)
+    }
   }
 
   const newConversation = () => {
+    loadTokenRef.current += 1
+    viewTokenRef.current += 1
+    setLoadingConversation(false)
     setActiveId('')
     setMessages([])
     setPage('chat')
@@ -734,6 +769,9 @@ export default function App() {
   const deleteConversation = async (id: string) => {
     await api.deleteConversation(id)
     if (id === activeId) {
+      loadTokenRef.current += 1
+      viewTokenRef.current += 1
+      setLoadingConversation(false)
       setActiveId('')
       setMessages([])
     }
@@ -786,6 +824,14 @@ export default function App() {
     let convo: Message[] = base
     let ok = true
     let aborted = false
+    const runToken = ++viewTokenRef.current
+    const render = (next: Message[]) => {
+      if (viewTokenRef.current === runToken) setMessages(next)
+    }
+    const commit = (next: Message[]) => {
+      convo = next
+      render(next)
+    }
     const controller = new AbortController()
     abortRef.current = controller
     setBusy(true)
@@ -827,18 +873,17 @@ export default function App() {
           aborted = true
           break
         }
-        const requestMessages: Message[] =
-          step === 0 && systemText
-            ? [
-                {
-                  id: 'system',
-                  role: 'system',
-                  parts: [{ type: 'text', text: systemText }],
-                  createdAt: 0,
-                },
-                ...convo,
-              ]
-            : convo
+        const requestMessages: Message[] = systemText
+          ? [
+              {
+                id: 'system',
+                role: 'system',
+                parts: [{ type: 'text', text: systemText }],
+                createdAt: 0,
+              },
+              ...convo,
+            ]
+          : convo
         const request: ChatRequest = {
           model: model.model,
           messages: requestMessages,
@@ -850,7 +895,7 @@ export default function App() {
         let answer = ''
         let reasoning = ''
         let streamError = ''
-        const calls: Array<{ id: string; name: string; args: unknown }> = []
+        const calls: Array<{ id: string; name: string; args: unknown; argsError?: string }> = []
         const streamingParts = () => {
           const parts: Message['parts'] = []
           if (reasoning) parts.push({ type: 'reasoning', text: reasoning })
@@ -861,7 +906,7 @@ export default function App() {
           for await (const event of generator as AsyncGenerator<StreamEvent>) {
             if (event.type === 'reasoning_delta') {
               reasoning += event.text
-              setMessages([
+              render([
                 ...convo,
                 {
                   id: 'streaming',
@@ -872,7 +917,7 @@ export default function App() {
               ])
             } else if (event.type === 'text_delta') {
               answer += event.text
-              setMessages([
+              render([
                 ...convo,
                 {
                   id: 'streaming',
@@ -882,7 +927,12 @@ export default function App() {
                 },
               ])
             } else if (event.type === 'tool_call') {
-              calls.push({ id: event.id, name: event.name, args: event.args })
+              calls.push({
+                id: event.id,
+                name: event.name,
+                args: event.args,
+                ...(event.argsError ? { argsError: event.argsError } : {}),
+              })
             } else if (event.type === 'error') {
               streamError = event.message
               setError(event.message)
@@ -893,11 +943,10 @@ export default function App() {
             aborted = true
             const partial = streamingParts()
             if (partial.length > 0) {
-              convo = [
+              commit([
                 ...convo,
                 { id: uid(), role: 'assistant', parts: partial, createdAt: Date.now() },
-              ]
-              setMessages(convo)
+              ])
             }
             break
           }
@@ -907,11 +956,10 @@ export default function App() {
           aborted = true
           const partial = streamingParts()
           if (partial.length > 0) {
-            convo = [
+            commit([
               ...convo,
               { id: uid(), role: 'assistant', parts: partial, createdAt: Date.now() },
-            ]
-            setMessages(convo)
+            ])
           }
           break
         }
@@ -921,7 +969,7 @@ export default function App() {
           break
         }
         if (calls.length === 0) {
-          convo = [
+          commit([
             ...convo,
             {
               id: uid(),
@@ -929,11 +977,10 @@ export default function App() {
               parts: streamingParts(),
               createdAt: Date.now(),
             },
-          ]
-          setMessages(convo)
+          ])
           break
         }
-        convo = [
+        commit([
           ...convo,
           {
             id: uid(),
@@ -944,8 +991,7 @@ export default function App() {
             ],
             createdAt: Date.now(),
           },
-        ]
-        setMessages(convo)
+        ])
         await nextPaint()
 
         for (const call of calls) {
@@ -955,7 +1001,7 @@ export default function App() {
           }
 
           const toolMessageId = uid()
-          convo = [
+          commit([
             ...convo,
             {
               id: toolMessageId,
@@ -971,26 +1017,44 @@ export default function App() {
               ],
               createdAt: Date.now(),
             },
-          ]
-          setMessages(convo)
+          ])
           await nextPaint()
 
           let content = 'unknown tool'
           let isError = false
           try {
-            const localTool = findLocalTool(call.name)
-            if (localTool) {
-              content = await localTool.run(call.args as Record<string, unknown>)
-            } else if (call.name === 'query_knowledge_base') {
-              const query = String((call.args as { query?: string })?.query ?? '')
-              const vector = (await embedTexts([query], settings.embedding))[0] ?? []
-              const hits = await api.searchBase(activeBase, vector, 5)
-              content = JSON.stringify(hits)
+            if (call.argsError) {
+              isError = true
+              content = `工具参数无效，未执行：${call.argsError}`
             } else {
-              const tool = tools.find((t) => t.name === call.name)
-              if (tool) {
-                const result = await api.callTool(tool.serverId, tool.remoteName, call.args as Record<string, unknown>)
-                content = resultText(result)
+              const localTool = findLocalTool(call.name)
+              if (localTool) {
+                content = await localTool.run(call.args as Record<string, unknown>)
+              } else if (call.name === 'query_knowledge_base') {
+                const query = String((call.args as { query?: string })?.query ?? '')
+                const kb = bases.find((b) => b.id === activeBase)
+                const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
+                if (!embeddingModel) throw new Error('知识库没有可用的嵌入模型')
+                const vector =
+                  (await embedTexts([query], { ...settings.embedding, model: embeddingModel }))[0] ?? []
+                const hits = await api.searchBase(activeBase, vector, 5, embeddingModel)
+                content = JSON.stringify(hits)
+              } else {
+                const tool = tools.find((t) => t.name === call.name)
+                if (!tool) {
+                  isError = true
+                  content = `未知工具：${call.name}`
+                } else {
+                  const result = await api.callTool(
+                    tool.serverId,
+                    tool.remoteName,
+                    call.args as Record<string, unknown>,
+                  )
+                  content = resultText(result)
+                  if (result && typeof result === 'object' && (result as { isError?: boolean }).isError) {
+                    isError = true
+                  }
+                }
               }
             }
           } catch (e) {
@@ -999,7 +1063,31 @@ export default function App() {
           }
 
           if (controller.signal.aborted) {
-            convo = convo.map((m) =>
+            commit(
+              convo.map((m) =>
+                m.id === toolMessageId
+                  ? {
+                      ...m,
+                      parts: [
+                        {
+                          type: 'tool_result' as const,
+                          id: call.id,
+                          name: call.name,
+                          content: '已取消',
+                          isError: true,
+                          status: 'done' as const,
+                        },
+                      ],
+                    }
+                  : m,
+              ),
+            )
+            aborted = true
+            break
+          }
+
+          commit(
+            convo.map((m) =>
               m.id === toolMessageId
                 ? {
                     ...m,
@@ -1008,37 +1096,15 @@ export default function App() {
                         type: 'tool_result' as const,
                         id: call.id,
                         name: call.name,
-                        content: '已取消',
-                        isError: true,
+                        content,
+                        isError,
                         status: 'done' as const,
                       },
                     ],
                   }
                 : m,
-            )
-            setMessages(convo)
-            aborted = true
-            break
-          }
-
-          convo = convo.map((m) =>
-            m.id === toolMessageId
-              ? {
-                  ...m,
-                  parts: [
-                    {
-                      type: 'tool_result' as const,
-                      id: call.id,
-                      name: call.name,
-                      content,
-                      isError,
-                      status: 'done' as const,
-                    },
-                  ],
-                }
-              : m,
+            ),
           )
-          setMessages(convo)
           await nextPaint()
         }
         if (aborted) break
@@ -1046,7 +1112,7 @@ export default function App() {
       if (!aborted) {
         const last = convo[convo.length - 1]
         if (last?.role === 'tool') {
-          convo = [
+          commit([
             ...convo,
             {
               id: uid(),
@@ -1054,8 +1120,7 @@ export default function App() {
               parts: [{ type: 'text', text: '已达到工具调用步数上限，停止继续调用。' }],
               createdAt: Date.now(),
             },
-          ]
-          setMessages(convo)
+          ])
         }
       }
     } catch (e) {
@@ -1067,7 +1132,7 @@ export default function App() {
       }
     } finally {
       abortRef.current = null
-      if (!activeId) setActiveId(targetId)
+      if (viewTokenRef.current === runToken && !activeId) setActiveId(targetId)
       const lastUser = [...convo].reverse().find((m) => m.role === 'user')
       const title = (lastUser ? messageText(lastUser) : '').slice(0, 30) || '新对话'
       try {
@@ -1094,7 +1159,7 @@ export default function App() {
 
   const send = async () => {
     const text = input.trim()
-    if (!text || busy) return
+    if (!text || busy || loadingConversation) return
     if (!activeProvider || !activeModel) {
       setError('请先在设置中添加供应商和模型')
       return
@@ -1112,7 +1177,7 @@ export default function App() {
   }
 
   const regenerate = async () => {
-    if (busy) return
+    if (busy || loadingConversation) return
     const idx = messages.map((m) => m.role).lastIndexOf('user')
     if (idx < 0) return
     const base = messages.slice(0, idx + 1)
@@ -1121,7 +1186,7 @@ export default function App() {
   }
 
   const editAndRerun = async (id: string, text: string) => {
-    if (busy || !text.trim()) return
+    if (busy || loadingConversation || !text.trim()) return
     const idx = messages.findIndex((m) => m.id === id)
     if (idx < 0) return
     const edited = messages
@@ -1132,12 +1197,16 @@ export default function App() {
   }
 
   const branchFrom = async (id: string) => {
+    if (loadingConversation) return
     const idx = messages.findIndex((m) => m.id === id)
     if (idx < 0) return
     const slice = messages.slice(0, idx + 1)
     const newId = uid()
     const title = messageText(slice[idx]).slice(0, 30) || '分支对话'
     await api.saveConversation(newId, title, JSON.stringify(slice))
+    loadTokenRef.current += 1
+    viewTokenRef.current += 1
+    setLoadingConversation(false)
     setActiveId(newId)
     setMessages(slice)
     setConversations(await api.listConversations())
@@ -1368,10 +1437,19 @@ export default function App() {
 
       guard()
       setImportStage(`生成向量（${texts.length} 个分块）`)
-      const embeddings = await embedTexts(texts, settings.embedding)
+      const kb = bases.find((b) => b.id === selectedBase)
+      const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
+      if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
+      const embeddings = await embedTexts(texts, { ...settings.embedding, model: embeddingModel })
       guard()
       setImportStage('写入知识库')
-      const count = await api.addDocument(selectedBase, pendingName, texts, embeddings)
+      const count = await api.addDocument(
+        selectedBase,
+        pendingName,
+        texts,
+        embeddings,
+        embeddingModel,
+      )
       setPendingFile(null)
       setPendingPath('')
       setNotice(`已写入 ${pendingName}：${count} 个分块`)
@@ -1397,8 +1475,12 @@ export default function App() {
   const runKbSearch = async () => {
     if (!selectedBase || !kbSearch.trim()) return
     try {
-      const vector = (await embedTexts([kbSearch], settings.embedding))[0] ?? []
-      setKbHits(await api.searchBase(selectedBase, vector, 5))
+      const kb = bases.find((b) => b.id === selectedBase)
+      const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
+      if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
+      const vector =
+        (await embedTexts([kbSearch], { ...settings.embedding, model: embeddingModel }))[0] ?? []
+      setKbHits(await api.searchBase(selectedBase, vector, 5, embeddingModel))
     } catch (e) {
       setError(String(e))
     }
@@ -1451,7 +1533,7 @@ export default function App() {
         ]
         const vectors = await embedTexts(texts, settings.embedding)
         lines.push(`vectors=${vectors.length}x${vectors[0]?.length ?? 0}`)
-        const count = await api.addDocument(baseId, 'selftest.txt', texts, vectors)
+        const count = await api.addDocument(baseId, 'selftest.txt', texts, vectors, settings.embedding.model)
         lines.push(`addDocument=${count}`)
         const listedFiles = await api.listFiles(baseId)
         lines.push(`files=${JSON.stringify(listedFiles)}`)
@@ -1470,7 +1552,7 @@ export default function App() {
         )
         lines.push(`mineru=${JSON.stringify(mineruText.slice(0, 60))}`)
         const query = (await embedTexts(['嵌入模型是什么'], settings.embedding))[0] ?? []
-        const hits = await api.searchBase(baseId, query, 2)
+        const hits = await api.searchBase(baseId, query, 2, settings.embedding.model)
         lines.push(
           `hits=${JSON.stringify(
             hits.map((h) => ({ file: h.filename, score: Number(h.score.toFixed(3)), text: h.text.slice(0, 18) })),
@@ -1896,7 +1978,7 @@ export default function App() {
                 ) : (
                   <button
                     className="send-btn"
-                    disabled={!input.trim()}
+                    disabled={!input.trim() || loadingConversation}
                     onClick={() => void send()}
                     aria-label="发送"
                   >
@@ -2365,6 +2447,7 @@ export default function App() {
                         return
                       }
                       const id = await api.createBase(name, model)
+                      pendingBaseRef.current = id
                       setNewBaseName('')
                       setSelectedBase(id)
                       await refreshAll()

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -114,7 +114,7 @@ impl Store {
         let now = Self::now();
         conn.execute(
             "INSERT INTO conversations (id,title,created_at,updated_at,json) VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at, json=excluded.json",
+             ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, json=excluded.json",
             params![id, title, now, now, json],
         )?;
         Ok(())
@@ -165,20 +165,24 @@ impl Store {
     }
 
     pub fn delete_base(&self, id: i64) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM kb_chunks WHERE base_id = ?1", params![id])?;
-        conn.execute("DELETE FROM kb_bases WHERE id = ?1", params![id])?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM kb_chunks WHERE base_id = ?1", params![id])?;
+        tx.execute("DELETE FROM kb_bases WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Changing the embedding model invalidates every stored vector, so clear the index.
     pub fn update_base_embedding_model(&self, id: i64, model: &str) -> Result<i64> {
-        let conn = self.conn()?;
-        let deleted = conn.execute("DELETE FROM kb_chunks WHERE base_id = ?1", params![id])? as i64;
-        conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let deleted = tx.execute("DELETE FROM kb_chunks WHERE base_id = ?1", params![id])? as i64;
+        tx.execute(
             "UPDATE kb_bases SET embedding_model = ?1 WHERE id = ?2",
             params![model, id],
         )?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -227,6 +231,7 @@ impl Store {
     pub fn add_document(
         &self,
         base_id: i64,
+        expected_model: &str,
         filename: &str,
         texts: &[String],
         embeddings: &[Vec<f32>],
@@ -241,21 +246,56 @@ impl Store {
                 texts.len()
             ));
         }
-        let conn = self.conn()?;
-        let mut inserted = 0usize;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT embedding_model FROM kb_bases WHERE id = ?1",
+                params![base_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let stored = stored.ok_or_else(|| anyhow!("knowledge base {} does not exist", base_id))?;
+        if stored != expected_model {
+            return Err(anyhow!(
+                "embedding model mismatch: base uses {stored}, request used {expected_model}"
+            ));
+        }
         for (i, (text, embedding)) in texts.iter().zip(embeddings.iter()).enumerate() {
+            if embedding.is_empty() {
+                return Err(anyhow!("chunk {} has an empty embedding", i));
+            }
             let json = serde_json::to_string(embedding)?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO kb_chunks (base_id,filename,chunk_index,text,embedding) VALUES (?1,?2,?3,?4,?5)",
                 params![base_id, filename, i as i64, text, json],
             )?;
-            inserted += 1;
         }
-        Ok(inserted)
+        tx.commit()?;
+        Ok(texts.len())
     }
 
-    pub fn search(&self, base_id: i64, embedding: &[f32], top_k: i64) -> Result<Vec<SearchHit>> {
+    pub fn search(
+        &self,
+        base_id: i64,
+        expected_model: &str,
+        embedding: &[f32],
+        top_k: i64,
+    ) -> Result<Vec<SearchHit>> {
         let conn = self.conn()?;
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT embedding_model FROM kb_bases WHERE id = ?1",
+                params![base_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let stored = stored.ok_or_else(|| anyhow!("knowledge base {} does not exist", base_id))?;
+        if stored != expected_model {
+            return Err(anyhow!(
+                "embedding model mismatch: base uses {stored}, query used {expected_model}"
+            ));
+        }
         let mut stmt = conn.prepare(
             "SELECT filename, chunk_index, text, embedding FROM kb_chunks WHERE base_id = ?1",
         )?;
@@ -286,10 +326,11 @@ impl Store {
     pub fn save_memory(&self, entry: &Value) -> Result<()> {
         let conn = self.conn()?;
         let get = |k: &str| entry.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let related = entry
-            .get("relatedIds")
-            .map(|v| v.to_string())
-            .unwrap_or_default();
+        let related = match entry.get("relatedIds") {
+            Some(Value::Array(_)) => entry.get("relatedIds").unwrap().to_string(),
+            Some(Value::String(s)) if !s.is_empty() => json!([s]).to_string(),
+            _ => "[]".to_string(),
+        };
         let created_at = entry
             .get("createdAt")
             .and_then(|v| v.as_i64())
@@ -321,7 +362,13 @@ impl Store {
             "SELECT id,type,content,source,scope,assistant_id,status,related,created_at FROM memories ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(serde_json::json!({
+            let related_raw: Option<String> = row.get(7)?;
+            let related_ids = match related_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                Some(Value::Array(items)) => Value::Array(items),
+                Some(Value::String(s)) if !s.is_empty() => json!([s]),
+                _ => json!([]),
+            };
+            Ok(json!({
                 "id": row.get::<_, String>(0)?,
                 "type": row.get::<_, String>(1)?,
                 "content": row.get::<_, String>(2)?,
@@ -329,7 +376,7 @@ impl Store {
                 "scope": row.get::<_, String>(4)?,
                 "assistantId": row.get::<_, Option<String>>(5)?,
                 "status": row.get::<_, String>(6)?,
-                "relatedIds": row.get::<_, Option<String>>(7)?,
+                "relatedIds": related_ids,
                 "createdAt": row.get::<_, i64>(8)?,
             }))
         })?;
@@ -381,13 +428,35 @@ mod tests {
         let base = store.create_base("kb", "bge-m3").unwrap();
         let texts = vec!["hello".to_string(), "world".to_string()];
         let embeddings = vec![vec![1.0f32, 0.0], vec![0.0, 1.0]];
-        assert_eq!(store.add_document(base, "a.txt", &texts, &embeddings).unwrap(), 2);
-        let hits = store.search(base, &[1.0, 0.0], 2).unwrap();
+        assert_eq!(
+            store.add_document(base, "bge-m3", "a.txt", &texts, &embeddings).unwrap(),
+            2
+        );
+        // A mismatched embedding model must be rejected without writing a partial index.
+        assert!(store
+            .add_document(base, "other-model", "b.txt", &texts, &embeddings)
+            .is_err());
+        assert_eq!(store.list_files(base).unwrap().len(), 1);
+        let hits = store.search(base, "bge-m3", &[1.0, 0.0], 2).unwrap();
         assert_eq!(hits[0].text, "hello");
         assert!(hits[0].score > 0.9);
+        assert!(store.search(base, "other-model", &[1.0, 0.0], 2).is_err());
         let removed = store.update_base_embedding_model(base, "other-model").unwrap();
         assert_eq!(removed, 2);
-        assert!(store.search(base, &[1.0, 0.0], 2).unwrap().is_empty());
+        assert!(store.search(base, "other-model", &[1.0, 0.0], 2).unwrap().is_empty());
         assert_eq!(store.list_bases().unwrap()[0].embedding_model, "other-model");
+
+        // A later message save must not revert a title set by the background job.
+        store.save_conversation("c1", "新对话", "[1]").unwrap();
+        assert_eq!(store.list_conversations().unwrap()[0].title, "新标题");
+
+        store
+            .save_memory(&serde_json::json!({
+                "id": "m1", "type": "identity", "content": "x", "source": "extracted",
+                "scope": "global", "status": "active", "relatedIds": ["m0"], "createdAt": 1
+            }))
+            .unwrap();
+        let memories = store.list_memories().unwrap();
+        assert_eq!(memories[0]["relatedIds"], serde_json::json!(["m0"]));
     }
 }

@@ -156,13 +156,14 @@ fn kb_create_base(name: String, embedding_model: String, store: State<'_, Store>
 #[tauri::command]
 fn kb_add_document(
     base_id: i64,
+    embedding_model: String,
     filename: String,
     texts: Vec<String>,
     embeddings: Vec<Vec<f32>>,
     store: State<'_, Store>,
 ) -> Result<usize, String> {
     store
-        .add_document(base_id, &filename, &texts, &embeddings)
+        .add_document(base_id, &embedding_model, &filename, &texts, &embeddings)
         .map_err(|e| e.to_string())
 }
 
@@ -179,8 +180,16 @@ fn kb_update_embedding_model(base_id: i64, model: String, store: State<'_, Store
 }
 
 #[tauri::command]
-fn kb_search(base_id: i64, embedding: Vec<f32>, top_k: i64, store: State<'_, Store>) -> Result<Vec<store::SearchHit>, String> {
-    store.search(base_id, &embedding, top_k).map_err(|e| e.to_string())
+fn kb_search(
+    base_id: i64,
+    embedding_model: String,
+    embedding: Vec<f32>,
+    top_k: i64,
+    store: State<'_, Store>,
+) -> Result<Vec<store::SearchHit>, String> {
+    store
+        .search(base_id, &embedding_model, &embedding, top_k)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -180,11 +180,20 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       return (before - db.chunks.length) as T
     }
     case 'kb_add_document': {
+      const baseId = Number(args.baseId)
+      const base = db.bases.find((b) => b.id === baseId)
+      if (!base) throw new Error(`知识库不存在：${baseId}`)
+      const embeddingModel = String(args.embeddingModel ?? '')
+      if (embeddingModel !== base.embeddingModel) {
+        throw new Error(
+          `嵌入模型不一致：知识库使用 ${base.embeddingModel}，本次使用 ${embeddingModel}`,
+        )
+      }
       const texts = args.texts as string[]
       const embeddings = args.embeddings as number[][]
       texts.forEach((text, i) => {
         db.chunks.push({
-          baseId: Number(args.baseId),
+          baseId,
           filename: String(args.filename),
           chunkIndex: i,
           text,
@@ -195,10 +204,19 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       return texts.length as T
     }
     case 'kb_search': {
+      const baseId = Number(args.baseId)
+      const base = db.bases.find((b) => b.id === baseId)
+      if (!base) throw new Error(`知识库不存在：${baseId}`)
+      const embeddingModel = String(args.embeddingModel ?? '')
+      if (embeddingModel !== base.embeddingModel) {
+        throw new Error(
+          `嵌入模型不一致：知识库使用 ${base.embeddingModel}，本次使用 ${embeddingModel}`,
+        )
+      }
       const vector = args.embedding as number[]
       const topK = Number(args.topK)
       const hits = db.chunks
-        .filter((c) => c.baseId === Number(args.baseId))
+        .filter((c) => c.baseId === baseId)
         .map((c) => ({
           text: c.text,
           filename: c.filename,
@@ -269,13 +287,25 @@ export const api = {
   deleteBase: (baseId: number) => call<void>('kb_delete_base', { baseId }),
   updateBaseModel: (baseId: number, model: string) =>
     call<number>('kb_update_embedding_model', { baseId, model }),
-  addDocument: (baseId: number, filename: string, texts: string[], embeddings: number[][]) =>
-    call<number>('kb_add_document', { baseId, filename, texts, embeddings }),
-  searchBase: (baseId: number, embedding: number[], topK: number) =>
+  addDocument: (
+    baseId: number,
+    filename: string,
+    texts: string[],
+    embeddings: number[][],
+    embeddingModel: string,
+  ) =>
+    call<number>('kb_add_document', { baseId, filename, texts, embeddings, embeddingModel }),
+  searchBase: (
+    baseId: number,
+    embedding: number[],
+    topK: number,
+    embeddingModel: string,
+  ) =>
     call<Array<{ text: string; filename: string; chunkIndex: number; score: number }>>('kb_search', {
       baseId,
       embedding,
       topK,
+      embeddingModel,
     }),
   uploadDir: () => call<string>('upload_dir'),
   writeDebugLog: (name: string, text: string) => call<string>('write_debug_log', { name, text }),
