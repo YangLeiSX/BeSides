@@ -1457,6 +1457,18 @@ export default function App() {
         lines.push(`files=${JSON.stringify(listedFiles)}`)
         const base = (await api.listBases()).find((b) => b.id === baseId)
         lines.push(`stats=${base?.fileCount ?? '?'}f/${base?.chunkCount ?? '?'}c`)
+
+        const pdf =
+          'JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAzMDAgMjAwXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA1MyA+PgpzdHJlYW0KQlQgL0YxIDE4IFRmIDMwIDEyMCBUZCAoSGVsbG8gQmVTaWRlcyBQREYgdGVzdCkgVGogRVQKZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZvbnQgL0hlbHZldGljYSA+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAwMDAwIG4gCjAwMDAwMDAzNDQgMDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+CnN0YXJ0eHJlZgo0MTQKJSVFT0YK'
+        const pdfPath = await api.writeUploadFileBase64('selftest.pdf', pdf)
+        const mineruText = await api.mineruConvert(
+          pdfPath,
+          settings.mineruBaseUrl,
+          2,
+          '',
+          true,
+        )
+        lines.push(`mineru=${JSON.stringify(mineruText.slice(0, 60))}`)
         const query = (await embedTexts(['嵌入模型是什么'], settings.embedding))[0] ?? []
         const hits = await api.searchBase(baseId, query, 2)
         lines.push(

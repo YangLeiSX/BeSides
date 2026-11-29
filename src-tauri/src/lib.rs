@@ -5,7 +5,7 @@ mod store;
 use mcp::{McpState, ServerConfig};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use store::Store;
 use tauri::{Manager, State};
 
@@ -92,12 +92,12 @@ fn mcp_list_servers(store: State<'_, Store>) -> Result<Vec<ServerConfig>, String
 }
 
 #[tauri::command]
-fn mcp_save_server(server: ServerConfig, state: State<'_, McpState>, store: State<'_, Store>) -> Result<(), String> {
+fn mcp_save_server(server: ServerConfig, state: State<'_, Arc<McpState>>, store: State<'_, Store>) -> Result<(), String> {
     let raw = serde_json::to_string(&server).map_err(|e| e.to_string())?;
     store
         .save_server(&server.id, &server.name, server.enabled, &raw)
         .map_err(|e| e.to_string())?;
-    mcp::evict(&state, &server.id);
+    mcp::evict(state.inner().as_ref(), &server.id);
     if server.enabled {
         state
             .servers
@@ -109,20 +109,33 @@ fn mcp_save_server(server: ServerConfig, state: State<'_, McpState>, store: Stat
 }
 
 #[tauri::command]
-fn mcp_remove_server(id: String, state: State<'_, McpState>, store: State<'_, Store>) -> Result<(), String> {
+fn mcp_remove_server(id: String, state: State<'_, Arc<McpState>>, store: State<'_, Store>) -> Result<(), String> {
     store.remove_server(&id).map_err(|e| e.to_string())?;
-    mcp::evict(&state, &id);
+    mcp::evict(state.inner().as_ref(), &id);
     Ok(())
 }
 
 #[tauri::command]
-async fn mcp_list_tools(state: State<'_, McpState>) -> Result<mcp::ToolsResult, String> {
-    mcp::list_tools(&state).map_err(|e| e.to_string())
+async fn mcp_list_tools(state: State<'_, Arc<McpState>>) -> Result<mcp::ToolsResult, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || mcp::list_tools(&state).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn mcp_call_tool(server_id: String, name: String, args: Value, state: State<'_, McpState>) -> Result<Value, String> {
-    mcp::call_tool(&state, &server_id, &name, args).map_err(|e| e.to_string())
+async fn mcp_call_tool(
+    server_id: String,
+    name: String,
+    args: Value,
+    state: State<'_, Arc<McpState>>,
+) -> Result<Value, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mcp::call_tool(&state, &server_id, &name, args).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -226,15 +239,25 @@ fn write_upload_file(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Resu
 
 #[tauri::command]
 async fn write_upload_file_base64(name: String, data: String, app: tauri::AppHandle) -> Result<String, String> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.as_bytes())
-        .map_err(|e| e.to_string())?;
-    write_upload(name, bytes, app)
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.as_bytes())
+            .map_err(|e| e.to_string())?;
+        write_upload(name, bytes, app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn copy_upload_file(src: String, app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || copy_upload_file_blocking(src, app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn copy_upload_file_blocking(src: String, app: tauri::AppHandle) -> Result<String, String> {
     let source = std::path::Path::new(&src);
     if !source.is_file() {
         return Err(format!("文件不存在：{src}"));
@@ -270,11 +293,15 @@ async fn copy_upload_file(src: String, app: tauri::AppHandle) -> Result<String, 
 
 #[tauri::command]
 async fn read_text_file(path: String) -> Result<String, String> {
-    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    if meta.len() > 40 * 1024 * 1024 {
-        return Err("文本文件超过 40MB".to_string());
-    }
-    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        if meta.len() > 40 * 1024 * 1024 {
+            return Err("文本文件超过 40MB".to_string());
+        }
+        std::fs::read_to_string(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -285,8 +312,12 @@ async fn mineru_convert(
     page_range: String,
     force_ocr: bool,
 ) -> Result<String, String> {
-    mineru::convert(&file_path, &base_url, tier, &page_range, force_ocr)
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        mineru::convert(&file_path, &base_url, tier, &page_range, force_ocr)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -319,10 +350,10 @@ pub fn run() {
                     servers.insert(cfg.id.clone(), cfg);
                 }
             }
-            app.manage(McpState {
+            app.manage(Arc::new(McpState {
                 servers: Mutex::new(servers),
                 ..Default::default()
-            });
+            }));
             app.manage(store);
             Ok(())
         })
@@ -361,7 +392,7 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 // Never leave uvx/python MCP children orphaned on Windows.
-                if let Some(state) = app_handle.try_state::<McpState>() {
+                if let Some(state) = app_handle.try_state::<Arc<McpState>>() {
                     if let Ok(mut children) = state.children.lock() {
                         for (_, mut child) in children.drain() {
                             let _ = child.kill();

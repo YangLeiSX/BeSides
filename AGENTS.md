@@ -101,6 +101,7 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Model IDs can be pulled from the provider's `/models` into an editable datalist. Manual entry must keep working.
 - KB import targets `selectedBase` on the KB page, which is independent of the chat binding (`activeBase`). Importing into an unbound library is valid.
 - Large files are picked with the Tauri dialog and read natively (`read_text_file` / `mineru_convert`); do not push file bytes through base64 IPC when a local path exists.
+- Never call blocking `reqwest` inside an `async` command directly: it creates and drops its own Tokio runtime and panics. Wrap the blocking body in `tauri::async_runtime::spawn_blocking`; managed state that must move into the closure is `Arc<...>`.
 - A knowledge base's embedding model is fixed at creation. Changing it clears every chunk (old vectors are invalid); never silently mix models.
 - Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
 - KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.
