@@ -1,6 +1,6 @@
 import { getFetch, joinUrl } from '../http'
 import { SSE_DONE, sseEvents } from '../sse'
-import type { ChatRequest, Message } from '../types'
+import type { ChatRequest, ImagePart, Message } from '../types'
 import { parseToolArgs } from './tool-args'
 import type { ProviderAdapter, ProviderConfig } from './types'
 
@@ -8,6 +8,7 @@ function convertMessages(messages: Message[]): unknown[] {
   const out: unknown[] = []
   for (const m of messages) {
     const texts = m.parts.filter((p) => p.type === 'text').map((p) => (p as { text: string }).text)
+    const images = m.parts.filter((p): p is ImagePart => p.type === 'image')
     const calls = m.parts.filter((p) => p.type === 'tool_call') as Array<{
       id: string
       name: string
@@ -35,6 +36,19 @@ function convertMessages(messages: Message[]): unknown[] {
           out.push({ role: 'tool', tool_call_id: p.id, content: p.content })
         }
       }
+      continue
+    }
+    if (images.length > 0) {
+      out.push({
+        role: m.role,
+        content: [
+          ...(texts.join('') ? [{ type: 'text', text: texts.join('') }] : []),
+          ...images.map((image) => ({
+            type: 'image_url',
+            image_url: { url: image.dataUrl },
+          })),
+        ],
+      })
       continue
     }
     out.push({ role: m.role, content: texts.join('') })

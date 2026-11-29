@@ -17,11 +17,15 @@ import { tmpdir } from 'node:os'
 const out = process.env.BESIDES_SHOTS_DIR ?? join(tmpdir(), 'besides-ui-shots')
 mkdirSync(out, { recursive: true })
 
+const attachSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="200"><rect width="360" height="200" rx="16" fill="#22242c"/><rect x="24" y="24" width="140" height="152" rx="10" fill="#5468d4"/><rect x="184" y="24" width="152" height="70" rx="10" fill="#aab8ff"/><rect x="184" y="106" width="152" height="70" rx="10" fill="#2a2d37"/><text x="32" y="120" fill="#ffffff" font-family="sans-serif" font-size="22">BeSides</text></svg>`
+
 const browser = await chromium.launch({ channel: process.env.BESIDES_BROWSER ?? 'msedge', headless: true })
 const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark' })
 
 await context.addInitScript(() => {
   const now = Date.now()
+  const designSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="200"><rect width="360" height="200" rx="16" fill="#22242c"/><rect x="24" y="24" width="140" height="152" rx="10" fill="#5468d4"/><rect x="184" y="24" width="152" height="70" rx="10" fill="#aab8ff"/><rect x="184" y="106" width="152" height="70" rx="10" fill="#2a2d37"/><text x="32" y="120" fill="#ffffff" font-family="sans-serif" font-size="22">BeSides</text></svg>`
+  const designUrl = `data:image/svg+xml,${encodeURIComponent(designSvg)}`
   const messages = [
     {
       id: 'u1',
@@ -76,6 +80,15 @@ await context.addInitScript(() => {
         },
       ],
       createdAt: now - 575000,
+    },
+    {
+      id: 'u2',
+      role: 'user',
+      parts: [
+        { type: 'text', text: '看一下这个设计稿，配色可以吗？' },
+        { type: 'image', dataUrl: designUrl, mimeType: 'image/svg+xml', name: 'design.svg' },
+      ],
+      createdAt: now - 500000,
     },
   ]
   const db = {
@@ -300,6 +313,15 @@ await shot('01c-user-actions-dark')
 await page.locator('.msg.assistant').last().hover()
 await page.waitForTimeout(200)
 await shot('01d-assistant-actions-dark')
+await page.locator('input[type="file"]').setInputFiles({
+  name: 'concept.svg',
+  mimeType: 'image/svg+xml',
+  buffer: Buffer.from(attachSvg),
+})
+await page.waitForTimeout(900)
+await shot('01g-attach-dark')
+await page.locator('.attach-remove').first().click()
+await page.waitForTimeout(200)
 await page.locator('[title="对话大纲"]').click()
 await page.waitForTimeout(300)
 await shot('01e-outline-dark')

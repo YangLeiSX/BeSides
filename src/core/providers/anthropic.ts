@@ -1,6 +1,7 @@
 import { getFetch, joinUrl } from '../http'
 import { SSE_DONE, sseEvents } from '../sse'
-import type { ChatRequest, Message } from '../types'
+import type { ChatRequest, ImagePart, Message } from '../types'
+import { splitDataUrl } from '../images'
 import { parseToolArgs } from './tool-args'
 import type { ProviderAdapter, ProviderConfig } from './types'
 
@@ -9,6 +10,7 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
   let system = ''
   for (const m of messages) {
     const texts = m.parts.filter((p) => p.type === 'text').map((p) => (p as { text: string }).text)
+    const images = m.parts.filter((p): p is ImagePart => p.type === 'image')
     const calls = m.parts.filter((p) => p.type === 'tool_call') as Array<{
       id: string
       name: string
@@ -37,7 +39,18 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
       out.push({ role: 'assistant', content })
       continue
     }
-    out.push({ role: 'user', content: [{ type: 'text', text: texts.join('') }] })
+    const content: unknown[] = []
+    if (texts.join('')) content.push({ type: 'text', text: texts.join('') })
+    for (const image of images) {
+      const split = splitDataUrl(image.dataUrl)
+      if (!split) continue
+      content.push({
+        type: 'image',
+        source: { type: 'base64', media_type: split.mimeType, data: split.base64 },
+      })
+    }
+    if (content.length === 0) content.push({ type: 'text', text: '' })
+    out.push({ role: 'user', content })
   }
   return { system, messages: out }
 }

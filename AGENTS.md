@@ -18,6 +18,7 @@ src/                    React UI + TypeScript core
     sse.ts              SSE frame parsing
     providers/          openai-chat / openai-responses / anthropic adapters
     kb.ts               chunking, embeddings, cosine search helpers
+    images.ts           image downscale/re-encode and data-URL helpers
     memory.ts           memory types, XML injection, pipeline prompts
     memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration (serialized queue)
     memory-tools.ts     model-facing memory_save / memory_archive tools
@@ -78,7 +79,7 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 ## Verification surface
 
 - TS unit: SSE parsing, three provider adapters, reasoning deltas, chunking/cosine/search, memory XML, embedding batch, memory pipeline repair, MCP header parsing.
-- TS live (`BESIDES_LIVE=1`): real streaming chat, real function-call round trip, real bge-m3 1024-dim embeddings, real memory extraction, real model selection of `search_conversations` and answering from its result.
+- TS live (`BESIDES_LIVE=1`): real streaming chat, real function-call round trip, real bge-m3 1024-dim embeddings, real memory extraction, real model selection of `search_conversations`, and a real multimodal call that reads an inline PNG.
 - Rust unit: SSE/JSON-RPC parsing, SQLite round-trip, KB cosine search.
 - Rust live (`--ignored`): Gradio HTTP `tools/list` and uvx STDIO `tools/list` (proves no notification deadlock).
 - App self-test: send + SQLite save, KB create/embed/add/search/delete, MCP register/list/upload, history save → keyword + semantic search → archive/trash/restore/purge → the same `search_conversations` / `read_conversation` code path the model uses.
@@ -117,6 +118,8 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - `conv_chunks` rows are keyed by `(conv_id, msg_id, chunk_index)` and store the text hash plus embedding model. `put_embeddings` must drop writes whose hash no longer matches, so an embedding that finishes after an edit cannot resurrect old text.
 - The semantic index is best-effort background work: `indexHistory()` runs after each turn and at boot, and keyword search must keep working when the embedding endpoint is down or unconfigured.
 - History results jump to the exact message: `MessageRow` carries `data-msg-id`, and `openConversation(id, msgId)` scrolls and highlights it. Keep that contract when changing message rendering.
+- Images are `ImagePart` message parts holding a downscaled `data:image/...` URL (max edge 1568px, WebP preferred). `src/core/images.ts` does the resize; the composer supports picker, paste and drag-drop. Every provider adapter must convert image parts (`image_url` for Chat, `input_image` for Responses, base64 `image` blocks for Anthropic); never send images on assistant/tool messages.
+- Image text is intentionally invisible to `messageText`: history search, memory, titles and copy operate on text only. Render images separately (`MessageImage` with a click-to-zoom lightbox).
 - The chat map rail (`ChatMap`) derives one summary from each user/assistant message, positions blocks proportionally from rendered rects, and jumps via `data-msg-id`. It lives beside `.messages` inside `.thread-wrap`; keep that wrapper when changing chat layout.
 - Returning to the chat page must scroll to the bottom unless a history jump is pending (`focusMessageId`); the chat DOM unmounts on page switches, so a `[messages]`-only scroll effect is not enough.
 - The model-facing history tools are built in, not MCP servers: `search_conversations` and `read_conversation` in `src/core/history-tools.ts`, gated by `settings.enableHistoryTool`. `search_conversations` excludes the active conversation (`excludeConvId`) and degrades to keyword-only when embeddings fail; `read_conversation` only returns user/assistant text and caps the window at 6000 chars / 800 chars per message. Keep both limits: the tool result goes straight into the model context.

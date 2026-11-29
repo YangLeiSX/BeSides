@@ -122,3 +122,12 @@
 - 本轮助手用过记忆工具时，后台只跑 Gatekeeper，不再跑第二遍抽取，避免和工具写同一份事实。
 - 后台模型可能比聊天模型弱，所以“手动 > 助手 > 管道”的优先级是安全的：弱模型只能补自己的行，不能覆盖更强的判断。
 - 性能：记忆、标题等后台 `complete` 一律 `reasoning: 'off'`（Qwen 发 `enable_thinking: false`，OpenAI reasoning 模型降到 minimal/low）。
+
+## D18 — 图片输入怎么存、怎么发？
+
+- 问：多模态模型需要读图，图片是存本地路径还是内联？三家协议怎么映射？
+- 决定：新增 `ImagePart`，内容是**压缩后的 data URL**（长边 1568px、优先 WebP、单条消息最多 6 张、总大小 6MB）。选择、粘贴、拖拽都走 `src/core/images.ts`，用 canvas 缩放并去掉 EXIF，再存进会话 JSON。
+- 映射：OpenAI Chat 用 `image_url`；Responses 用 `input_image`；Anthropic 用 `source.type=base64` 的 `image` block（需要从 data URL 拆出 media type 和 base64）。图片只出现在 user 消息上。
+- 理由：本地路径在文件移动或权限变化后会失效，data URL 让历史记录自包含；但原图会撑爆 IPC 和 SQLite，所以必须先在 WebView 里压缩。视觉 token 也随分辨率增长，1568px 是常见上限内较安全的折中。
+- 排除：历史搜索、记忆抽取、标题、复制都只看文本 part，不会把 base64 塞进提示词或索引。图片单独渲染，点击打开灯箱。
+- 显示：图片渲染晚于首次布局，消息区在消息变化后的 120ms/500ms 再滚一次，并监听图片 `load` 事件，避免停在图片上沿。

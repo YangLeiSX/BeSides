@@ -12,6 +12,7 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { chunkText, embedTexts } from './core/kb'
+import { filesToImages, MAX_IMAGES, type ImageAttachment } from './core/images'
 import {
   api,
   type Conversation,
@@ -49,7 +50,15 @@ import { adapters, type ProviderConfig } from './core/providers'
 import { generateTitle } from './core/title'
 import { detectModelMeta, inferModelMeta } from './core/model-meta'
 import { getFetch, joinUrl } from './core/http'
-import type { ChatRequest, Message, ReasoningEffort, StreamEvent, ToolSchema } from './core/types'
+import type {
+  ChatRequest,
+  ImagePart,
+  Message,
+  MessagePart,
+  ReasoningEffort,
+  StreamEvent,
+  ToolSchema,
+} from './core/types'
 
 type Page = 'chat' | 'history' | 'settings' | 'mcp' | 'kb' | 'memory'
 type HistoryTab = 'search' | 'archived' | 'trash' | 'memory'
@@ -336,6 +345,7 @@ type IconName =
   | 'branch'
   | 'archive'
   | 'list'
+  | 'image'
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   const common = {
@@ -529,6 +539,14 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
           <circle cx="4.5" cy="18" r="1" />
         </svg>
       )
+    case 'image':
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.5" />
+          <path d="m21 15-5-5-9 9" />
+        </svg>
+      )
   }
 }
 
@@ -671,6 +689,8 @@ export default function App() {
   const [activeId, setActiveId] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
+  const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
+  const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
   const [loadingConversation, setLoadingConversation] = useState(false)
   const [error, setError] = useState('')
@@ -714,7 +734,10 @@ export default function App() {
   /** A just-created KB id that must survive the stale `bases` state. */
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
+  /** Follow late image layout after a message change, without hijacking old scrolls. */
+  const autoStick = useRef(false)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const historyInputRef = useRef<HTMLInputElement>(null)
   const indexBooted = useRef(false)
   const activeSelection = findModelSelection(settings, settings.activeModelId)
@@ -750,19 +773,32 @@ export default function App() {
 
   useEffect(() => {
     const el = messagesRef.current
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el) return
+    autoStick.current = true
+    el.scrollTop = el.scrollHeight
+    // Images decode after layout; re-pin once the height settles.
+    const timers = [120, 500].map((ms) =>
+      window.setTimeout(() => {
+        el.scrollTop = el.scrollHeight
+        if (ms === 500) autoStick.current = false
+      }, ms),
+    )
+    return () => timers.forEach((timer) => window.clearTimeout(timer))
   }, [messages])
+
+  useEffect(() => {
+    const onImage = () => {
+      const el = messagesRef.current
+      if (el && autoStick.current) el.scrollTop = el.scrollHeight
+    }
+    window.addEventListener('besides:image-loaded', onImage)
+    return () => window.removeEventListener('besides:image-loaded', onImage)
+  }, [])
 
   useEffect(() => {
     const el = messagesRef.current
     if (!el) return
-    const observer = new ResizeObserver(() => {
-      if (el.scrollHeight - el.scrollTop - el.clientHeight < 80) {
-        el.scrollTop = el.scrollHeight
-      }
-    })
-    observer.observe(el)
-    return () => observer.disconnect()
+    el.scrollTop = el.scrollHeight
   }, [page])
 
   // The chat DOM unmounts when another page is shown; coming back must land at
@@ -1450,22 +1486,51 @@ export default function App() {
     }
   }
 
+  const addImages = async (files: File[]) => {
+    const list = files.filter((file) => file.type.startsWith('image/'))
+    if (list.length === 0) return
+    const room = MAX_IMAGES - pendingImages.length
+    if (room <= 0) {
+      setNotice(`一条消息最多 ${MAX_IMAGES} 张图片`)
+      return
+    }
+    try {
+      const used = pendingImages.reduce((total, image) => total + image.bytes, 0)
+      const next = await filesToImages(list.slice(0, room), used)
+      setPendingImages((prev) => [...prev, ...next])
+      setError('')
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
   const send = async () => {
     const text = input.trim()
-    if (!text || busy || loadingConversation) return
+    if ((!text && pendingImages.length === 0) || busy || loadingConversation) return
     if (!activeProvider || !activeModel) {
       setError('请先在设置中添加供应商和模型')
       return
     }
+    const parts: MessagePart[] = []
+    if (text) parts.push({ type: 'text', text })
+    for (const image of pendingImages) {
+      parts.push({
+        type: 'image',
+        dataUrl: image.dataUrl,
+        mimeType: image.mimeType,
+        name: image.name,
+      })
+    }
     const userMessage: Message = {
       id: uid(),
       role: 'user',
-      parts: [{ type: 'text', text }],
+      parts,
       createdAt: Date.now(),
     }
     const next = [...messages, userMessage]
     setMessages(next)
     setInput('')
+    setPendingImages([])
     await runChat(next, activeId || uid())
   }
 
@@ -1482,9 +1547,16 @@ export default function App() {
     if (busy || loadingConversation || !text.trim()) return
     const idx = messages.findIndex((m) => m.id === id)
     if (idx < 0) return
-    const edited = messages
-      .slice(0, idx + 1)
-      .map((m, i) => (i === idx ? { ...m, parts: [{ type: 'text' as const, text: text.trim() }] } : m))
+    const original = messages[idx]
+    const images = original.parts.filter((part): part is ImagePart => part.type === 'image')
+    const edited = messages.slice(0, idx + 1).map((m, i) =>
+      i === idx
+        ? {
+            ...m,
+            parts: [{ type: 'text' as const, text: text.trim() }, ...images],
+          }
+        : m,
+    )
     setMessages(edited)
     await runChat(edited, activeId || uid())
   }
@@ -2454,8 +2526,63 @@ export default function App() {
               </div>
             </div>
 
-            <div className="composer-wrap">
-              <div className="composer">
+            <div
+              className="composer-wrap"
+              onDragOver={(e) => {
+                if (Array.from(e.dataTransfer.types).includes('Files')) {
+                  e.preventDefault()
+                  setDragging(true)
+                }
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault()
+                setDragging(false)
+                if (e.dataTransfer.files.length > 0) void addImages(Array.from(e.dataTransfer.files))
+              }}
+            >
+              {pendingImages.length > 0 && (
+                <div className="attach-strip">
+                  {pendingImages.map((image) => (
+                    <div className="attach-thumb" key={image.id}>
+                      <img src={image.dataUrl} alt={image.name ?? '图片'} />
+                      <button
+                        className="attach-remove"
+                        aria-label="移除图片"
+                        onClick={() =>
+                          setPendingImages((prev) => prev.filter((item) => item.id !== image.id))
+                        }
+                      >
+                        <Icon name="x" size={11} />
+                      </button>
+                      <span className="attach-size">
+                        {Math.max(1, Math.round(image.bytes / 1024))} KB
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className={`composer${dragging ? ' dragging' : ''}`}>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    if (e.target.files?.length) void addImages(Array.from(e.target.files))
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  className="icon-btn attach-btn"
+                  title="添加图片"
+                  aria-label="添加图片"
+                  disabled={busy}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Icon name="image" size={17} />
+                </button>
                 <textarea
                   ref={inputRef}
                   value={input}
@@ -2467,7 +2594,16 @@ export default function App() {
                       void send()
                     }
                   }}
-                  placeholder="输入消息，Enter 发送"
+                  onPaste={(e) => {
+                    const files = Array.from(e.clipboardData.files)
+                    if (files.length > 0) {
+                      e.preventDefault()
+                      void addImages(files)
+                    }
+                  }}
+                  placeholder={
+                    pendingImages.length > 0 ? '给这些图片补充说明（可留空）' : '输入消息，Enter 发送'
+                  }
                 />
                 {busy ? (
                   <button className="send-btn stop" onClick={stop} aria-label="停止生成">
@@ -2476,7 +2612,7 @@ export default function App() {
                 ) : (
                   <button
                     className="send-btn"
-                    disabled={!input.trim() || loadingConversation}
+                    disabled={(!input.trim() && pendingImages.length === 0) || loadingConversation}
                     onClick={() => void send()}
                     aria-label="发送"
                   >
@@ -2485,7 +2621,7 @@ export default function App() {
                 )}
               </div>
               <div className="composer-hint">
-                <span>Enter 发送 · Shift+Enter 换行</span>
+                <span>Enter 发送 · Shift+Enter 换行 · 可粘贴或拖入图片</span>
                 <span>{activeModel ? activeModel.model || activeProvider?.name : '未选择模型'}</span>
               </div>
             </div>
@@ -3727,6 +3863,44 @@ function ChatMap({
   )
 }
 
+function MessageImage({ part }: { part: ImagePart }) {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (!open) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open])
+  return (
+    <>
+      <button
+        className="msg-image"
+        onClick={() => setOpen(true)}
+        title={part.name ?? '查看大图'}
+        aria-label={part.name ?? '查看大图'}
+      >
+        <img
+          src={part.dataUrl}
+          alt={part.name ?? '图片'}
+          onLoad={() => window.dispatchEvent(new Event('besides:image-loaded'))}
+        />
+      </button>
+      {open && (
+        <div
+          className="image-lightbox"
+          role="dialog"
+          aria-label="图片预览"
+          onClick={() => setOpen(false)}
+        >
+          <img src={part.dataUrl} alt={part.name ?? '图片'} />
+        </div>
+      )}
+    </>
+  )
+}
+
 function MessageRow({
   message,
   streaming,
@@ -3837,6 +4011,9 @@ function MessageRow({
               if (p.type === 'text') {
                 if (!p.text) return null
                 return <RichText key={i} text={p.text} />
+              }
+              if (p.type === 'image') {
+                return <MessageImage key={i} part={p} />
               }
               if (p.type === 'reasoning') {
                 return <ReasoningBlock key={i} text={p.text} streaming={streaming} hasAnswer={hasAnswer} />

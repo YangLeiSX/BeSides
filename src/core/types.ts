@@ -24,7 +24,14 @@ export interface ToolResultPart {
   /** `running` while the tool has been announced but has not returned yet. */
   status?: 'running' | 'done'
 }
-export type MessagePart = TextPart | ReasoningPart | ToolCallPart | ToolResultPart
+/** Inline image input. Stored as a data URL so transcripts survive file moves. */
+export interface ImagePart {
+  type: 'image'
+  dataUrl: string
+  mimeType: string
+  name?: string
+}
+export type MessagePart = TextPart | ReasoningPart | ToolCallPart | ToolResultPart | ImagePart
 
 export interface Message {
   id: string
