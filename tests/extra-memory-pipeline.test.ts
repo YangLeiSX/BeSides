@@ -26,19 +26,12 @@ describe('memory pipeline parsers', () => {
     expect(parseActions('no json')).toEqual([])
   })
 
-  it('shifts 1-based indices and falls back to NEW when output is unusable', () => {
+  it('shifts 1-based indices and fails closed on unusable output', () => {
     expect(normalizeActions([{ index: 1, action: 'NEW' }, { index: 2, action: 'SKIP' }], 2)).toEqual([
       { index: 0, action: 'NEW' },
       { index: 1, action: 'SKIP' },
     ])
-    expect(normalizeActions([], 3)).toEqual([
-      { index: 0, action: 'NEW' },
-      { index: 1, action: 'NEW' },
-      { index: 2, action: 'NEW' },
-    ])
-    expect(normalizeActions([{ index: 9, action: 'NEW' }], 2)).toEqual([
-      { index: 0, action: 'NEW' },
-      { index: 1, action: 'NEW' },
-    ])
+    expect(normalizeActions([], 3)).toEqual([])
+    expect(normalizeActions([{ index: 9, action: 'NEW' }], 2)).toEqual([])
   })
 })

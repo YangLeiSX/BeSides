@@ -47,22 +47,21 @@ export function parseActions(text: string): MemoryAction[] {
 }
 
 /**
- * Repair model output: some models answer with 1-based indices, and a broken
- * response should never silently drop every extracted fact.
+ * Repair model output: some models answer with 1-based indices. Invalid or
+ * empty decisions are dropped rather than defaulting every item to NEW, which
+ * would silently duplicate memories when the model response is malformed.
  */
 export function normalizeActions(decisions: MemoryAction[], itemCount: number): MemoryAction[] {
+  if (itemCount <= 0) return []
+  const candidates = decisions.filter((d) => d && typeof d === 'object')
   const valid = (d: MemoryAction) =>
     Number.isInteger(d.index) && d.index >= 0 && d.index < itemCount
   // A response that never mentions index 0 and stays within 1..itemCount is 1-based.
   const looksOneBased =
     itemCount > 1 &&
-    decisions.length > 0 &&
-    decisions.every((d) => Number.isInteger(d.index) && d.index >= 1 && d.index <= itemCount)
-  const list = (looksOneBased ? decisions.map((d) => ({ ...d, index: d.index - 1 })) : decisions).filter(valid)
-  if (list.length === 0) {
-    return Array.from({ length: itemCount }, (_, index) => ({ index, action: 'NEW' as const }))
-  }
-  return list
+    candidates.length > 0 &&
+    candidates.every((d) => Number.isInteger(d.index) && d.index >= 1 && d.index <= itemCount)
+  return (looksOneBased ? candidates.map((d) => ({ ...d, index: d.index - 1 })) : candidates).filter(valid)
 }
 
 function conversationText(messages: Message[]): string {
@@ -122,24 +121,79 @@ export async function runMemoryPipeline(
     ),
     extracted.length,
   )
+  // Fail closed: a malformed Smart Add response must not create duplicates.
+  if (decisions.length === 0) return 0
+
+  const existingById = new Map(existing.map((entry) => [String(entry.id ?? ''), entry]))
+  const relatedOf = (entry: Record<string, unknown>): string[] => {
+    const raw = entry.relatedIds
+    if (Array.isArray(raw)) return raw.map(String).filter(Boolean)
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw) as unknown
+        return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [raw]
+      } catch {
+        return [raw]
+      }
+    }
+    return []
+  }
 
   let saved = 0
   for (const decision of decisions) {
     const item = extracted[decision.index]
-    if (!item || decision.action === 'SKIP') continue
-    const now = Date.now()
-    const entry: Partial<MemoryEntry> = {
-      id: decision.action === 'MERGE' && decision.targetId ? decision.targetId : `mem_${now}_${decision.index}`,
-      type: item.type,
-      content: decision.content || item.content,
-      source: 'extracted',
-      scope,
-      status: 'active',
-      relatedIds: decision.action === 'MERGE' && decision.targetId ? [decision.targetId] : [],
-      createdAt: now,
+    if (!item) continue
+    if (decision.action !== 'NEW' && decision.action !== 'MERGE' && decision.action !== 'CONFLICT') {
+      continue
     }
-    await store.saveMemory(entry as Record<string, unknown>)
-    saved += 1
+    const now = Date.now()
+    const content = (decision.content ?? '').trim() || item.content
+    const targetId = decision.targetId ? String(decision.targetId) : ''
+    const target = targetId ? existingById.get(targetId) : undefined
+    const saveNew = async (relatedIds: string[]) => {
+      const entry: Partial<MemoryEntry> = {
+        id: `mem_${now}_${decision.index}_${Math.random().toString(36).slice(2, 8)}`,
+        type: item.type,
+        content,
+        source: 'extracted',
+        scope,
+        status: 'active',
+        relatedIds,
+        createdAt: now,
+      }
+      await store.saveMemory(entry as Record<string, unknown>)
+      saved += 1
+    }
+
+    if (decision.action === 'MERGE') {
+      // A deleted or unknown target must not be resurrected by the UPSERT.
+      if (!target) {
+        await saveNew([])
+        continue
+      }
+      const merged: Record<string, unknown> = {
+        ...target,
+        id: target.id,
+        type: item.type,
+        content,
+        scope,
+        status: 'active',
+        relatedIds: relatedOf(target).filter((id) => id !== targetId),
+        createdAt: typeof target.createdAt === 'number' ? target.createdAt : now,
+      }
+      await store.saveMemory(merged)
+      saved += 1
+      continue
+    }
+
+    if (decision.action === 'CONFLICT' && target) {
+      // Keep the old fact for audit, but hide it from the injected profile.
+      await store.saveMemory({ ...target, status: 'archived' })
+      await saveNew([targetId])
+      continue
+    }
+
+    await saveNew(target ? [targetId] : [])
   }
   return saved
 }

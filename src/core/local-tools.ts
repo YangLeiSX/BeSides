@@ -7,15 +7,7 @@ export function evaluateExpression(input: string): number {
   let i = 0
   const peek = () => s[i]
 
-  const parseFactor = (): number => {
-    if (peek() === '+') {
-      i += 1
-      return parseFactor()
-    }
-    if (peek() === '-') {
-      i += 1
-      return -parseFactor()
-    }
+  const parsePrimary = (): number => {
     if (peek() === '(') {
       i += 1
       const value = parseExpression()
@@ -28,19 +20,38 @@ export function evaluateExpression(input: string): number {
     if (i === start) throw new Error(`无法解析：${s.slice(start) || '结尾'}`)
     const value = Number(s.slice(start, i))
     if (!Number.isFinite(value)) throw new Error('数字无效')
-    if (s.slice(i, i + 2) === '**') {
-      i += 2
-      return value ** parseFactor()
-    }
     return value
   }
 
+  // Power binds tighter than unary signs, so `-2**2` is `-(2**2)` and
+  // `(2+3)**2` / `(-2)**2` parse as expected. Exponents are right-associative.
+  const parsePower = (): number => {
+    const base = parsePrimary()
+    if (s.slice(i, i + 2) === '**') {
+      i += 2
+      return base ** parseUnary()
+    }
+    return base
+  }
+
+  const parseUnary = (): number => {
+    if (peek() === '+') {
+      i += 1
+      return parseUnary()
+    }
+    if (peek() === '-') {
+      i += 1
+      return -parseUnary()
+    }
+    return parsePower()
+  }
+
   const parseTerm = (): number => {
-    let value = parseFactor()
+    let value = parseUnary()
     while (peek() === '*' || peek() === '/' || peek() === '%') {
       const op = s[i]
       i += 1
-      const right = parseFactor()
+      const right = parseUnary()
       if (op === '*') value *= right
       else if (op === '/') {
         if (right === 0) throw new Error('除数为 0')
