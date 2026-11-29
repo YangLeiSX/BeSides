@@ -139,8 +139,13 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
         .map((c) => ({ ...c, messageCount: countMessages(c.id) }))
       return rows as T
     }
-    case 'get_conversation':
-      return (db.conversationJson[String(args.id)] ?? null) as T
+    case 'get_conversation': {
+      const id = String(args.id)
+      if (!args.includeTrash && db.conversations.find((c) => c.id === id)?.deletedAt) {
+        return null as T
+      }
+      return (db.conversationJson[id] ?? null) as T
+    }
     case 'save_conversation': {
       const id = String(args.id)
       const now = Date.now()
@@ -416,7 +421,8 @@ export const api = {
   loadEnv: (path: string) => call<Record<string, string>>('load_env', { path }),
   listConversations: (view: ConversationView = 'active') =>
     call<Conversation[]>('list_conversations', { view }),
-  getConversation: (id: string) => call<string | null>('get_conversation', { id }),
+  getConversation: (id: string, includeTrash = false) =>
+    call<string | null>('get_conversation', { id, includeTrash }),
   saveConversation: (id: string, title: string, json: string) =>
     call<void>('save_conversation', { id, title, json }),
   deleteConversation: (id: string) => call<void>('delete_conversation', { id }),

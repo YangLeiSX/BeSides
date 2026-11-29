@@ -926,7 +926,7 @@ export default function App() {
     setError('')
     setNotice('')
     try {
-      const raw = await api.getConversation(id)
+      const raw = await api.getConversation(id, true)
       if (token !== loadTokenRef.current) return
       const parsed = raw ? (JSON.parse(raw) as Message[]) : []
       if (!Array.isArray(parsed)) throw new Error('会话数据格式无效')
@@ -2960,30 +2960,26 @@ export default function App() {
                   </button>
                 }
               >
-                {toolCount === 0 ? (
-                  <div className="empty-inline">还没有可用工具。</div>
-                ) : (
-                  <div className="tool-cloud">
-                    {LOCAL_TOOLS.map((t) => (
-                      <span className="tool-chip local" key={t.name} title={t.description}>
-                        <Icon name="spark" size={13} />
-                        {t.name}
-                      </span>
-                    ))}
-                    {historyTools.map((t) => (
-                      <span className="tool-chip local" key={t.name} title={t.description}>
-                        <Icon name="search" size={13} />
-                        {t.name}
-                      </span>
-                    ))}
-                    {tools.map((t) => (
-                      <span className="tool-chip" key={t.name} title={t.description}>
-                        <Icon name="tool" size={13} />
-                        {t.name}
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <div className="tool-cloud">
+                  {LOCAL_TOOLS.map((t) => (
+                    <span className="tool-chip local" key={t.name} title={t.description}>
+                      <Icon name="spark" size={13} />
+                      {t.name}
+                    </span>
+                  ))}
+                  {historyTools.map((t) => (
+                    <span className="tool-chip local" key={t.name} title={t.description}>
+                      <Icon name="search" size={13} />
+                      {t.name}
+                    </span>
+                  ))}
+                  {tools.map((t) => (
+                    <span className="tool-chip" key={t.name} title={t.description}>
+                      <Icon name="tool" size={13} />
+                      {t.name}
+                    </span>
+                  ))}
+                </div>
                 {Object.entries(toolErrors).map(([id, message]) => (
                   <div className="alert-row" key={id}>
                     <Icon name="x" size={14} />

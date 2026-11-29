@@ -61,8 +61,8 @@ fn list_conversations(view: String, store: State<'_, Store>) -> Result<Vec<store
 }
 
 #[tauri::command]
-fn get_conversation(id: String, store: State<'_, Store>) -> Result<Option<String>, String> {
-    store.conversation_json(&id).map_err(|e| e.to_string())
+fn get_conversation(id: String, include_trash: bool, store: State<'_, Store>) -> Result<Option<String>, String> {
+    store.conversation_json(&id, include_trash).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -32,7 +32,7 @@ describe('formatHistoryHits', () => {
       role: 'user',
       snippet: '部署脚本在 scripts/deploy.sh',
     })
-    expect(parsed.results[0].date).toMatch(/^2025-11-1\d \d\d:\d\d$/)
+    expect(parsed.results[0].date).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)
     expect(parsed.hint).toContain('read_conversation')
   })
 

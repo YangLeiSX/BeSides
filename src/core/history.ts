@@ -55,6 +55,10 @@ export function mergeHistoryHits(
  * Semantic hits are cosine scores, and an embedding model gives every unrelated
  * chunk a middling score. Keep only the strong band: a fixed floor plus a margin
  * below the best hit, otherwise one vague query floods the result list.
+ *
+ * The defaults are tuned for bge-m3's cosine distribution; a different embedding
+ * model would need its own floor/margin (reindexing happens automatically when
+ * the model changes, but the threshold here does not).
  */
 export function filterSemanticHits(
   hits: HistoryHit[],
@@ -161,7 +165,7 @@ export async function indexHistory(
           const embeddings = vectors.slice(cursor, cursor + texts.length)
           cursor += texts.length
           if (texts.length === 0) continue
-          await api.historyPutEmbeddings(
+          const written = await api.historyPutEmbeddings(
             pending[i].convId,
             pending[i].msgId,
             model,
@@ -169,7 +173,9 @@ export async function indexHistory(
             texts,
             embeddings,
           )
-          processed += 1
+          // A write racing with an edit carries a stale hash and is dropped; do not
+          // count it as progress.
+          if (written > 0) processed += 1
         }
       }
       if (pending.length < maxMessages) return { processed, remaining: false }

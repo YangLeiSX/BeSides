@@ -204,9 +204,14 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    pub fn conversation_json(&self, id: &str) -> Result<Option<String>> {
+    pub fn conversation_json(&self, id: &str, include_trash: bool) -> Result<Option<String>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT json FROM conversations WHERE id = ?1")?;
+        let sql = if include_trash {
+            "SELECT json FROM conversations WHERE id = ?1"
+        } else {
+            "SELECT json FROM conversations WHERE id = ?1 AND deleted_at IS NULL"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query(params![id])?;
         Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
     }
@@ -321,6 +326,13 @@ impl Store {
             .filter(|t| t.chars().count() >= 3)
             .map(|t| t.as_str())
             .collect();
+        // Sub-3-char terms cannot go through the trigram index; enforce them as a
+        // post-filter so a mixed query like "ai 部署" still requires "ai".
+        let short: Vec<String> = terms
+            .iter()
+            .filter(|t| t.chars().count() < 3)
+            .map(|t| t.to_lowercase())
+            .collect();
         let conn = self.conn()?;
         let mut hits: Vec<HistoryHit> = Vec::new();
 
@@ -350,6 +362,12 @@ impl Store {
             })?;
             for (i, row) in rows.enumerate() {
                 let (conv_id, msg_id, role, body, title, updated_at, archived) = row?;
+                if !short.is_empty() {
+                    let lower = body.to_lowercase();
+                    if !short.iter().all(|t| lower.contains(t.as_str())) {
+                        continue;
+                    }
+                }
                 hits.push(HistoryHit {
                     conv_id,
                     title,
@@ -974,10 +992,10 @@ mod tests {
         let store = super::Store::open(&dir.join("test.sqlite")).unwrap();
         store.save_conversation("c1", "title", "[]").unwrap();
         assert_eq!(store.list_conversations("active").unwrap().len(), 1);
-        assert!(store.conversation_json("c1").unwrap().is_some());
+        assert!(store.conversation_json("c1", true).unwrap().is_some());
         store.rename_conversation("c1", "新标题").unwrap();
         assert_eq!(store.list_conversations("active").unwrap()[0].title, "新标题");
-        assert_eq!(store.conversation_json("c1").unwrap().unwrap(), "[]");
+        assert_eq!(store.conversation_json("c1", true).unwrap().unwrap(), "[]");
         let base = store.create_base("kb", "bge-m3").unwrap();
         let texts = vec!["hello".to_string(), "world".to_string()];
         let embeddings = vec![vec![1.0f32, 0.0], vec![0.0, 1.0]];
@@ -1040,6 +1058,9 @@ mod tests {
             .iter()
             .any(|h| h.role == "title"));
         assert!(store.search_fts("不存在的词", 10).unwrap().is_empty());
+        // A sub-3-char term must still filter results, even when a long term matches.
+        assert!(!store.search_fts("besides 部署", 10).unwrap().is_empty());
+        assert!(store.search_fts("besides zz", 10).unwrap().is_empty());
 
         assert_eq!(store.set_state(&["c1".into()], "archive").unwrap(), 1);
         assert!(store.list_conversations("active").unwrap().is_empty());
@@ -1053,6 +1074,10 @@ mod tests {
         store.set_state(&["c1".into()], "trash").unwrap();
         assert!(store.search_fts("部署", 10).unwrap().is_empty());
         assert_eq!(store.list_conversations("trash").unwrap().len(), 1);
+        // The model-facing read path must not see trashed content, but the UI
+        // preview still needs the raw row.
+        assert!(store.conversation_json("c1", false).unwrap().is_none());
+        assert!(store.conversation_json("c1", true).unwrap().is_some());
         store.set_state(&["c1".into()], "restore").unwrap();
         assert!(store.list_conversations("trash").unwrap().is_empty());
         assert!(!store.search_fts("部署", 10).unwrap().is_empty());
@@ -1091,7 +1116,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.purge_expired(super::TRASH_RETENTION_DAYS).unwrap(), 1);
-        assert!(store.conversation_json("c1").unwrap().is_none());
+        assert!(store.conversation_json("c1", true).unwrap().is_none());
         assert!(store.list_conversations("trash").unwrap().is_empty());
 
         // A fresh store on the same file must not duplicate or lose the index.

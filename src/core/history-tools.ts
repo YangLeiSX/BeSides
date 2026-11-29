@@ -57,6 +57,12 @@ export function toMillis(ts: number): number {
   return ts > 1e12 ? ts : ts * 1000
 }
 
+function formatLocalDateTime(ts: number): string {
+  const d = new Date(toMillis(ts))
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 export function formatHistoryHits(hits: MergedHistoryHit[], limit = 8): string {
   const top = hits.slice(0, Math.max(1, limit))
   return JSON.stringify({
@@ -65,7 +71,7 @@ export function formatHistoryHits(hits: MergedHistoryHit[], limit = 8): string {
       conversationId: hit.convId,
       messageId: hit.msgId,
       title: hit.title || '未命名',
-      date: new Date(toMillis(hit.updatedAt)).toISOString().slice(0, 16).replace('T', ' '),
+      date: formatLocalDateTime(hit.updatedAt),
       role: hit.role === 'title' ? 'title' : hit.role === 'user' ? 'user' : 'assistant',
       archived: hit.archived,
       snippet: hit.text,
