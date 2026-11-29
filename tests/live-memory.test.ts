@@ -30,11 +30,17 @@ const cfg: ProviderConfig = {
 
 describe.skipIf(!live)('live memory pipeline', () => {
   it('extracts and saves a stable personal fact', async () => {
-    const saved: Array<Record<string, unknown>> = []
+    const ops: Array<Record<string, unknown>> = []
     const store: MemoryStore = {
       listMemories: async () => [],
-      saveMemory: async (entry) => {
-        saved.push(entry)
+      applyMemories: async (incoming) => {
+        ops.push(...incoming)
+        return incoming.map((op) => ({
+          action: String(op.action),
+          status: 'applied' as const,
+          id: String(op.id ?? 'mock'),
+          entry: { ...op, updatedAt: Date.now() },
+        }))
       },
     }
     const conversation: Message[] = [
@@ -52,8 +58,11 @@ describe.skipIf(!live)('live memory pipeline', () => {
       },
     ]
     const count = await runMemoryPipeline(conversation, cfg, env.LLM_MODEL_ID, 'global', store)
-    console.log('saved memories:', JSON.stringify(saved.map((s) => ({ type: s.type, content: s.content }))))
+    console.log(
+      'memory ops:',
+      JSON.stringify(ops.map((op) => ({ action: op.action, content: op.content }))),
+    )
     expect(count).toBeGreaterThan(0)
-    expect(saved.some((s) => /李遥|前端|中文/.test(String(s.content)))).toBe(true)
+    expect(ops.some((op) => /李遥|前端|中文/.test(String(op.content)))).toBe(true)
   }, 120_000)
 })

@@ -28,6 +28,6 @@ export async function generateTitle(
     '{{assistant}}',
     assistantText.slice(0, 1200),
   )
-  const raw = await complete(prompt, config, model, 256)
+  const raw = await complete(prompt, config, model, 256, { reasoning: 'off' })
   return cleanTitle(raw)
 }

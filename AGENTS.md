@@ -19,7 +19,8 @@ src/                    React UI + TypeScript core
     providers/          openai-chat / openai-responses / anthropic adapters
     kb.ts               chunking, embeddings, cosine search helpers
     memory.ts           memory types, XML injection, pipeline prompts
-    memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration
+    memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration (serialized queue)
+    memory-tools.ts     model-facing memory_save / memory_archive tools
     model-meta.ts      local model catalog + /models metadata detection
     title.ts           background conversation title generation
     history.ts         hybrid conversation search: RRF merge + embedding backfill
@@ -96,8 +97,12 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Tool calls and results render as collapsed `<details>` blocks. Keep them folded by default so long JSON does not dominate the transcript.
 - MCP HTTP headers are edited as `Key: Value` lines via `src/core/mcp-headers.ts`; saving a server evicts the old session so new headers take effect immediately.
 - `mcp_list_tools` returns tools plus per-server errors. Keep surfacing those errors in the UI instead of dropping them; the chat header count is the user's signal that tools are actually loaded.
-- Memory and conversation titles run on the optional **utility model** (`utilityProviderId` / `utilityModel`), falling back to the active chat provider only when unset. Never hardcode the chat model for background jobs.
+- Memory and conversation titles run on the optional **utility model** (`utilityProviderId` / `utilityModel`), falling back to the active chat provider only when unset. Never hardcode the chat model for background jobs. Background `complete` calls pass `{ reasoning: 'off' }` so a reasoning model does not spend seconds thinking.
 - Title updates must use `rename_conversation`, never `save_conversation`, so a slow title job cannot overwrite newer messages.
+- All memory mutations (manual UI, agent tools, background pipeline) go through `memory_apply`; never call `save_memory` from new code. Ops carry `source` and `expectedUpdatedAt`, and the returned `conflict` / `forbidden` / `duplicate` statuses must be honored — a failed update is never retried as an add, which is what used to create parallel, contradictory memories.
+- Memory writes are versioned by `updatedAt` (ms). Source priority is manual > tool (agent) > extracted (pipeline): the pipeline may only rewrite rows it owns, the agent may rewrite anything with the current version, and the UI can always write.
+- The background pipeline is serialized through `enqueueMemoryPipeline`; two quick turns must not run against the same snapshot. If the agent used a memory tool in the turn, only `runMemoryGatekeeper` runs afterwards.
+- `buildMemoryXml` emits `<item id="..." v="...">`; the agent tools must use those ids/versions. Archived memories are injected nowhere and are managed in 历史与归档 → 记忆归档 (restore / permanent delete).
 - Model limits come from `src/core/model-meta.ts`: local catalog first, provider `/models` metadata when it exposes limits. Most gateways do not, so the catalog is the primary source.
 - A provider is one endpoint plus a `models` array. Never duplicate a provider just to add a model; model selection is by `activeModelId`, background work by `utilityModelId`.
 - Model IDs can be pulled from the provider's `/models` into an editable datalist. Manual entry must keep working.
@@ -112,6 +117,8 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - `conv_chunks` rows are keyed by `(conv_id, msg_id, chunk_index)` and store the text hash plus embedding model. `put_embeddings` must drop writes whose hash no longer matches, so an embedding that finishes after an edit cannot resurrect old text.
 - The semantic index is best-effort background work: `indexHistory()` runs after each turn and at boot, and keyword search must keep working when the embedding endpoint is down or unconfigured.
 - History results jump to the exact message: `MessageRow` carries `data-msg-id`, and `openConversation(id, msgId)` scrolls and highlights it. Keep that contract when changing message rendering.
+- The chat map rail (`ChatMap`) derives one summary from each user/assistant message, positions blocks proportionally from rendered rects, and jumps via `data-msg-id`. It lives beside `.messages` inside `.thread-wrap`; keep that wrapper when changing chat layout.
+- Returning to the chat page must scroll to the bottom unless a history jump is pending (`focusMessageId`); the chat DOM unmounts on page switches, so a `[messages]`-only scroll effect is not enough.
 - The model-facing history tools are built in, not MCP servers: `search_conversations` and `read_conversation` in `src/core/history-tools.ts`, gated by `settings.enableHistoryTool`. `search_conversations` excludes the active conversation (`excludeConvId`) and degrades to keyword-only when embeddings fail; `read_conversation` only returns user/assistant text and caps the window at 6000 chars / 800 chars per message. Keep both limits: the tool result goes straight into the model context.
 - All embedding requests go through `embedTexts` in `src/core/kb.ts`: one serialized queue plus a single retry on connection errors/429/5xx. Never call `/embeddings` directly, and never parallelize embedding calls — the self-hosted bge-m3 deployment resets connections under concurrency.
 - Semantic hits are cosine scores and every unrelated chunk gets a middling score. Always pass them through `filterSemanticHits` before RRF; otherwise one vague query floods the UI and the model with noise.

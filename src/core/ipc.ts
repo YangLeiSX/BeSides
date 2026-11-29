@@ -59,6 +59,21 @@ export interface HistoryIndexStats {
   indexed: number
 }
 
+export type MemoryOpStatus =
+  | 'applied'
+  | 'duplicate'
+  | 'conflict'
+  | 'forbidden'
+  | 'missing'
+  | 'invalid'
+
+export interface MemoryOpResult {
+  action: string
+  status: MemoryOpStatus
+  id?: string | null
+  entry?: Record<string, unknown> | null
+}
+
 export interface KnowledgeBase {
   id: number
   name: string
@@ -399,9 +414,89 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
     case 'memory_save': {
       const entry = args.entry as Record<string, unknown>
       const id = String(entry.id)
-      db.memories = [entry, ...db.memories.filter((m) => String(m.id) !== id)]
+      const next = { ...entry, updatedAt: Number(entry.updatedAt ?? entry.createdAt ?? Date.now()) }
+      db.memories = [next, ...db.memories.filter((m) => String(m.id) !== id)]
       writeDb(db)
       return undefined as T
+    }
+    case 'memory_apply': {
+      const normalize = (text: string) =>
+        text
+          .toLowerCase()
+          .replace(/[\s，。、；：！？,.;:!?（）()【】「」"'“”‘’\[\]]/g, '')
+      const ops = (args.ops as Array<Record<string, unknown>>) ?? []
+      const results: MemoryOpResult[] = []
+      let seq = 0
+      for (const op of ops) {
+        const action = String(op.action ?? '')
+        const now = Date.now()
+        const source = String(op.source ?? 'tool')
+        if (action === 'add') {
+          const content = String(op.content ?? '').trim()
+          if (!content) {
+            results.push({ action, status: 'invalid' })
+            continue
+          }
+          const duplicate = db.memories.find(
+            (m) => m.status === 'active' && normalize(String(m.content ?? '')) === normalize(content),
+          )
+          if (duplicate) {
+            results.push({
+              action,
+              status: 'duplicate',
+              id: String(duplicate.id),
+              entry: duplicate,
+            })
+            continue
+          }
+          const id = String(op.id ?? `mem_${now}_${seq++}`)
+          const entry: Record<string, unknown> = {
+            id,
+            type: String(op.type ?? 'identity'),
+            content,
+            source,
+            scope: String(op.scope ?? 'global'),
+            status: String(op.status ?? 'active'),
+            relatedIds: Array.isArray(op.relatedIds) ? op.relatedIds : [],
+            createdAt: now,
+            updatedAt: now,
+          }
+          db.memories = [entry, ...db.memories]
+          results.push({ action, status: 'applied', id, entry })
+          continue
+        }
+        const id = String(op.id ?? '')
+        const current = db.memories.find((m) => String(m.id) === id)
+        if (!current) {
+          results.push({ action, status: 'missing', id })
+          continue
+        }
+        const expected = op.expectedUpdatedAt
+        if (typeof expected === 'number' && Number(current.updatedAt ?? 0) !== expected) {
+          results.push({ action, status: 'conflict', id, entry: current })
+          continue
+        }
+        if (source === 'extracted' && current.source !== 'extracted') {
+          results.push({ action, status: 'forbidden', id, entry: current })
+          continue
+        }
+        if (action === 'update') {
+          current.content = String(op.content ?? current.content)
+          current.type = String(op.type ?? current.type)
+          current.source = source
+        } else if (action === 'archive') {
+          current.status = 'archived'
+        } else if (action === 'restore') {
+          current.status = 'active'
+        } else {
+          results.push({ action, status: 'invalid', id })
+          continue
+        }
+        current.updatedAt = now
+        results.push({ action, status: 'applied', id, entry: current })
+      }
+      writeDb(db)
+      return results as T
     }
     case 'memory_delete': {
       db.memories = db.memories.filter((m) => String(m.id) !== String(args.id))
@@ -505,5 +600,7 @@ export const api = {
   ) => call<string>('mineru_convert', { filePath, baseUrl, tier, pageRange, forceOcr }),
   listMemories: () => call<Array<Record<string, unknown>>>('memory_list'),
   saveMemory: (entry: Record<string, unknown>) => call<void>('memory_save', { entry }),
+  applyMemories: (ops: Array<Record<string, unknown>>) =>
+    call<MemoryOpResult[]>('memory_apply', { ops }),
   deleteMemory: (id: string) => call<void>('memory_delete', { id }),
 }

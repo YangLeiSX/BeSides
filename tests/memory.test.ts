@@ -21,7 +21,13 @@ describe('memory pipeline helpers', () => {
     ])
     expect(xml).toContain('<user_memory type="identity">')
     expect(xml).toContain('<user_memory type="workflow">')
+    expect(xml).toContain('<item id="mem_1" v="1">用户叫 Alice</item>')
     expect(xml).not.toContain('已失效')
+  })
+
+  it('uses updatedAt as the version when present', () => {
+    const xml = buildMemoryXml([entry({ updatedAt: 42 })])
+    expect(xml).toContain('v="42"')
   })
 
   it('returns empty string without active memories', () => {

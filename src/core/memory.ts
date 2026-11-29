@@ -11,6 +11,8 @@ export interface MemoryEntry {
   status: 'active' | 'archived'
   relatedIds?: string[]
   createdAt: number
+  /** Millisecond version used for optimistic concurrency. */
+  updatedAt?: number
 }
 
 export const MEMORY_TYPES: MemoryType[] = ['identity', 'workflow', 'voice', 'instruction']
@@ -21,7 +23,10 @@ export function buildMemoryXml(entries: MemoryEntry[]): string {
   const groups = MEMORY_TYPES.map((type) => {
     const items = active.filter((e) => e.type === type)
     if (items.length === 0) return ''
-    return `<user_memory type="${type}">\n${items.map((e) => `- ${e.content}`).join('\n')}\n</user_memory>`
+    const body = items
+      .map((e) => `<item id="${e.id}" v="${e.updatedAt ?? e.createdAt}">${e.content}</item>`)
+      .join('\n')
+    return `<user_memory type="${type}">\n${body}\n</user_memory>`
   }).filter(Boolean)
   return groups.length ? `<user_profile>\n${groups.join('\n')}\n</user_profile>` : ''
 }
@@ -33,7 +38,7 @@ export const GATEKEEPER_PROMPT = `你是记忆分类器。判断下面的对话�
 {{conversation}}`
 
 export const EXTRACT_PROMPT = `从对话中提取值得长期记住的用户信息，每条归入 identity / workflow / voice / instruction 之一。
-最多 10 条，不要重复已有记忆。输出严格 XML：
+最多 10 条；只提取本轮新出现或发生变化的事实，不要重复已有记忆，不要复述技术问答内容。输出严格 XML：
 <extracted><item type="identity">...</item>...</extracted>
 
 已有记忆：
@@ -42,15 +47,25 @@ export const EXTRACT_PROMPT = `从对话中提取值得长期记住的用户信�
 对话：
 {{conversation}}`
 
-export const SMART_ADD_BATCH_PROMPT = `判断每条新信息相对已有记忆的动作：NEW / MERGE / CONFLICT / SKIP。
-输出 JSON 数组，每项 {index, action, targetId?, content}。
+export const SMART_ADD_BATCH_PROMPT = `你在维护用户的长期记忆。对每条新信息判断相对已有记忆的动作：
+- NEW：已有记忆里没有这个事实
+- MERGE：与某条已有记忆是同一事实，需要更新措辞或补充细节
+- CONFLICT：与某条已有记忆矛盾（改名、换了工具、纠正错误等），旧事实仍有审计价值
+- DELETE：新信息明确否定了某条记忆，且没有替代事实（例如“我不再用 X 了”）
+- SKIP：重复、临时上下文、没有长期价值
 
-已有记忆：
+已有记忆（target 填这里的 i）：
 {{entriesText}}
 
 新信息：
-{{itemsText}}`
+{{itemsText}}
 
-export const MEMORY_RULES_ZH = `你会收到 <user_profile> 中的 <user_memory> 条目。把它们当作已知事实使用，不要重复询问。
-用 memory_update 记录用户明确说出的稳定事实；用 memory_edit / memory_delete 修正过时条目。
-不要记录临时上下文、未确认的推测、可以从历史消息查到的事实。`
+只输出 JSON 数组，每项 {"index": 新信息序号, "action": "...", "target": 已有记忆的 i, "content": "..."}。
+MERGE / CONFLICT / DELETE 必须给 target；找不到对应条目就用 SKIP，绝对不要猜。
+content 只在 NEW / MERGE / CONFLICT 时给出，写成第三人称完整中文句子。`
+
+export const MEMORY_RULES_ZH = `你会收到 <user_profile> 中的 <user_memory> 条目，每条带 id 和 v（版本号）。
+- 用户明确要求记住、纠正或删除某条记忆时，调用 memory_save（带 id 与 expectedUpdatedAt 表示更新）或 memory_archive（带 id 与 expectedUpdatedAt）。
+- 只有在用户明确说“记住”“以后都这样”“不对，是……”“忘掉……”时才写，不要根据推测修改记忆。
+- 不要记录临时上下文、未确认的推测，或可以从历史消息查到的事实。
+- 工具返回 conflict 时先重新读取记忆再试一次；仍然冲突就放弃，并告知用户需要手动处理。`

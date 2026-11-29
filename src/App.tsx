@@ -36,8 +36,15 @@ import {
   toMillis,
 } from './core/history-tools'
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
-import { buildMemoryXml, MEMORY_TYPES, type MemoryEntry, type MemoryType } from './core/memory'
-import { runMemoryPipeline } from './core/memory-pipeline'
+import {
+  buildMemoryXml,
+  MEMORY_RULES_ZH,
+  MEMORY_TYPES,
+  type MemoryEntry,
+  type MemoryType,
+} from './core/memory'
+import { enqueueMemoryPipeline, runMemoryGatekeeper } from './core/memory-pipeline'
+import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
 import { adapters, type ProviderConfig } from './core/providers'
 import { generateTitle } from './core/title'
 import { detectModelMeta, inferModelMeta } from './core/model-meta'
@@ -45,7 +52,7 @@ import { getFetch, joinUrl } from './core/http'
 import type { ChatRequest, Message, ReasoningEffort, StreamEvent, ToolSchema } from './core/types'
 
 type Page = 'chat' | 'history' | 'settings' | 'mcp' | 'kb' | 'memory'
-type HistoryTab = 'search' | 'archived' | 'trash'
+type HistoryTab = 'search' | 'archived' | 'trash' | 'memory'
 type ThemeMode = 'system' | 'light' | 'dark'
 
 interface ModelSetting {
@@ -72,6 +79,8 @@ interface Settings {
   mineruBaseUrl: string
   providerTools: string[]
   enableMemory: boolean
+  /** Let the model call memory_save / memory_archive. */
+  enableMemoryTools: boolean
   /** Let the model call search_conversations / read_conversation. */
   enableHistoryTool: boolean
 }
@@ -85,6 +94,7 @@ const DEFAULT_SETTINGS: Settings = {
   mineruBaseUrl: 'http://127.0.0.1:7860/',
   providerTools: [],
   enableMemory: true,
+  enableMemoryTools: true,
   enableHistoryTool: true,
 }
 
@@ -214,6 +224,8 @@ function migrateSettings(raw: Record<string, unknown>): Settings {
       typeof raw.mineruBaseUrl === 'string' ? raw.mineruBaseUrl : DEFAULT_SETTINGS.mineruBaseUrl,
     providerTools: Array.isArray(raw.providerTools) ? raw.providerTools.map(String) : [],
     enableMemory: typeof raw.enableMemory === 'boolean' ? raw.enableMemory : true,
+    enableMemoryTools:
+      typeof raw.enableMemoryTools === 'boolean' ? raw.enableMemoryTools : true,
     enableHistoryTool:
       typeof raw.enableHistoryTool === 'boolean' ? raw.enableHistoryTool : true,
   }
@@ -323,6 +335,7 @@ type IconName =
   | 'edit'
   | 'branch'
   | 'archive'
+  | 'list'
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   const common = {
@@ -507,6 +520,15 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
           <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4" />
         </svg>
       )
+    case 'list':
+      return (
+        <svg {...common}>
+          <path d="M9 6h11M9 12h11M9 18h11" />
+          <circle cx="4.5" cy="6" r="1" />
+          <circle cx="4.5" cy="12" r="1" />
+          <circle cx="4.5" cy="18" r="1" />
+        </svg>
+      )
   }
 }
 
@@ -645,6 +667,7 @@ export default function App() {
   const [indexStats, setIndexStats] = useState<{ messages: number; indexed: number } | null>(null)
   const [indexing, setIndexing] = useState(false)
   const [focusMessageId, setFocusMessageId] = useState('')
+  const [mapOpen, setMapOpen] = useState(false)
   const [activeId, setActiveId] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
@@ -741,6 +764,23 @@ export default function App() {
     observer.observe(el)
     return () => observer.disconnect()
   }, [page])
+
+  // The chat DOM unmounts when another page is shown; coming back must land at
+  // the end of the transcript, not the top.
+  useEffect(() => {
+    if (page !== 'chat' || focusMessageId) return
+    const el = messagesRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [page, loadingConversation, focusMessageId])
+
+  useEffect(() => {
+    if (!mapOpen) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMapOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [mapOpen])
 
   useEffect(() => {
     const el = inputRef.current
@@ -1045,6 +1085,7 @@ export default function App() {
     let convo: Message[] = base
     let ok = true
     let aborted = false
+    let usedMemoryTool = false
     const runToken = ++viewTokenRef.current
     const render = (next: Message[]) => {
       if (viewTokenRef.current === runToken) setMessages(next)
@@ -1062,6 +1103,7 @@ export default function App() {
       const toolSchemas: ToolSchema[] = [
         ...localToolSchemas(),
         ...(settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []),
+        ...(settings.enableMemory && settings.enableMemoryTools ? MEMORY_TOOL_SCHEMAS : []),
         ...tools.map((t) => ({
           name: t.name,
           description: t.description,
@@ -1088,7 +1130,11 @@ export default function App() {
         })
       }
       const memoryXml = buildMemoryXml(memories as unknown as MemoryEntry[])
-      const systemText = [settings.systemPrompt, memoryXml].filter(Boolean).join('\n')
+      const memoryRules =
+        settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : ''
+      const systemText = [settings.systemPrompt, memoryRules, memoryXml]
+        .filter(Boolean)
+        .join('\n')
 
       for (let step = 0; step < 8; step += 1) {
         if (controller.signal.aborted) {
@@ -1258,6 +1304,16 @@ export default function App() {
                   call.args as Record<string, unknown>,
                   { embedding: settings.embedding, excludeConvId: activeId || undefined },
                 )
+              } else if (
+                settings.enableMemory &&
+                settings.enableMemoryTools &&
+                isMemoryTool(call.name)
+              ) {
+                usedMemoryTool = true
+                content = await runMemoryTool(
+                  call.name,
+                  call.args as Record<string, unknown>,
+                )
               } else if (call.name === 'query_knowledge_base') {
                 const query = String((call.args as { query?: string })?.query ?? '')
                 const kb = bases.find((b) => b.id === activeBase)
@@ -1374,9 +1430,17 @@ export default function App() {
         const bgProvider = utilityProvider ?? provider
         const bgModel = (utilityModel?.model ?? model.model).trim()
         if (settings.enableMemory && bgModel) {
-          void runMemoryPipeline(convo, bgProvider, bgModel)
-            .then(() => refreshAll())
-            .catch((e) => setError(`记忆整理失败: ${String(e)}`))
+          if (usedMemoryTool) {
+            // The agent already wrote memory this turn. Keep the cheap gate as a
+            // signal, but do not run a second extraction that can race the tools.
+            void runMemoryGatekeeper(convo, bgProvider, bgModel).catch(() => undefined)
+          } else {
+            // Serialized: two quick turns must not run two pipelines against the
+            // same memory snapshot. Failures are best-effort, never a chat banner.
+            void enqueueMemoryPipeline(convo, bgProvider, bgModel)
+              .then(() => refreshAll())
+              .catch(() => undefined)
+          }
         }
         if (bgModel) {
           void maybeGenerateTitle(convo, targetId, bgProvider, bgModel)
@@ -1873,6 +1937,29 @@ export default function App() {
         await api.purgeConversations([id])
         const gone = !(await api.listConversations('active')).some((c) => c.id === id)
         lines.push(`purged=${gone}`)
+
+        // Real memory write path: add -> duplicate -> versioned archive -> delete.
+        const content = `自测记忆 ${Date.now()}`
+        const [addedMemory] = await api.applyMemories([
+          { action: 'add', type: 'workflow', content, source: 'tool', scope: 'global' },
+        ])
+        lines.push(`memoryAdd=${addedMemory?.status ?? 'missing'}`)
+        if (addedMemory?.id) {
+          const [duplicate] = await api.applyMemories([
+            { action: 'add', type: 'workflow', content: `${content}。`, source: 'extracted' },
+          ])
+          lines.push(`memoryDuplicate=${duplicate?.status ?? 'missing'}`)
+          const [archived] = await api.applyMemories([
+            {
+              action: 'archive',
+              id: addedMemory.id,
+              source: 'tool',
+              expectedUpdatedAt: Number(addedMemory.entry?.updatedAt ?? 0),
+            },
+          ])
+          lines.push(`memoryArchive=${archived?.status ?? 'missing'}`)
+          await api.deleteMemory(addedMemory.id)
+        }
       } catch (e) {
         lines.push(`exception=${String(e)}`)
       }
@@ -1935,11 +2022,15 @@ export default function App() {
   )?.title || '新对话'
   const toolErrorCount = Object.keys(toolErrors).length
   const historyTools = settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []
-  const toolCount = tools.length + LOCAL_TOOLS.length + historyTools.length
+  const memoryTools =
+    settings.enableMemory && settings.enableMemoryTools ? MEMORY_TOOL_SCHEMAS : []
+  const toolCount =
+    tools.length + LOCAL_TOOLS.length + historyTools.length + memoryTools.length
   const toolNames = [
     ...tools.map((t) => t.name),
     ...LOCAL_TOOLS.map((t) => t.name),
     ...historyTools.map((t) => t.name),
+    ...memoryTools.map((t) => t.name),
   ]
   const legacyMineruServers = servers.filter(
     (s) => s.id === 'mineru-gradio' || s.id === 'mineru-upload',
@@ -1947,6 +2038,8 @@ export default function App() {
   const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色' : '深色'
   const themeIcon: IconName = theme === 'system' ? 'monitor' : theme === 'light' ? 'sun' : 'moon'
   const historyRows = historyTab === 'archived' ? archivedConversations : trashedConversations
+  const activeMemories = memories.filter((m) => String(m.status ?? 'active') === 'active')
+  const archivedMemories = memories.filter((m) => String(m.status) === 'archived')
   const historyGroups = groupHistoryHits(historyHits)
   const allHistorySelected =
     historyRows.length > 0 && historyRows.every((c) => historySelection.has(c.id))
@@ -2284,6 +2377,14 @@ export default function App() {
                   <Icon name="refresh" size={16} />
                 </button>
                 <button
+                  className={`icon-btn${mapOpen ? ' active' : ''}`}
+                  title="对话大纲"
+                  aria-label="对话大纲"
+                  onClick={() => setMapOpen((v) => !v)}
+                >
+                  <Icon name="list" size={16} />
+                </button>
+                <button
                   className={`control static${toolErrorCount > 0 ? ' warn' : ''}`}
                   onClick={() => setPage('mcp')}
                   title={
@@ -2300,7 +2401,14 @@ export default function App() {
               </div>
             </header>
 
-            <div className="messages" ref={messagesRef}>
+            <div className="thread-wrap">
+              <ChatMap
+                messages={messages}
+                containerRef={messagesRef}
+                open={mapOpen}
+                onClose={() => setMapOpen(false)}
+              />
+              <div className="messages" ref={messagesRef}>
               {messages.length === 0 ? (
                 <div className="empty">
                   <div className="empty-mark">B</div>
@@ -2343,6 +2451,7 @@ export default function App() {
                   ))}
                 </div>
               )}
+              </div>
             </div>
 
             <div className="composer-wrap">
@@ -2626,6 +2735,25 @@ export default function App() {
                 </div>
                 <div className="switch-row">
                   <div>
+                    <div className="switch-title">允许助手修改记忆</div>
+                    <div className="field-hint">
+                      提供 memory_save / memory_archive；删除只归档，可在「历史与归档」恢复。
+                    </div>
+                  </div>
+                  <button
+                    className={`switch${settings.enableMemoryTools ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={settings.enableMemoryTools}
+                    disabled={!settings.enableMemory}
+                    onClick={() =>
+                      setSettings({ ...settings, enableMemoryTools: !settings.enableMemoryTools })
+                    }
+                  >
+                    <span />
+                  </button>
+                </div>
+                <div className="switch-row">
+                  <div>
                     <div className="switch-title">允许模型检索历史对话</div>
                     <div className="field-hint">
                       提供 search_conversations 与 read_conversation 两个工具；回收站内容不会被读取。
@@ -2732,6 +2860,13 @@ export default function App() {
                   <Icon name="trash" size={14} /> 回收站
                   <em>{trashedConversations.length}</em>
                 </button>
+                <button
+                  className={`tab${historyTab === 'memory' ? ' active' : ''}`}
+                  onClick={() => setHistoryTab('memory')}
+                >
+                  <Icon name="brain" size={14} /> 记忆归档
+                  <em>{archivedMemories.length}</em>
+                </button>
               </div>
 
               {historyTab === 'search' && (
@@ -2821,7 +2956,7 @@ export default function App() {
                 </Section>
               )}
 
-              {historyTab !== 'search' && (
+              {(historyTab === 'archived' || historyTab === 'trash') && (
                 <Section
                   title={historyTab === 'archived' ? '已归档' : '回收站'}
                   desc={
@@ -2939,6 +3074,70 @@ export default function App() {
                   </div>
                 </Section>
               )}
+
+              {historyTab === 'memory' && (
+                <Section
+                  title="记忆归档"
+                  desc="被冲突归档或由助手删除的记忆；恢复后会重新注入对话"
+                  actions={
+                    <button className="btn" onClick={() => void refreshAll()}>
+                      <Icon name="refresh" size={14} /> 刷新
+                    </button>
+                  }
+                >
+                  <div className="manage-list">
+                    {archivedMemories.map((entry) => (
+                      <div className="manage-row" key={String(entry.id)}>
+                        <span className={`badge mem-${String(entry.type)}`}>
+                          {MEMORY_LABEL[String(entry.type)] ?? String(entry.type)}
+                        </span>
+                        <span className="memory-archived-text" title={String(entry.content)}>
+                          {String(entry.content)}
+                        </span>
+                        <span className="manage-meta">
+                          {String(entry.source) === 'manual'
+                            ? '手动'
+                            : String(entry.source) === 'tool'
+                              ? '助手'
+                              : '自动'}
+                        </span>
+                        <span className="manage-meta">
+                          {formatDate(Number(entry.updatedAt ?? entry.createdAt ?? 0))}
+                        </span>
+                        <button
+                          className="btn small"
+                          onClick={async () => {
+                            const [result] = await api.applyMemories([
+                              { action: 'restore', id: String(entry.id), source: 'manual' },
+                            ])
+                            await refreshAll()
+                            setNotice(
+                              result?.status === 'applied'
+                                ? '已恢复记忆'
+                                : '恢复失败，记忆可能已被修改',
+                            )
+                          }}
+                        >
+                          恢复
+                        </button>
+                        <button
+                          className="btn small danger"
+                          onClick={async () => {
+                            await api.deleteMemory(String(entry.id))
+                            await refreshAll()
+                            setNotice('已彻底删除记忆')
+                          }}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    ))}
+                    {archivedMemories.length === 0 && (
+                      <div className="history-empty">没有归档的记忆。</div>
+                    )}
+                  </div>
+                </Section>
+              )}
             </div>
           </div>
         )}
@@ -2970,6 +3169,12 @@ export default function App() {
                   {historyTools.map((t) => (
                     <span className="tool-chip local" key={t.name} title={t.description}>
                       <Icon name="search" size={13} />
+                      {t.name}
+                    </span>
+                  ))}
+                  {memoryTools.map((t) => (
+                    <span className="tool-chip local" key={t.name} title={t.description}>
+                      <Icon name="brain" size={13} />
                       {t.name}
                     </span>
                   ))}
@@ -3290,16 +3495,10 @@ export default function App() {
                         | undefined
                       const content = (document.getElementById('mem-content') as HTMLInputElement | null)?.value.trim()
                       if (!type || !content) return
-                      const entry: MemoryEntry = {
-                        id: `mem_${Date.now()}`,
-                        type,
-                        content,
-                        source: 'manual',
-                        scope: 'global',
-                        status: 'active',
-                        createdAt: Date.now(),
-                      }
-                      await api.saveMemory(entry as unknown as Record<string, unknown>)
+                      const [result] = await api.applyMemories([
+                        { action: 'add', type, content, source: 'manual', scope: 'global' },
+                      ])
+                      if (result?.status === 'duplicate') setNotice('这条记忆已经存在')
                       const el = document.getElementById('mem-content') as HTMLInputElement | null
                       if (el) el.value = ''
                       await refreshAll()
@@ -3311,31 +3510,62 @@ export default function App() {
               </Section>
 
               <Section
-                title={`记忆 · ${memories.length}`}
-                desc="自动注入到每次对话的系统提示词"
+                title={`记忆 · ${activeMemories.length}`}
+                desc="自动注入到每次对话的系统提示词；归档的记忆不会注入"
                 actions={
-                  <button className="btn" onClick={() => void refreshAll()}>
-                    <Icon name="refresh" size={15} /> 刷新
-                  </button>
+                  <>
+                    {archivedMemories.length > 0 && (
+                      <button
+                        className="btn"
+                        onClick={() => {
+                          setPage('history')
+                          setHistoryTab('memory')
+                        }}
+                      >
+                        <Icon name="archive" size={14} /> 已归档 {archivedMemories.length}
+                      </button>
+                    )}
+                    <button className="btn" onClick={() => void refreshAll()}>
+                      <Icon name="refresh" size={15} /> 刷新
+                    </button>
+                  </>
                 }
               >
-                {memories.length === 0 && <div className="empty-inline">还没有记忆。</div>}
+                {activeMemories.length === 0 && <div className="empty-inline">还没有记忆。</div>}
                 <div className="memory-list">
-                  {memories.map((m) => (
+                  {activeMemories.map((m) => (
                     <div className="memory-item" key={String(m.id)}>
                       <span className={`badge mem-${String(m.type)}`}>
                         {MEMORY_LABEL[String(m.type)] ?? String(m.type)}
                       </span>
                       <p>{String(m.content)}</p>
+                      <span className="memory-source">
+                        {String(m.source) === 'manual'
+                          ? '手动'
+                          : String(m.source) === 'tool'
+                            ? '助手'
+                            : '自动'}
+                      </span>
                       <button
                         className="icon-btn danger"
-                        aria-label="删除记忆"
+                        aria-label="归档记忆"
+                        title="归档（可在历史与归档中恢复）"
                         onClick={async () => {
-                          await api.deleteMemory(String(m.id))
+                          const [result] = await api.applyMemories([
+                            {
+                              action: 'archive',
+                              id: String(m.id),
+                              source: 'manual',
+                              expectedUpdatedAt: Number(m.updatedAt ?? m.createdAt ?? 0),
+                            },
+                          ])
                           await refreshAll()
+                          if (result?.status === 'applied') {
+                            setNotice('已归档，可在「历史与归档」恢复')
+                          }
                         }}
                       >
-                        <Icon name="trash" size={15} />
+                        <Icon name="archive" size={15} />
                       </button>
                     </div>
                   ))}
@@ -3346,6 +3576,154 @@ export default function App() {
         )}
       </main>
     </div>
+  )
+}
+
+function ChatMap({
+  messages,
+  containerRef,
+  open,
+  onClose,
+}: {
+  messages: Message[]
+  containerRef: { current: HTMLDivElement | null }
+  open: boolean
+  onClose: () => void
+}) {
+  const [active, setActive] = useState('')
+  const [marks, setMarks] = useState<
+    Array<{ id: string; role: string; top: number; height: number }>
+  >([])
+  const items = messages.flatMap((message) => {
+    if (message.role !== 'user' && message.role !== 'assistant') return []
+    const text = messageText(message).replace(/\s+/g, ' ').trim()
+    if (!text) return []
+    return [
+      {
+        id: message.id,
+        role: message.role,
+        text,
+        summary: text.slice(0, 90),
+        at: message.createdAt,
+      },
+    ]
+  })
+  const itemKey = items.map((item) => item.id).join('|')
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el || items.length === 0) return
+    let frame = 0
+    const update = () => {
+      frame = 0
+      const threshold = el.getBoundingClientRect().top + 90
+      let current = items[0]?.id ?? ''
+      for (const item of items) {
+        const node = el.querySelector<HTMLElement>(`[data-msg-id="${item.id}"]`)
+        if (!node) continue
+        if (node.getBoundingClientRect().top <= threshold) current = item.id
+        else break
+      }
+      setActive(current)
+    }
+    const onScroll = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(update)
+    }
+    update()
+    el.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      el.removeEventListener('scroll', onScroll)
+      if (frame) window.cancelAnimationFrame(frame)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [containerRef, itemKey])
+
+  // Map each message onto the rail proportionally to its rendered position, so
+  // the rail is a compressed picture of the whole transcript.
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const compute = () => {
+      const rect = el.getBoundingClientRect()
+      const total = el.scrollHeight || 1
+      const track = Math.max(40, rect.height - 24)
+      const next = items.flatMap((item) => {
+        const node = el.querySelector<HTMLElement>(`[data-msg-id="${item.id}"]`)
+        if (!node) return []
+        const nodeRect = node.getBoundingClientRect()
+        const rawTop = nodeRect.top - rect.top + el.scrollTop
+        return [
+          {
+            id: item.id,
+            role: item.role,
+            top: Math.max(0, (rawTop / total) * track),
+            height: Math.max(3, (nodeRect.height / total) * track - 2),
+          },
+        ]
+      })
+      setMarks(next)
+    }
+    compute()
+    const observer = new ResizeObserver(compute)
+    observer.observe(el)
+    return () => observer.disconnect()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [containerRef, itemKey, messages])
+
+  if (items.length < 2) return null
+
+  const jump = (id: string) => {
+    const el = containerRef.current
+    const node = el?.querySelector<HTMLElement>(`[data-msg-id="${id}"]`)
+    if (el && node) {
+      const delta = node.getBoundingClientRect().top - el.getBoundingClientRect().top
+      el.scrollTo({ top: el.scrollTop + delta - 24, behavior: 'smooth' })
+      setActive(id)
+    }
+    onClose()
+  }
+
+  return (
+    <>
+      <div className="chat-map" aria-label="对话大纲">
+        <div className="map-track">
+          {marks.map((mark) => (
+            <button
+              key={mark.id}
+              className={`map-block ${mark.role}${mark.id === active ? ' active' : ''}`}
+              style={{ top: `${mark.top}px`, height: `${mark.height}px` }}
+              title={items.find((item) => item.id === mark.id)?.summary}
+              aria-label={items.find((item) => item.id === mark.id)?.summary}
+              onClick={() => jump(mark.id)}
+            />
+          ))}
+        </div>
+      </div>
+      {open && (
+        <div className="map-panel" role="dialog" aria-label="对话大纲">
+          <div className="map-panel-head">
+            <span>对话大纲</span>
+            <button className="icon-btn" aria-label="关闭大纲" onClick={onClose}>
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+          <div className="map-panel-list">
+            {items.map((item) => (
+              <button
+                key={item.id}
+                className={`map-row${item.id === active ? ' active' : ''}`}
+                onClick={() => jump(item.id)}
+              >
+                <span className="map-role">{item.role === 'user' ? '你' : 'AI'}</span>
+                <span className="map-summary">{item.summary}</span>
+                <time>{formatTime(item.at)}</time>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
   )
 }
 

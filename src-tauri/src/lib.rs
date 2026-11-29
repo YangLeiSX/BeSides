@@ -416,6 +416,11 @@ fn memory_save(entry: Value, store: State<'_, Store>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn memory_apply(ops: Vec<Value>, store: State<'_, Store>) -> Result<Vec<Value>, String> {
+    store.apply_memories(&ops).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn memory_delete(id: String, store: State<'_, Store>) -> Result<(), String> {
     store.delete_memory(&id).map_err(|e| e.to_string())
 }
@@ -480,6 +485,7 @@ pub fn run() {
             mineru_convert,
             memory_list,
             memory_save,
+            memory_apply,
             memory_delete
         ])
         .build(tauri::generate_context!())

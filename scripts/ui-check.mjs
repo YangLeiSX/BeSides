@@ -190,6 +190,26 @@ await context.addInitScript(() => {
         status: 'active',
         createdAt: now - 1000,
       },
+      {
+        id: 'm3',
+        type: 'workflow',
+        content: '旧习惯：只用 VS Code 写前端',
+        source: 'extracted',
+        scope: 'global',
+        status: 'archived',
+        createdAt: now - 3000,
+        updatedAt: now - 2000,
+      },
+      {
+        id: 'm4',
+        type: 'voice',
+        content: '回答保持简短，先给结论',
+        source: 'tool',
+        scope: 'global',
+        status: 'active',
+        createdAt: now - 4000,
+        updatedAt: now - 3500,
+      },
     ],
   }
   localStorage.setItem('besides.browserdb.v1', JSON.stringify(db))
@@ -265,6 +285,9 @@ await page.waitForTimeout(700)
 await page.locator('.conv-item').first().click()
 await page.waitForTimeout(500)
 await shot('01-chat-dark')
+const mapBlocks = await page.locator('.map-block').count()
+if (mapBlocks < 2) errors.push(`PAGEERROR chat map has ${mapBlocks} blocks`)
+await page.locator('.chat-map').screenshot({ path: join(out, '01a-map-rail-dark.png') })
 const reasoning = page.locator('.reasoning summary').first()
 await reasoning.click()
 await page.waitForTimeout(250)
@@ -277,6 +300,20 @@ await shot('01c-user-actions-dark')
 await page.locator('.msg.assistant').last().hover()
 await page.waitForTimeout(200)
 await shot('01d-assistant-actions-dark')
+await page.locator('[title="对话大纲"]').click()
+await page.waitForTimeout(300)
+await shot('01e-outline-dark')
+await page.locator('[title="对话大纲"]').click()
+await page.waitForTimeout(200)
+await page.locator('.nav-item').nth(2).click()
+await page.waitForTimeout(250)
+await page.locator('.nav-item').nth(0).click()
+await page.waitForTimeout(400)
+const atBottom = await page.locator('.messages').evaluate(
+  (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 4,
+)
+if (!atBottom) errors.push('PAGEERROR chat did not return to the bottom')
+await shot('01f-chat-return-dark')
 
 const nav = page.locator('.nav-item')
 await nav.nth(2).click()
@@ -313,6 +350,9 @@ await shot('05c-archive-dark')
 await page.locator('.tab').nth(2).click()
 await page.waitForTimeout(300)
 await shot('05d-trash-dark')
+await page.locator('.tab').nth(3).click()
+await page.waitForTimeout(300)
+await shot('05e-memory-archive-dark')
 
 await page.evaluate(() => localStorage.setItem('besides.theme.v1', 'light'))
 await page.reload({ waitUntil: 'networkidle' })

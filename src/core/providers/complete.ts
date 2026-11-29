@@ -1,5 +1,39 @@
 import { getFetch, joinUrl } from '../http'
 import type { ProviderConfig } from './types'
+import type { ReasoningEffort } from '../types'
+
+export interface CompleteOptions {
+  /** Background jobs pass `off` so a reasoning model does not spend seconds thinking. */
+  reasoning?: ReasoningEffort
+}
+
+function reasoningFields(
+  protocol: ProviderConfig['protocol'],
+  model: string,
+  effort?: ReasoningEffort,
+): Record<string, unknown> {
+  if (!effort || effort === 'default') return {}
+  const isQwen = /qwen/i.test(model)
+  const isGpt5 = /gpt-5/i.test(model)
+  const isOpenAIReasoning = /(^|[/:])o[134](-|$)/i.test(model)
+  if (protocol === 'openai-responses') {
+    if (effort === 'off') {
+      if (isGpt5) return { reasoning: { effort: 'minimal' } }
+      if (isOpenAIReasoning) return { reasoning: { effort: 'low' } }
+      return {}
+    }
+    return { reasoning: { effort } }
+  }
+  if (protocol === 'anthropic') return {}
+  if (effort === 'off') {
+    if (isQwen) return { enable_thinking: false }
+    if (isGpt5) return { reasoning_effort: 'minimal' }
+    if (isOpenAIReasoning) return { reasoning_effort: 'low' }
+    return {}
+  }
+  if (isQwen) return { enable_thinking: true }
+  return { reasoning_effort: effort }
+}
 
 /** Non-streaming single-turn completion, used by memory and title jobs. */
 export async function complete(
@@ -7,6 +41,7 @@ export async function complete(
   cfg: ProviderConfig,
   model: string,
   maxTokens = 1024,
+  options: CompleteOptions = {},
 ): Promise<string> {
   const fetchFn = await getFetch()
   const isAnthropic = cfg.protocol === 'anthropic'
@@ -21,15 +56,17 @@ export async function complete(
   }
 
   const isOpenAIReasoning = /gpt-5|(^|[/:])o[134](-|$)/i.test(model)
+  const extra = reasoningFields(cfg.protocol, model, options.reasoning)
   const body = isAnthropic
     ? { model, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] }
     : isResponses
-      ? { model, input: prompt, max_output_tokens: maxTokens, stream: false }
+      ? { model, input: prompt, max_output_tokens: maxTokens, stream: false, ...extra }
       : {
           model,
           ...(isOpenAIReasoning ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
           messages: [{ role: 'user', content: prompt }],
           stream: false,
+          ...extra,
         }
 
   const res = await fetchFn(url, { method: 'POST', headers, body: JSON.stringify(body) })
