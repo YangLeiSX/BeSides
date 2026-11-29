@@ -94,3 +94,10 @@
 - 决定：知识库导入改走**原生 Gradio API**：`/gradio_api/upload` 上传，`/gradio_api/call/convert_handler` 触发解析，读取 SSE 最终事件里的结构化 JSON 并转成 Markdown。
 - 理由：官方 Gradio MCP 的 `convert_handler` 在该部署上对任何输入都返回 `isError: true` + `pop index out of range`，是 Gradio 1.30 多输出映射的服务端缺陷，客户端无法修复；原生 API 已实测可用。
 - 后果：MCP 注册保留给其他工具场景，但知识库不再依赖 MinerU MCP；解析逻辑集中在 `src-tauri/src/mineru.rs`，后续仍可替换。
+
+## D15 — 推理内容要不要回传？
+
+- 问：Anthropic thinking block / OpenAI Responses reasoning item 需要在工具轮次之间回传吗？
+- 决定：**不回传**。推理内容只用于展示，适配器转换消息时丢弃 `reasoning` part。
+- 理由：回传签名后的 thinking / encrypted reasoning 需要原样保存并续传供应商私有载荷，会打破统一消息模型；本产品的个人助手 + 工具调用场景即使丢失这部分上下文也够用。
+- 后果：多轮工具调用时个别模型可能重复思考或损失少量上下文，这是接受的取舍。
