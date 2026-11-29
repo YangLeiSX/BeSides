@@ -26,6 +26,7 @@ src/                    React UI + TypeScript core
     ipc.ts              typed wrappers over Tauri invoke (+ browser dev shim)
 src-tauri/
   src/mcp.rs            MCP client: Streamable HTTP + STDIO, JSON-RPC, tool registry
+  src/mineru.rs         native Gradio upload + convert, document -> Markdown
   src/store.rs          SQLite: conversations, servers, KB, memories
   src/lib.rs            command handlers + app bootstrap
   capabilities/         Tauri ACL (http scope is required or every fetch is denied)
@@ -42,7 +43,7 @@ refs/                   cloned reference repos (not part of this project's build
 2. **`.env` is gitignored.** Never commit keys. Never print key values in logs, tests, or agent replies. The product UI has no `.env` import: providers are configured manually. `.env` is only used by live tests and the dev-only app self-test.
 3. **MCP tool names are namespaced** as `<serverId>__<toolName>`. Routing uses the structured `serverId` / `remoteName` fields on `McpToolInfo` (not string splitting). Never expose raw MCP tool names to the model.
 4. **KB chunking parameters are fixed** at 1200 chars / 150 overlap for a given embedding model. Changing the embedding model requires rebuilding that library's index.
-5. **MinerU parsing goes through MCP**, not a hand-written HTTP adapter. The parser is behind an interface so the upload/convert path can be swapped.
+5. **MinerU parsing goes through the native Gradio API** (`/gradio_api/upload` + `/call/convert_handler`) in `src-tauri/src/mineru.rs`. The official Gradio MCP `convert_handler` returns `pop index out of range` on the current deployment, so KB import no longer depends on MCP. Keep it behind this one Rust command so it can be swapped.
 6. **Skills, workspace binding, and standalone web search are out of scope** for this version.
 7. **Every change to Rust must pass `cargo test`; every change to TS must pass `npm test`.** Update `progress.md` after verification.
 
@@ -97,6 +98,9 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Title updates must use `rename_conversation`, never `save_conversation`, so a slow title job cannot overwrite newer messages.
 - Model limits come from `src/core/model-meta.ts`: local catalog first, provider `/models` metadata when it exposes limits. Most gateways do not, so the catalog is the primary source.
 - A provider is one endpoint plus a `models` array. Never duplicate a provider just to add a model; model selection is by `activeModelId`, background work by `utilityModelId`.
+- Model IDs can be pulled from the provider's `/models` into an editable datalist. Manual entry must keep working.
+- KB import targets `selectedBase` on the KB page, which is independent of the chat binding (`activeBase`). Importing into an unbound library is valid.
+- Large files are picked with the Tauri dialog and read natively (`read_text_file` / `mineru_convert`); do not push file bytes through base64 IPC when a local path exists.
 - A knowledge base's embedding model is fixed at creation. Changing it clears every chunk (old vectors are invalid); never silently mix models.
 - Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
 - KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.

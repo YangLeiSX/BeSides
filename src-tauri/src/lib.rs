@@ -1,4 +1,5 @@
 mod mcp;
+mod mineru;
 mod store;
 
 use mcp::{McpState, ServerConfig};
@@ -233,6 +234,62 @@ fn write_upload_file_base64(name: String, data: String, app: tauri::AppHandle) -
 }
 
 #[tauri::command]
+fn copy_upload_file(src: String, app: tauri::AppHandle) -> Result<String, String> {
+    let source = std::path::Path::new(&src);
+    if !source.is_file() {
+        return Err(format!("文件不存在：{src}"));
+    }
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "无效的文件名".to_string())?;
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("uploads");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dest = dir.join(format!("{stamp}_{safe}"));
+    std::fs::copy(source, &dest).map_err(|e| e.to_string())?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn read_text_file(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 40 * 1024 * 1024 {
+        return Err("文本文件超过 40MB".to_string());
+    }
+    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mineru_convert(
+    file_path: String,
+    base_url: String,
+    tier: i64,
+    page_range: String,
+    force_ocr: bool,
+) -> Result<String, String> {
+    mineru::convert(&file_path, &base_url, tier, &page_range, force_ocr)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn memory_list(store: State<'_, Store>) -> Result<Vec<Value>, String> {
     store.list_memories().map_err(|e| e.to_string())
 }
@@ -251,6 +308,7 @@ fn memory_delete(id: String, store: State<'_, Store>) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_http::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -291,6 +349,9 @@ pub fn run() {
             write_debug_log,
             write_upload_file,
             write_upload_file_base64,
+            copy_upload_file,
+            read_text_file,
+            mineru_convert,
             memory_list,
             memory_save,
             memory_delete

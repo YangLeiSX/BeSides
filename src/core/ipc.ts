@@ -219,6 +219,12 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
     case 'write_upload_file_base64':
       throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
+    case 'copy_upload_file':
+      throw new Error('浏览器模式下无法复制本地文件；请用 npm run tauri dev 测试')
+    case 'read_text_file':
+      throw new Error('浏览器模式下无法读取本地文件；请用 npm run tauri dev 测试')
+    case 'mineru_convert':
+      throw new Error('浏览器模式下无法调用 MinerU；请用 npm run tauri dev 测试')
     case 'memory_list':
       return db.memories as T
     case 'memory_save': {
@@ -276,6 +282,15 @@ export const api = {
   writeUploadFile: (name: string, data: number[]) => call<string>('write_upload_file', { name, data }),
   writeUploadFileBase64: (name: string, data: string) =>
     call<string>('write_upload_file_base64', { name, data }),
+  copyUploadFile: (path: string) => call<string>('copy_upload_file', { path }),
+  readTextFile: (path: string) => call<string>('read_text_file', { path }),
+  mineruConvert: (
+    filePath: string,
+    baseUrl: string,
+    tier: number,
+    pageRange: string,
+    forceOcr: boolean,
+  ) => call<string>('mineru_convert', { filePath, baseUrl, tier, pageRange, forceOcr }),
   listMemories: () => call<Array<Record<string, unknown>>>('memory_list'),
   saveMemory: (entry: Record<string, unknown>) => call<void>('memory_save', { entry }),
   deleteMemory: (id: string) => call<void>('memory_delete', { id }),

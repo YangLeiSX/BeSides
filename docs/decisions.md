@@ -88,3 +88,9 @@
 - 决定：**供应商 = 一个端点（Base URL/Key/协议）+ 多个模型**。每个模型独立保存上下文窗口、最大输出和思考强度；聊天与后台模型按模型条目选择。
 - 理由：同一网关通常提供多个模型，重复填写 Base URL 和 Key 既啰嗦又容易写错；模型参数本来就是按模型而不是按端点变化。
 - 迁移：旧的单模型配置自动迁移为一条模型记录，旧的后台供应商/模型字段映射到对应模型条目。
+
+## D14 — MinerU 继续走 MCP 吗？
+
+- 决定：知识库导入改走**原生 Gradio API**：`/gradio_api/upload` 上传，`/gradio_api/call/convert_handler` 触发解析，读取 SSE 最终事件里的结构化 JSON 并转成 Markdown。
+- 理由：官方 Gradio MCP 的 `convert_handler` 在该部署上对任何输入都返回 `isError: true` + `pop index out of range`，是 Gradio 1.30 多输出映射的服务端缺陷，客户端无法修复；原生 API 已实测可用。
+- 后果：MCP 注册保留给其他工具场景，但知识库不再依赖 MinerU MCP；解析逻辑集中在 `src-tauri/src/mineru.rs`，后续仍可替换。

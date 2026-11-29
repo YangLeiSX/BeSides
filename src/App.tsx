@@ -27,6 +27,7 @@ import { runMemoryPipeline } from './core/memory-pipeline'
 import { adapters, type ProviderConfig } from './core/providers'
 import { generateTitle } from './core/title'
 import { detectModelMeta, inferModelMeta } from './core/model-meta'
+import { getFetch, joinUrl } from './core/http'
 import type { ChatRequest, Message, ReasoningEffort, StreamEvent, ToolSchema } from './core/types'
 
 type Page = 'chat' | 'settings' | 'mcp' | 'kb' | 'memory'
@@ -78,6 +79,7 @@ const MEMORY_LABEL: Record<string, string> = {
   instruction: '指令',
 }
 const uid = () => (globalThis.crypto?.randomUUID?.() ?? String(Date.now() + Math.random()))
+const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 const NAV: Array<{ id: Page; label: string; icon: IconName }> = [
   { id: 'chat', label: '聊天', icon: 'chat' },
@@ -594,9 +596,11 @@ export default function App() {
   const [memories, setMemories] = useState<Array<Record<string, unknown>>>([])
   const [bases, setBases] = useState<KnowledgeBase[]>([])
   const [activeBase, setActiveBase] = useState(0)
+  const [selectedBase, setSelectedBase] = useState(0)
   const [servers, setServers] = useState<McpServerConfig[]>([])
   const [kbSearch, setKbSearch] = useState('')
   const [pendingFile, setPendingFile] = useState<File | null>(null)
+  const [pendingPath, setPendingPath] = useState('')
   const [newBaseName, setNewBaseName] = useState('')
   const [newBaseModel, setNewBaseModel] = useState('')
   const [importing, setImporting] = useState(false)
@@ -610,6 +614,8 @@ export default function App() {
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState('')
   const [metaStatus, setMetaStatus] = useState<Record<string, string>>({})
+  const [modelOptions, setModelOptions] = useState<Record<string, string[]>>({})
+  const [modelFetchStatus, setModelFetchStatus] = useState<Record<string, string>>({})
   const [copiedId, setCopiedId] = useState('')
   const bootstrapped = useRef(false)
   const autoSent = useRef(false)
@@ -696,6 +702,11 @@ export default function App() {
   useEffect(() => {
     void refreshAll()
   }, [refreshAll])
+
+  useEffect(() => {
+    if (bases.some((b) => b.id === selectedBase)) return
+    setSelectedBase(bases[0]?.id ?? 0)
+  }, [bases, selectedBase])
 
   useEffect(() => {
     if (!importing) return
@@ -1284,16 +1295,46 @@ export default function App() {
     }
   }
 
-  const addDocument = async (file: File, mineru: boolean) => {
-    if (!activeBase) {
-      setError('请先创建并选择一个知识库')
+  const pendingName =
+    pendingFile?.name ?? (pendingPath ? (pendingPath.split(/[\\/]/).pop() ?? '') : '')
+
+  const pickFile = async () => {
+    if (!IN_TAURI) {
+      document.getElementById('kb-file')?.click()
+      return
+    }
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog')
+      const picked = await open({
+        multiple: false,
+        directory: false,
+        filters: [
+          { name: '文档', extensions: ['pdf', 'md', 'txt', 'docx', 'png', 'jpg', 'jpeg'] },
+        ],
+      })
+      if (typeof picked === 'string') {
+        setPendingPath(picked)
+        setPendingFile(null)
+      }
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  const addDocument = async (mineru: boolean) => {
+    if (!selectedBase) {
+      setError('请先在“全部知识库”里选择或创建一个知识库')
       return
     }
     if (importing) return
+    if (!pendingFile && !pendingPath) {
+      setError('请先选择文件')
+      return
+    }
     importCancelled.current = false
     setImporting(true)
-    setImportName(file.name)
-    setImportStage('读取文件')
+    setImportName(pendingName)
+    setImportStage('准备文件')
     setImportStarted(Date.now())
     setImportElapsed(0)
     setError('')
@@ -1302,46 +1343,38 @@ export default function App() {
       if (importCancelled.current) throw new Error('__cancelled__')
     }
     try {
+      let sourcePath = pendingPath
+      if (!sourcePath && pendingFile) {
+        setImportStage('写入本地临时文件')
+        const bytes = new Uint8Array(await pendingFile.arrayBuffer())
+        guard()
+        sourcePath = await api.writeUploadFileBase64(pendingFile.name, bytesToBase64(bytes))
+        guard()
+      }
+      if (!sourcePath) throw new Error('无法读取所选文件')
+
       let texts: string[]
       if (mineru) {
-        const bytes = new Uint8Array(await file.arrayBuffer())
+        setImportStage('MinerU 上传并解析中，大文件可能需要几分钟')
+        const text = await api.mineruConvert(sourcePath, settings.mineruBaseUrl, 2, '', false)
         guard()
-        setImportStage('写入本地临时文件')
-        const path = await api.writeUploadFileBase64(file.name, bytesToBase64(bytes))
-        guard()
-        const uploadTool = tools.find((t) => t.remoteName === 'upload_file_to_gradio')
-        const convertTool = tools.find((t) => t.remoteName === 'convert_handler')
-        if (!uploadTool || !convertTool) throw new Error('MinerU MCP 工具未就绪，请先在 MCP 页面注册并刷新工具')
-        setImportStage('上传到 MinerU')
-        const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
-        if ((uploaded as { isError?: boolean })?.isError) {
-          throw new Error(`MinerU 上传失败：${resultText(uploaded)}`)
-        }
-        guard()
-        const url = String(
-          (uploaded as { url?: string; path?: string })?.url ??
-            (uploaded as { path?: string })?.path ??
-            resultText(uploaded),
-        )
-        setImportStage('MinerU 解析中，大文件可能需要一分钟以上')
-        const converted = await api.callTool(convertTool.serverId, convertTool.remoteName, { file_path: url })
-        if ((converted as { isError?: boolean })?.isError) {
-          throw new Error(`MinerU 转换失败：${resultText(converted)}`)
-        }
-        guard()
-        texts = chunkText(resultText(converted))
+        texts = chunkText(text)
       } else {
         setImportStage('读取文本')
-        texts = chunkText(await file.text())
+        const text = pendingPath ? await api.readTextFile(pendingPath) : await pendingFile!.text()
+        guard()
+        texts = chunkText(text)
       }
+
       guard()
       setImportStage(`生成向量（${texts.length} 个分块）`)
       const embeddings = await embedTexts(texts, settings.embedding)
       guard()
       setImportStage('写入知识库')
-      const count = await api.addDocument(activeBase, file.name, texts, embeddings)
+      const count = await api.addDocument(selectedBase, pendingName, texts, embeddings)
       setPendingFile(null)
-      setNotice(`已写入 ${file.name}：${count} 个分块`)
+      setPendingPath('')
+      setNotice(`已写入 ${pendingName}：${count} 个分块`)
       setPage('kb')
     } catch (e) {
       if (String(e).includes('__cancelled__')) {
@@ -1362,10 +1395,10 @@ export default function App() {
   }
 
   const runKbSearch = async () => {
-    if (!activeBase || !kbSearch.trim()) return
+    if (!selectedBase || !kbSearch.trim()) return
     try {
       const vector = (await embedTexts([kbSearch], settings.embedding))[0] ?? []
-      setKbHits(await api.searchBase(activeBase, vector, 5))
+      setKbHits(await api.searchBase(selectedBase, vector, 5))
     } catch (e) {
       setError(String(e))
     }
@@ -1521,6 +1554,40 @@ export default function App() {
       ...s,
       providers: s.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
     }))
+  }
+
+  const fetchModels = async (p: ProviderSetting) => {
+    if (!p.baseUrl.trim()) {
+      setModelFetchStatus((s) => ({ ...s, [p.id]: '先填写 Base URL' }))
+      return
+    }
+    setModelFetchStatus((s) => ({ ...s, [p.id]: '拉取中…' }))
+    try {
+      const fetchFn = await getFetch()
+      const headers: Record<string, string> = {}
+      if (p.protocol === 'anthropic') {
+        headers['x-api-key'] = p.apiKey
+        headers['anthropic-version'] = '2023-06-01'
+      } else {
+        headers.Authorization = `Bearer ${p.apiKey}`
+      }
+      const res = await fetchFn(
+        joinUrl(p.baseUrl, p.protocol === 'anthropic' ? 'v1/models' : 'models'),
+        { method: 'GET', headers },
+      )
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const json = (await res.json()) as { data?: Array<{ id?: string }> }
+      const ids = [
+        ...new Set((json.data ?? []).map((m) => String(m.id ?? '')).filter(Boolean)),
+      ]
+      setModelOptions((s) => ({ ...s, [p.id]: ids }))
+      setModelFetchStatus((s) => ({
+        ...s,
+        [p.id]: ids.length ? `已拉取 ${ids.length} 个模型，点模型 ID 可选择` : '接口没有返回模型列表',
+      }))
+    } catch (e) {
+      setModelFetchStatus((s) => ({ ...s, [p.id]: `拉取失败：${String(e)}` }))
+    }
   }
 
   const detectModel = async (p: ProviderSetting, m: ModelSetting) => {
@@ -1907,6 +1974,9 @@ export default function App() {
                         <option value="openai-responses">Responses</option>
                         <option value="anthropic">Anthropic</option>
                       </select>
+                      <button className="btn small" onClick={() => void fetchModels(p)}>
+                        <Icon name="refresh" size={14} /> 拉取模型
+                      </button>
                       <button
                         className="icon-btn danger"
                         aria-label="删除供应商"
@@ -1927,6 +1997,9 @@ export default function App() {
                         />
                       </Field>
                     </div>
+                    {modelFetchStatus[p.id] && (
+                      <div className="field-hint">{modelFetchStatus[p.id]}</div>
+                    )}
                     <div className="model-list">
                       {p.models.map((m) => (
                         <div className="model-row" key={m.id}>
@@ -1934,6 +2007,7 @@ export default function App() {
                             <input
                               value={m.model}
                               placeholder="例如 Qwen3.8-Flash-Next"
+                              list={`models-${p.id}`}
                               onChange={(e) => patchModel(p.id, m.id, { model: e.target.value })}
                               onBlur={() => {
                                 if (m.contextWindow || m.maxOutputTokens) return
@@ -2010,6 +2084,11 @@ export default function App() {
                         <span className="field-hint">同一供应商下的模型共用 Base URL 和 API Key。</span>
                       </div>
                     </div>
+                    <datalist id={`models-${p.id}`}>
+                      {(modelOptions[p.id] ?? []).map((id) => (
+                        <option key={id} value={id} />
+                      ))}
+                    </datalist>
                   </div>
                 ))}
               </Section>
@@ -2182,7 +2261,8 @@ export default function App() {
                   本地工具：当前时间、四则运算、设备信息。它们不需要 MCP，也不会联网。
                 </div>
                 <div className="field-hint">
-                  一键注册会同时创建 gradio（HTTP）与 upload_file_to_gradio（STDIO，需要 uvx）两个服务。
+                  知识库导入已使用原生 Gradio API，不再需要这两个 MCP 服务；这里注册仅用于把
+                  convert_handler 暴露给模型。
                 </div>
               </Section>
 
@@ -2274,7 +2354,7 @@ export default function App() {
                       }
                       const id = await api.createBase(name, model)
                       setNewBaseName('')
-                      if (!activeBase) setActiveBase(id)
+                      setSelectedBase(id)
                       await refreshAll()
                       setError('')
                       setNotice(`已创建「${name}」，嵌入模型 ${model}`)
@@ -2288,7 +2368,9 @@ export default function App() {
                     key={b.id}
                     base={b}
                     bound={activeBase === b.id}
+                    selected={selectedBase === b.id}
                     currentModel={settings.embedding.model}
+                    onSelect={() => setSelectedBase(b.id)}
                     onBind={() => {
                       setActiveBase(b.id)
                       setPage('chat')
@@ -2308,43 +2390,61 @@ export default function App() {
               </Section>
 
               <Section title="导入文档" desc="文本直接切块；PDF 与扫描件交给 MinerU">
+                <div className="field-hint">
+                  {selectedBase
+                    ? `导入到：${bases.find((b) => b.id === selectedBase)?.name ?? selectedBase}。不需要绑定到对话。`
+                    : '先在“全部知识库”里创建或选择导入目标。'}
+                </div>
                 <div className="import-row">
                   <label
                     className="dropzone"
                     htmlFor="kb-file"
+                    title={pendingPath || undefined}
+                    onClick={(e) => {
+                      if (IN_TAURI) {
+                        e.preventDefault()
+                        void pickFile()
+                      }
+                    }}
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={(e) => {
                       e.preventDefault()
                       const file = e.dataTransfer.files?.[0]
-                      if (file && !importing) setPendingFile(file)
+                      if (file && !importing) {
+                        setPendingFile(file)
+                        setPendingPath('')
+                      }
                     }}
                   >
                     <span className="dropzone-icon">
                       <Icon name="upload" size={18} />
                     </span>
                     <span className="dropzone-text">
-                      <strong>{pendingFile ? pendingFile.name : '选择或拖入文件'}</strong>
-                      <em>{pendingFile ? '已就绪，选择解析方式' : 'PDF / Markdown / 文本'}</em>
+                      <strong>{pendingName || '选择或拖入文件'}</strong>
+                      <em>{pendingName ? '已就绪，选择解析方式' : 'PDF / Markdown / 文本'}</em>
                     </span>
                     <input
                       type="file"
                       id="kb-file"
                       disabled={importing}
-                      onChange={(e) => setPendingFile(e.target.files?.[0] ?? null)}
+                      onChange={(e) => {
+                        setPendingFile(e.target.files?.[0] ?? null)
+                        setPendingPath('')
+                      }}
                     />
                   </label>
                   <div className="import-actions">
                     <button
                       className="btn"
-                      disabled={!pendingFile || importing}
-                      onClick={() => pendingFile && void addDocument(pendingFile, false)}
+                      disabled={!pendingName || !selectedBase || importing}
+                      onClick={() => void addDocument(false)}
                     >
                       <Icon name="upload" size={15} /> 文本 / Markdown
                     </button>
                     <button
                       className="btn"
-                      disabled={!pendingFile || importing}
-                      onClick={() => pendingFile && void addDocument(pendingFile, true)}
+                      disabled={!pendingName || !selectedBase || importing}
+                      onClick={() => void addDocument(true)}
                     >
                       <Icon name="spark" size={15} /> 用 MinerU 解析
                     </button>
@@ -2366,7 +2466,14 @@ export default function App() {
                 </div>
               </Section>
 
-              <Section title="检索" desc="余弦相似度前 5 条">
+              <Section
+                title="检索"
+                desc={
+                  selectedBase
+                    ? `在「${bases.find((b) => b.id === selectedBase)?.name ?? selectedBase}」中检索前 5 条`
+                    : '先选择导入目标'
+                }
+              >
                 <div className="inline-form">
                   <input
                     value={kbSearch}
@@ -2376,7 +2483,7 @@ export default function App() {
                       if (e.key === 'Enter') void runKbSearch()
                     }}
                   />
-                  <button className="btn" onClick={() => void runKbSearch()}>
+                  <button className="btn" disabled={!selectedBase} onClick={() => void runKbSearch()}>
                     <Icon name="search" size={15} /> 搜索
                   </button>
                 </div>
@@ -2785,7 +2892,9 @@ function HeaderEditor({ server, onSaved }: { server: McpServerConfig; onSaved: (
 function BaseRow({
   base,
   bound,
+  selected,
   currentModel,
+  onSelect,
   onBind,
   onDelete,
   onChanged,
@@ -2793,7 +2902,9 @@ function BaseRow({
 }: {
   base: KnowledgeBase
   bound: boolean
+  selected: boolean
   currentModel: string
+  onSelect: () => void
   onBind: () => void
   onDelete: () => Promise<void> | void
   onChanged: () => Promise<void> | void
@@ -2833,7 +2944,7 @@ function BaseRow({
   }
 
   return (
-    <div className="kb-base">
+    <div className={`kb-base${selected ? ' selected' : ''}`}>
       <div className="kb-icon">
         <Icon name="library" size={18} />
       </div>
@@ -2849,6 +2960,9 @@ function BaseRow({
         {mismatch && <em>与当前嵌入设置（{currentModel}）不一致，检索前需统一</em>}
       </div>
       <div className="kb-actions">
+        <button className={`btn small${selected ? ' primary' : ''}`} onClick={onSelect}>
+          <Icon name="upload" size={14} /> {selected ? '导入目标' : '设为导入'}
+        </button>
         <button className="btn small" disabled={bound} onClick={onBind}>
           <Icon name="link" size={14} /> {bound ? '已绑定' : '绑定到对话'}
         </button>
