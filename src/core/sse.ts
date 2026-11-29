@@ -1,15 +1,20 @@
-const decoder = new TextDecoder()
+/** Emitted when the server sends the SSE terminator `data: [DONE]`. */
+export const SSE_DONE: unique symbol = Symbol('sse-done')
 
-/** Parse SSE `data:` lines from a string into JSON values. */
-export function parseSseString(text: string): unknown[] {
+function parseData(data: string): unknown[] {
+  const trimmed = data.trim()
+  if (!trimmed || trimmed === '[DONE]') return []
+  try {
+    return [JSON.parse(trimmed)]
+  } catch {
+    // Some servers put several independent JSON lines in one event.
+  }
   const out: unknown[] = []
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim()
-    if (!line.startsWith('data:')) continue
-    const data = line.slice(5).trim()
-    if (!data || data === '[DONE]') continue
+  for (const line of trimmed.split('\n')) {
+    const value = line.trim()
+    if (!value || value === '[DONE]') continue
     try {
-      out.push(JSON.parse(data))
+      out.push(JSON.parse(value))
     } catch {
       // ignore malformed frames
     }
@@ -17,28 +22,52 @@ export function parseSseString(text: string): unknown[] {
   return out
 }
 
+/** Parse SSE `data:` frames from a string into JSON values. */
+export function parseSseString(text: string): unknown[] {
+  const out: unknown[] = []
+  for (const frame of text.split(/\r?\n\r?\n/)) {
+    const data = frame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).replace(/^ /, ''))
+      .join('\n')
+    out.push(...parseData(data))
+  }
+  return out
+}
+
 /** Async generator over SSE frames from a fetch response body. */
-export async function* sseEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<unknown> {
+export async function* sseEvents(
+  stream: ReadableStream<Uint8Array>,
+): AsyncGenerator<unknown> {
   const reader = stream.getReader()
+  // One decoder per stream: a shared decoder corrupts UTF-8 across concurrent streams.
+  const decoder = new TextDecoder()
   let buffer = ''
-  const emitLine = function* (raw: string): Generator<unknown> {
-    const line = raw.trim()
-    if (!line.startsWith('data:')) return
-    const data = line.slice(5).trim()
-    if (!data || data === '[DONE]') return
-    try {
-      yield JSON.parse(data)
-    } catch {
-      // ignore malformed frames
-    }
+  let dataLines: string[] = []
+
+  const flush = function* (): Generator<unknown> {
+    if (dataLines.length === 0) return
+    const lines = dataLines
+    dataLines = []
+    const hasDone = lines.some((line) => line.trim() === '[DONE]')
+    const payload = lines.filter((line) => line.trim() !== '[DONE]').join('\n')
+    yield* parseData(payload)
+    if (hasDone) yield SSE_DONE
   }
 
   const drain = function* (): Generator<unknown> {
     let idx: number
     while ((idx = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, idx)
+      let line = buffer.slice(0, idx)
       buffer = buffer.slice(idx + 1)
-      yield* emitLine(line)
+      if (line.endsWith('\r')) line = line.slice(0, -1)
+      if (line === '') {
+        yield* flush()
+        continue
+      }
+      if (line.startsWith(':')) continue
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
     }
   }
 
@@ -50,8 +79,13 @@ export async function* sseEvents(stream: ReadableStream<Uint8Array>): AsyncGener
       yield* drain()
     }
     buffer += decoder.decode()
-    yield* drain()
-    if (buffer.trim()) yield* emitLine(buffer)
+    if (buffer.length > 0) {
+      let line = buffer
+      buffer = ''
+      if (line.endsWith('\r')) line = line.slice(0, -1)
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
+    }
+    yield* flush()
   } finally {
     reader.releaseLock()
   }

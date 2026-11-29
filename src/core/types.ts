@@ -53,7 +53,7 @@ export interface ChatRequest {
 export type StreamEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'reasoning_delta'; text: string }
-  | { type: 'tool_call'; id: string; name: string; args: unknown }
+  | { type: 'tool_call'; id: string; name: string; args: unknown; argsError?: string }
   | { type: 'done'; finishReason?: string }
   | { type: 'error'; message: string }
 

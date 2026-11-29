@@ -19,6 +19,10 @@ describe('model metadata', () => {
       maxOutputTokens: 32768,
       supportsReasoning: true,
     })
+    expect(inferModelMeta('Qwen3-32B', 'openai-chat')).toMatchObject({
+      maxOutputTokens: 32768,
+      supportsReasoning: true,
+    })
     expect(inferModelMeta('claude-sonnet-4-20250514', 'anthropic').supportsReasoning).toBe(true)
     expect(inferModelMeta('gpt-5-mini', 'openai-responses')).toMatchObject({
       contextWindow: 400000,

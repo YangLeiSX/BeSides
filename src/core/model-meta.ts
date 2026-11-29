@@ -22,7 +22,7 @@ const CATALOG: CatalogEntry[] = [
   { test: /(^|[/:])o[134](-|$)/i, contextWindow: 200000, maxOutputTokens: 100000, supportsReasoning: true },
   { test: /gpt-4\.1/i, contextWindow: 1047576, maxOutputTokens: 32768, supportsReasoning: false },
   { test: /gpt-4o/i, contextWindow: 128000, maxOutputTokens: 16384, supportsReasoning: false },
-  { test: /qwen3\.8|qwen3\.5|qwen3(?![-.\d])/i, contextWindow: 131072, maxOutputTokens: 32768, supportsReasoning: true },
+  { test: /qwen3/i, contextWindow: 131072, maxOutputTokens: 32768, supportsReasoning: true },
   { test: /qwen/i, contextWindow: 131072, maxOutputTokens: 8192, supportsReasoning: false },
   { test: /deepseek-reasoner|deepseek-r1/i, contextWindow: 131072, maxOutputTokens: 65536, supportsReasoning: true },
   { test: /deepseek/i, contextWindow: 131072, maxOutputTokens: 8192, supportsReasoning: false },

@@ -16,7 +16,9 @@ function chunksStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
 
 async function collect(stream: ReadableStream<Uint8Array>): Promise<unknown[]> {
   const out: unknown[] = []
-  for await (const ev of sseEvents(stream)) out.push(ev)
+  for await (const ev of sseEvents(stream)) {
+    if (typeof ev === 'object' && ev !== null) out.push(ev)
+  }
   return out
 }
 
@@ -46,6 +48,11 @@ describe('sseEvents streaming edge cases', () => {
   it('ignores blank lines, empty data lines and non-data fields between frames', async () => {
     const stream = chunksStream([enc('\n\ndata:\n\nevent: ping\ndata: {"ok":true}\n\n')])
     expect(await collect(stream)).toEqual([{ ok: true }])
+  })
+
+  it('joins multi-line data fields into one JSON value', async () => {
+    const stream = chunksStream([enc('data: {"a":\ndata: 1}\n\n')])
+    expect(await collect(stream)).toEqual([{ a: 1 }])
   })
 
   it('releases the reader lock after the stream is consumed', async () => {

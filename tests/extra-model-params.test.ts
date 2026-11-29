@@ -88,4 +88,24 @@ describe('model parameters in request bodies', () => {
     expect(body.reasoning_effort).toBeUndefined()
     expect(body.max_tokens).toBe(1000)
   })
+
+  it('never sends the illegal reasoning_effort "off" to OpenAI-compatible APIs', async () => {
+    const body = await bodyOf(
+      openAIChatAdapter,
+      { model: 'gpt-4o', messages, maxTokens: 1000, reasoningEffort: 'off' },
+      'openai-chat',
+    )
+    expect(body.reasoning_effort).toBeUndefined()
+    expect(body.enable_thinking).toBeUndefined()
+  })
+
+  it('turns Qwen thinking off explicitly', async () => {
+    const body = await bodyOf(
+      openAIChatAdapter,
+      { model: 'Qwen3-32B', messages, maxTokens: 1000, reasoningEffort: 'off' },
+      'openai-chat',
+    )
+    expect(body.enable_thinking).toBe(false)
+    expect(body.thinking_budget).toBeUndefined()
+  })
 })

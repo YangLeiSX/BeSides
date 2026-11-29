@@ -94,7 +94,7 @@ describe('anthropic adapter multiple tool calls', () => {
     ])
   })
 
-  it('a truncated stream emits only a synthetic done (in-flight tool calls are lost)', async () => {
+  it('reports a truncated stream instead of silently dropping in-flight tool calls', async () => {
     fetchMock.mockResolvedValue(
       sseResponse([
         { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } },
@@ -108,7 +108,7 @@ describe('anthropic adapter multiple tool calls', () => {
     )
     expect(await collect()).toEqual([
       { type: 'text_delta', text: 'partial' },
-      { type: 'done', finishReason: 'stop' },
+      { type: 'error', message: 'stream ended before message_stop' },
     ])
   })
 

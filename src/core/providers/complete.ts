@@ -20,11 +20,17 @@ export async function complete(
     headers.Authorization = `Bearer ${cfg.apiKey}`
   }
 
+  const isOpenAIReasoning = /gpt-5|(^|[/:])o[134](-|$)/i.test(model)
   const body = isAnthropic
     ? { model, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] }
     : isResponses
       ? { model, input: prompt, max_output_tokens: maxTokens, stream: false }
-      : { model, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }], stream: false }
+      : {
+          model,
+          ...(isOpenAIReasoning ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
+          messages: [{ role: 'user', content: prompt }],
+          stream: false,
+        }
 
   const res = await fetchFn(url, { method: 'POST', headers, body: JSON.stringify(body) })
   if (!res.ok) throw new Error(`complete HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)

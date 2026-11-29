@@ -1,6 +1,7 @@
 import { getFetch, joinUrl } from '../http'
-import { sseEvents } from '../sse'
+import { SSE_DONE, sseEvents } from '../sse'
 import type { ChatRequest, Message } from '../types'
+import { parseToolArgs } from './tool-args'
 import type { ProviderAdapter, ProviderConfig } from './types'
 
 function convertMessages(messages: Message[]): unknown[] {
@@ -53,14 +54,16 @@ export const openAIChatAdapter: ProviderAdapter = {
       req.reasoningEffort && req.reasoningEffort !== 'default' ? req.reasoningEffort : undefined
     const isOpenAIReasoning = /gpt-5|(^|[/:])o[134](-|$)/i.test(req.model)
     const isQwen = /qwen/i.test(req.model)
-    const effortFields = effort
-      ? isQwen
-        ? {
-            enable_thinking: effort !== 'off',
-            ...(effort === 'off' ? {} : { thinking_budget: EFFORT_BUDGET[effort] }),
-          }
-        : { reasoning_effort: effort }
-      : {}
+    const effortFields =
+      effort === 'off'
+        ? isQwen
+          ? { enable_thinking: false }
+          : {}
+        : effort
+          ? isQwen
+            ? { enable_thinking: true, thinking_budget: EFFORT_BUDGET[effort] }
+            : { reasoning_effort: effort }
+          : {}
     const body = {
       model: req.model,
       messages: convertMessages(req.messages),
@@ -110,10 +113,24 @@ export const openAIChatAdapter: ProviderAdapter = {
 
     const calls = new Map<number, { id: string; name: string; args: string }>()
     let finish: string | undefined
+    let sawDone = false
+    let failed = false
     try {
       for await (const ev of sseEvents(res.body)) {
-        const choice = (ev as { choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: string }> })
-          .choices?.[0]
+        if (ev === SSE_DONE) {
+          sawDone = true
+          continue
+        }
+        const payload = ev as {
+          choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: string }>
+          error?: { message?: string } | null
+        }
+        if (payload.error && typeof payload.error === 'object') {
+          failed = true
+          yield { type: 'error', message: payload.error.message ?? 'provider stream error' }
+          continue
+        }
+        const choice = payload.choices?.[0]
         const delta = choice?.delta as
           | {
               content?: unknown
@@ -149,14 +166,14 @@ export const openAIChatAdapter: ProviderAdapter = {
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }
+    if (failed) return
+    if (!sawDone && finish === undefined && calls.size === 0) {
+      yield { type: 'error', message: 'stream ended before finish_reason' }
+      return
+    }
     for (const c of calls.values()) {
-      let args: unknown = {}
-      try {
-        args = c.args ? JSON.parse(c.args) : {}
-      } catch {
-        args = {}
-      }
-      yield { type: 'tool_call', id: c.id, name: c.name, args }
+      const { args, error } = parseToolArgs(c.args)
+      yield { type: 'tool_call', id: c.id, name: c.name, args, ...(error ? { argsError: error } : {}) }
     }
     yield { type: 'done', finishReason: finish }
   },

@@ -111,7 +111,7 @@ describe('openai-responses adapter event sequence', () => {
     ])
   })
 
-  it('falls back to {} for malformed argument JSON and emits one synthetic done when no completed event', async () => {
+  it('falls back to {} for malformed argument JSON and reports a truncated stream', async () => {
     fetchMock.mockResolvedValue(
       sseResponse([
         {
@@ -122,10 +122,35 @@ describe('openai-responses adapter event sequence', () => {
         { type: 'response.function_call_arguments.done', item_id: 'fc3', name: 'bad' },
       ]),
     )
-    expect(await collect()).toEqual([
-      { type: 'tool_call', id: 'fc3', name: 'bad', args: {} },
-      { type: 'done', finishReason: 'stop' },
-    ])
+    const out = await collect()
+    expect(out[0]).toMatchObject({ type: 'tool_call', id: 'fc3', name: 'bad', args: {} })
+    expect((out[0] as { argsError?: string }).argsError).toMatch(/invalid tool arguments JSON/)
+    expect(out[1]).toEqual({ type: 'error', message: 'stream ended before response.completed' })
+  })
+
+  it('prefers the authoritative arguments payload from function_call_arguments.done', async () => {
+    fetchMock.mockResolvedValue(
+      sseResponse([
+        {
+          type: 'response.output_item.added',
+          item: { type: 'function_call', call_id: 'fc4', name: 'search', arguments: '' },
+        },
+        { type: 'response.function_call_arguments.delta', item_id: 'fc4', delta: '{"q":"old"}' },
+        {
+          type: 'response.function_call_arguments.done',
+          item_id: 'fc4',
+          name: 'search',
+          arguments: '{"q":"new"}',
+        },
+        { type: 'response.completed' },
+      ]),
+    )
+    expect(await collect()).toContainEqual({
+      type: 'tool_call',
+      id: 'fc4',
+      name: 'search',
+      args: { q: 'new' },
+    })
   })
 
   it('converts assistant tool_call and tool_result parts into Responses input items', async () => {

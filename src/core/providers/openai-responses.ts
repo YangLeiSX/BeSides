@@ -1,6 +1,7 @@
 import { getFetch, joinUrl } from '../http'
-import { sseEvents } from '../sse'
+import { SSE_DONE, sseEvents } from '../sse'
 import type { ChatRequest, Message } from '../types'
+import { parseToolArgs } from './tool-args'
 import type { ProviderAdapter, ProviderConfig } from './types'
 
 function convertMessages(messages: Message[]): unknown[] {
@@ -43,12 +44,8 @@ interface PendingCall {
   args: string
 }
 
-function parseArgs(raw: string): unknown {
-  try {
-    return raw ? JSON.parse(raw) : {}
-  } catch {
-    return {}
-  }
+function parseArgs(raw: string): { args: unknown; error?: string } {
+  return parseToolArgs(raw)
 }
 
 const EFFORT_LABEL: Record<'low' | 'medium' | 'high' | 'off', string> = {
@@ -107,17 +104,20 @@ export const openAIResponsesAdapter: ProviderAdapter = {
       const call = calls.get(itemId)
       if (!call) return
       const raw = authoritativeArgs ?? call.args
+      const { args, error } = parseArgs(raw)
       yield {
         type: 'tool_call' as const,
         id: call.callId,
         name: nameOverride || call.name,
-        args: parseArgs(raw),
+        args,
+        ...(error ? { argsError: error } : {}),
       }
       calls.delete(itemId)
     }
 
     try {
       for await (const ev of sseEvents(res.body)) {
+        if (ev === SSE_DONE) continue
         const e = ev as {
           type?: string
           delta?: string
@@ -125,9 +125,13 @@ export const openAIResponsesAdapter: ProviderAdapter = {
           item_id?: string
           name?: string
           arguments?: string
-          response?: { status?: string; error?: { message?: string } }
+          error?: { message?: string } | null
+          response?: { status?: string; error?: { message?: string } | null }
         }
-        if (e.type === 'response.output_text.delta' && typeof e.delta === 'string') {
+        if (e.type === 'error') {
+          failed = true
+          yield { type: 'error', message: e.error?.message ?? 'responses stream error' }
+        } else if (e.type === 'response.output_text.delta' && typeof e.delta === 'string') {
           yield { type: 'text_delta', text: e.delta }
         } else if (
           (e.type === 'response.reasoning_summary_text.delta' ||
@@ -148,11 +152,11 @@ export const openAIResponsesAdapter: ProviderAdapter = {
           call.args += e.delta ?? ''
           calls.set(itemId, call)
         } else if (e.type === 'response.function_call_arguments.done') {
-          yield* emitCall(String(e.item_id ?? ''), undefined, e.name)
+          yield* emitCall(String(e.item_id ?? ''), e.arguments, e.name)
         } else if (e.type === 'response.output_item.done' && e.item?.type === 'function_call') {
           yield* emitCall(
             String(e.item_id ?? e.item.id ?? e.item.call_id ?? ''),
-            String(e.item.arguments ?? ''),
+            typeof e.item.arguments === 'string' ? e.item.arguments : undefined,
             String(e.item.name ?? ''),
           )
         } else if (e.type === 'response.failed' || e.type === 'response.incomplete') {
@@ -160,6 +164,15 @@ export const openAIResponsesAdapter: ProviderAdapter = {
           const message = e.response?.error?.message ?? `generation ${e.type}`
           yield { type: 'error', message }
         } else if (e.type === 'response.completed') {
+          const status = e.response?.status
+          if (status && status !== 'completed') {
+            failed = true
+            yield {
+              type: 'error',
+              message: e.response?.error?.message ?? `generation ${status}`,
+            }
+            continue
+          }
           emittedDone = true
           yield { type: 'done', finishReason: 'stop' }
         }
@@ -169,6 +182,8 @@ export const openAIResponsesAdapter: ProviderAdapter = {
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }
-    if (!emittedDone && !failed) yield { type: 'done', finishReason: 'stop' }
+    if (!emittedDone && !failed) {
+      yield { type: 'error', message: 'stream ended before response.completed' }
+    }
   },
 }
