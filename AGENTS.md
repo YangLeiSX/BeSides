@@ -22,12 +22,13 @@ src/                    React UI + TypeScript core
     memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration
     model-meta.ts      local model catalog + /models metadata detection
     title.ts           background conversation title generation
+    history.ts         hybrid conversation search: RRF merge + embedding backfill
     providers/complete.ts  non-streaming completion for background jobs
     ipc.ts              typed wrappers over Tauri invoke (+ browser dev shim)
 src-tauri/
   src/mcp.rs            MCP client: Streamable HTTP + STDIO, JSON-RPC, tool registry
   src/mineru.rs         native Gradio upload + convert, document -> Markdown
-  src/store.rs          SQLite: conversations, servers, KB, memories
+  src/store.rs          SQLite: conversations (states), FTS5 search index, vectors, servers, KB, memories
   src/lib.rs            command handlers + app bootstrap
   capabilities/         Tauri ACL (http scope is required or every fetch is denied)
 tests/                  vitest unit tests; live-*.test.ts are gated by BESIDES_LIVE=1
@@ -78,8 +79,8 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - TS live (`BESIDES_LIVE=1`): real streaming chat, real function-call round trip, real bge-m3 1024-dim embeddings, real memory extraction.
 - Rust unit: SSE/JSON-RPC parsing, SQLite round-trip, KB cosine search.
 - Rust live (`--ignored`): Gradio HTTP `tools/list` and uvx STDIO `tools/list` (proves no notification deadlock).
-- App self-test: send + SQLite save, KB create/embed/add/search/delete, MCP register/list/upload.
-- Visual: `npm run ui:check` seeds a demo transcript and screenshots chat/settings/MCP/KB/memory in dark, light, 760px and 420px. Screenshots land in `%TEMP%\besides-ui-shots`.
+- App self-test: send + SQLite save, KB create/embed/add/search/delete, MCP register/list/upload, history save → keyword + semantic search → archive/trash/restore/purge.
+- Visual: `npm run ui:check` seeds a demo transcript and screenshots chat/history/settings/MCP/KB/memory in dark, light, 760px and 420px. Screenshots land in `%TEMP%\besides-ui-shots`.
 - Known server-side blocker: MinerU `convert_handler` over Gradio MCP returns `pop index out of range` on this deployment; the native Gradio call works. See `progress.md`.
 
 ## UI direction
@@ -103,6 +104,11 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Large files are picked with the Tauri dialog and read natively (`read_text_file` / `mineru_convert`); do not push file bytes through base64 IPC when a local path exists.
 - Never call blocking `reqwest` inside an `async` command directly: it creates and drops its own Tokio runtime and panics. Wrap the blocking body in `tauri::async_runtime::spawn_blocking`; managed state that must move into the closure is `Arc<...>`.
 - A knowledge base's embedding model is fixed at creation. Changing it clears every chunk (old vectors are invalid); never silently mix models.
+- Conversations have three states: 最近 / 已归档 / 回收站, driven by `archived_at` and `deleted_at`. Sidebar delete is soft (`trash`), never a hard delete; only `conversations_purge` removes rows, and it must also remove `conv_search` and `conv_chunks`. Trash auto-purges after `TRASH_RETENTION_DAYS` (30) on startup and when the trash tab opens.
+- History search is hybrid: FTS5 keyword index (`conv_search`, trigram tokenizer, rebuilt per conversation inside `save_conversation`) plus message-level vectors in `conv_chunks`. Do not put conversation history into `kb_bases`; it would pollute the KB UI and model-switch rules. Merge both result lists with the RRF helper in `src/core/history.ts`.
+- `conv_chunks` rows are keyed by `(conv_id, msg_id, chunk_index)` and store the text hash plus embedding model. `put_embeddings` must drop writes whose hash no longer matches, so an embedding that finishes after an edit cannot resurrect old text.
+- The semantic index is best-effort background work: `indexHistory()` runs after each turn and at boot, and keyword search must keep working when the embedding endpoint is down or unconfigured.
+- History results jump to the exact message: `MessageRow` carries `data-msg-id`, and `openConversation(id, msgId)` scrolls and highlights it. Keep that contract when changing message rendering.
 - Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
 - KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.
 - Chat abort is a first-class path: adapters must return silently on `signal.aborted`, and `runChat` finalizes the partial assistant message. Do not turn aborts into error banners.

@@ -79,8 +79,70 @@ await context.addInitScript(() => {
     },
   ]
   const db = {
-    conversations: [{ id: 'demo', title: '设计评审记录', createdAt: now - 600000, updatedAt: now - 500000 }],
-    conversationJson: { demo: JSON.stringify(messages) },
+    conversations: [
+      { id: 'demo', title: '设计评审记录', createdAt: now - 600000, updatedAt: now - 500000 },
+      {
+        id: 'arch-1',
+        title: '上线前的部署清单',
+        createdAt: now - 86_400_000 * 4,
+        updatedAt: now - 86_400_000 * 3,
+        archivedAt: now - 86_400_000 * 2,
+      },
+      {
+        id: 'arch-2',
+        title: '数据库迁移复盘',
+        createdAt: now - 86_400_000 * 6,
+        updatedAt: now - 86_400_000 * 5,
+        archivedAt: now - 86_400_000 * 4,
+      },
+      {
+        id: 'trash-1',
+        title: '临时调试对话',
+        createdAt: now - 86_400_000 * 2,
+        updatedAt: now - 86_400_000,
+        deletedAt: now - 86_400_000,
+      },
+    ],
+    conversationJson: {
+      demo: JSON.stringify(messages),
+      'arch-1': JSON.stringify([
+        {
+          id: 'd1',
+          role: 'user',
+          parts: [{ type: 'text', text: '部署前要检查哪些环境变量？' }],
+          createdAt: now - 86_400_000 * 4,
+        },
+        {
+          id: 'd2',
+          role: 'assistant',
+          parts: [
+            {
+              type: 'text',
+              text:
+                '先确认 `.env` 里的网关地址和密钥，再检查模型 ID 与上下文窗口。\n\n' +
+                '1. 部署脚本使用 release 构建\n2. 知识库嵌入模型保持一致\n3. 回收站保留 30 天',
+            },
+          ],
+          createdAt: now - 86_400_000 * 3,
+        },
+      ]),
+      'arch-2': JSON.stringify([
+        {
+          id: 'm1',
+          role: 'user',
+          parts: [{ type: 'text', text: '迁移后向量索引需要重建吗？' }],
+          createdAt: now - 86_400_000 * 6,
+        },
+      ]),
+      'trash-1': JSON.stringify([
+        {
+          id: 'x1',
+          role: 'user',
+          parts: [{ type: 'text', text: '这条对话准备删掉了' }],
+          createdAt: now - 86_400_000 * 2,
+        },
+      ]),
+    },
     servers: [
       {
         id: 'mineru-gradio',
@@ -174,6 +236,19 @@ await context.addInitScript(() => {
 })
 
 const page = await context.newPage()
+// The demo provider points at an unreachable port on purpose; answer embedding
+// calls locally so the visual check stays free of console noise.
+await page.route('**/embeddings', async (route) => {
+  const payload = route.request().postDataJSON() ?? {}
+  const input = Array.isArray(payload.input) ? payload.input : [String(payload.input ?? '')]
+  await route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })),
+    }),
+  })
+})
 const errors = []
 page.on('console', (m) => {
   if (m.type() === 'error') errors.push(m.text())
@@ -204,7 +279,7 @@ await page.waitForTimeout(200)
 await shot('01d-assistant-actions-dark')
 
 const nav = page.locator('.nav-item')
-await nav.nth(1).click()
+await nav.nth(2).click()
 await page.waitForTimeout(300)
 await shot('02-settings-dark')
 await page.setViewportSize({ width: 1280, height: 1400 })
@@ -212,18 +287,32 @@ await page.waitForTimeout(300)
 await shot('02b-settings-tall-dark')
 await page.setViewportSize({ width: 1280, height: 820 })
 await page.waitForTimeout(200)
-await nav.nth(2).click()
+await nav.nth(3).click()
 await page.waitForTimeout(300)
 await shot('03-mcp-dark')
 await page.locator('.server-details summary').first().click()
 await page.waitForTimeout(300)
 await shot('03b-mcp-headers-dark')
-await nav.nth(3).click()
-await page.waitForTimeout(300)
-await shot('04-kb-dark')
 await nav.nth(4).click()
 await page.waitForTimeout(300)
+await shot('04-kb-dark')
+await nav.nth(5).click()
+await page.waitForTimeout(300)
 await shot('05-memory-dark')
+
+await nav.nth(1).click()
+await page.waitForTimeout(350)
+await page.locator('.history-search input').fill('部署')
+await page.waitForTimeout(600)
+await shot('05b-history-search-dark')
+await page.locator('.tab').nth(1).click()
+await page.waitForTimeout(300)
+await page.locator('.manage-row input').first().check()
+await page.waitForTimeout(200)
+await shot('05c-archive-dark')
+await page.locator('.tab').nth(2).click()
+await page.waitForTimeout(300)
+await shot('05d-trash-dark')
 
 await page.evaluate(() => localStorage.setItem('besides.theme.v1', 'light'))
 await page.reload({ waitUntil: 'networkidle' })
@@ -231,9 +320,14 @@ await page.waitForTimeout(700)
 await page.locator('.conv-item').first().click()
 await page.waitForTimeout(500)
 await shot('06-chat-light')
-await page.locator('.nav-item').nth(1).click()
+await page.locator('.nav-item').nth(2).click()
 await page.waitForTimeout(300)
 await shot('07-settings-light')
+await page.locator('.nav-item').nth(1).click()
+await page.waitForTimeout(300)
+await page.locator('.history-search input').fill('部署')
+await page.waitForTimeout(600)
+await shot('07b-history-light')
 
 await page.locator('.nav-item').nth(0).click()
 await page.setViewportSize({ width: 760, height: 800 })
@@ -242,6 +336,11 @@ await shot('08-narrow-light')
 await page.setViewportSize({ width: 420, height: 800 })
 await page.waitForTimeout(400)
 await shot('09-phone-light')
+await page.locator('.nav-item').nth(1).click()
+await page.waitForTimeout(300)
+await page.locator('.history-search input').fill('部署')
+await page.waitForTimeout(600)
+await shot('10-phone-history-light')
 
 console.log(`shots: ${out}`)
 console.log('errors:', errors.length ? JSON.stringify(errors.slice(0, 10), null, 2) : 'none')

@@ -21,6 +21,13 @@ import {
   type McpToolInfo,
 } from './core/ipc'
 import { formatHeaderLines, parseHeaderLines } from './core/mcp-headers'
+import {
+  groupHistoryHits,
+  highlightParts,
+  indexHistory,
+  mergeHistoryHits,
+  type MergedHistoryHit,
+} from './core/history'
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
 import { buildMemoryXml, MEMORY_TYPES, type MemoryEntry, type MemoryType } from './core/memory'
 import { runMemoryPipeline } from './core/memory-pipeline'
@@ -30,7 +37,8 @@ import { detectModelMeta, inferModelMeta } from './core/model-meta'
 import { getFetch, joinUrl } from './core/http'
 import type { ChatRequest, Message, ReasoningEffort, StreamEvent, ToolSchema } from './core/types'
 
-type Page = 'chat' | 'settings' | 'mcp' | 'kb' | 'memory'
+type Page = 'chat' | 'history' | 'settings' | 'mcp' | 'kb' | 'memory'
+type HistoryTab = 'search' | 'archived' | 'trash'
 type ThemeMode = 'system' | 'light' | 'dark'
 
 interface ModelSetting {
@@ -83,6 +91,7 @@ const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in windo
 
 const NAV: Array<{ id: Page; label: string; icon: IconName }> = [
   { id: 'chat', label: '聊天', icon: 'chat' },
+  { id: 'history', label: '历史与归档', icon: 'search' },
   { id: 'settings', label: '设置', icon: 'settings' },
   { id: 'mcp', label: 'MCP 服务', icon: 'plug' },
   { id: 'kb', label: '知识库', icon: 'library' },
@@ -237,6 +246,20 @@ function formatTime(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+function formatDate(ts: number): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate(),
+  ).padStart(2, '0')} ${formatTime(ts)}`
+}
+
+/** Days left before the 30-day trash retention window expires. */
+function trashDaysLeft(deletedAt: number): number {
+  const expires = deletedAt + 30 * 86_400_000
+  return Math.max(0, Math.ceil((expires - Date.now()) / 86_400_000))
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = ''
   const chunk = 0x8000
@@ -287,6 +310,7 @@ type IconName =
   | 'stop'
   | 'edit'
   | 'branch'
+  | 'archive'
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   const common = {
@@ -464,6 +488,13 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
           <path d="M6 7v10M6 13a5 5 0 0 0 5-5h5" />
         </svg>
       )
+    case 'archive':
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="4" rx="1" />
+          <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4" />
+        </svg>
+      )
   }
 }
 
@@ -591,6 +622,17 @@ export default function App() {
     () => (localStorage.getItem(THEME_KEY) as ThemeMode | null) ?? 'system',
   )
   const [conversations, setConversations] = useState<Conversation[]>([])
+  const [archivedConversations, setArchivedConversations] = useState<Conversation[]>([])
+  const [trashedConversations, setTrashedConversations] = useState<Conversation[]>([])
+  const [historyTab, setHistoryTab] = useState<HistoryTab>('search')
+  const [historyQuery, setHistoryQuery] = useState('')
+  const [historyHits, setHistoryHits] = useState<MergedHistoryHit[]>([])
+  const [historySearching, setHistorySearching] = useState(false)
+  const [historySelection, setHistorySelection] = useState<Set<string>>(new Set())
+  const [historyConfirm, setHistoryConfirm] = useState<'' | 'purge' | 'empty'>('')
+  const [indexStats, setIndexStats] = useState<{ messages: number; indexed: number } | null>(null)
+  const [indexing, setIndexing] = useState(false)
+  const [focusMessageId, setFocusMessageId] = useState('')
   const [activeId, setActiveId] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
@@ -629,6 +671,7 @@ export default function App() {
   const autoLogged = useRef(false)
   const kbRan = useRef(false)
   const mcpRan = useRef(false)
+  const historyRan = useRef(false)
   /** Increments whenever the visible conversation changes; stale runs stop publishing. */
   const viewTokenRef = useRef(0)
   /** Ignores results from conversation loads that were superseded by another click. */
@@ -637,6 +680,8 @@ export default function App() {
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const historyInputRef = useRef<HTMLInputElement>(null)
+  const indexBooted = useRef(false)
   const activeSelection = findModelSelection(settings, settings.activeModelId)
   const activeProvider = activeSelection?.provider
   const activeModel = activeSelection?.model
@@ -692,29 +737,158 @@ export default function App() {
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`
   }, [input])
 
+  const reloadConversations = useCallback(async () => {
+    const [activeRows, archivedRows, trashedRows] = await Promise.all([
+      api.listConversations('active'),
+      api.listConversations('archived'),
+      api.listConversations('trash'),
+    ])
+    setConversations(activeRows)
+    setArchivedConversations(archivedRows)
+    setTrashedConversations(trashedRows)
+  }, [])
+
   const refreshAll = useCallback(async () => {
     try {
-      const [cs, tr, ms, bs, ss] = await Promise.all([
-        api.listConversations(),
-        api.listTools(),
-        api.listMemories(),
-        api.listBases(),
-        api.listServers(),
-      ])
-      setConversations(cs)
-      setTools(tr.tools)
-      setToolErrors(tr.errors)
-      setMemories(ms)
-      setBases(bs)
-      setServers(ss)
+      const [activeRows, archivedRows, trashedRows, toolRes, memRows, baseRows, serverRows] =
+        await Promise.all([
+          api.listConversations('active'),
+          api.listConversations('archived'),
+          api.listConversations('trash'),
+          api.listTools(),
+          api.listMemories(),
+          api.listBases(),
+          api.listServers(),
+        ])
+      setConversations(activeRows)
+      setArchivedConversations(archivedRows)
+      setTrashedConversations(trashedRows)
+      setTools(toolRes.tools)
+      setToolErrors(toolRes.errors)
+      setMemories(memRows)
+      setBases(baseRows)
+      setServers(serverRows)
     } catch (e) {
       setError(String(e))
     }
   }, [])
 
+  const runIndexing = useCallback(
+    async (silent = true) => {
+      const model = settings.embedding.model.trim()
+      if (!model || !settings.embedding.baseUrl.trim()) return
+      if (indexing) return
+      setIndexing(true)
+      try {
+        const result = await indexHistory(settings.embedding, 40)
+        setIndexStats(await api.historyIndexStats(model))
+        if (!silent && result.processed > 0) {
+          setNotice(`已建立 ${result.processed} 条历史消息的语义索引`)
+        }
+      } catch (e) {
+        if (!silent) setNotice(`语义索引暂不可用：${String(e)}`)
+      } finally {
+        setIndexing(false)
+      }
+    },
+    [settings.embedding, indexing],
+  )
+
   useEffect(() => {
     void refreshAll()
   }, [refreshAll])
+
+  // Backfill the semantic index once per launch; keyword search works without it.
+  useEffect(() => {
+    const model = settings.embedding.model.trim()
+    if (!model || !settings.embedding.baseUrl.trim() || indexBooted.current) return
+    indexBooted.current = true
+    void (async () => {
+      try {
+        setIndexStats(await api.historyIndexStats(model))
+      } catch {
+        // stats are cosmetic
+      }
+      void runIndexing(true)
+    })()
+  }, [settings.embedding, runIndexing])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setPage('history')
+        setHistoryTab('search')
+        window.setTimeout(() => historyInputRef.current?.focus(), 40)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  // Scroll to the message a history result points at.
+  useEffect(() => {
+    if (!focusMessageId) return
+    const target = messagesRef.current?.querySelector(
+      `[data-msg-id="${focusMessageId.replace(/"/g, '\\"')}"]`,
+    )
+    target?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    const timer = window.setTimeout(() => setFocusMessageId(''), 2400)
+    return () => window.clearTimeout(timer)
+  }, [messages, focusMessageId, page])
+
+  // Selections belong to one tab; switching tabs must not carry them over.
+  useEffect(() => {
+    setHistorySelection(new Set())
+    setHistoryConfirm('')
+    if (historyTab !== 'trash') return
+    // Trash has a retention window; sweep expired rows when the user looks at it.
+    void (async () => {
+      try {
+        const removed = await api.purgeExpiredConversations(30)
+        if (removed > 0) await reloadConversations()
+      } catch {
+        // cleanup is best-effort
+      }
+    })()
+  }, [historyTab, reloadConversations])
+
+  // Hybrid search: keyword hits render immediately, vectors join when available.
+  useEffect(() => {
+    if (page !== 'history' || historyTab !== 'search') return
+    const query = historyQuery.trim()
+    if (!query) {
+      setHistoryHits([])
+      setHistorySearching(false)
+      return
+    }
+    let cancelled = false
+    setHistorySearching(true)
+    const timer = window.setTimeout(async () => {
+      try {
+        const keyword = await api.searchHistoryFts(query, 60)
+        let semantic: typeof keyword = []
+        const model = settings.embedding.model.trim()
+        if (model && settings.embedding.baseUrl.trim()) {
+          try {
+            const [vector] = await embedTexts([query], settings.embedding)
+            semantic = await api.searchHistoryVectors(model, vector, 60)
+          } catch {
+            // Keyword results still stand when the embedding endpoint is offline.
+          }
+        }
+        if (!cancelled) setHistoryHits(mergeHistoryHits(keyword, semantic, 60))
+      } catch (e) {
+        if (!cancelled) setError(String(e))
+      } finally {
+        if (!cancelled) setHistorySearching(false)
+      }
+    }, 220)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [historyQuery, historyTab, page, settings.embedding])
 
   useEffect(() => {
     if (pendingBaseRef.current !== null) {
@@ -734,7 +908,7 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [importing, importStarted])
 
-  const openConversation = async (id: string) => {
+  const openConversation = async (id: string, focusMsgId = '') => {
     const token = ++loadTokenRef.current
     setLoadingConversation(true)
     setError('')
@@ -747,6 +921,7 @@ export default function App() {
       viewTokenRef.current += 1
       setActiveId(id)
       setMessages(parsed)
+      setFocusMessageId(focusMsgId)
     } catch (e) {
       if (token === loadTokenRef.current) setError(`会话读取失败: ${String(e)}`)
     } finally {
@@ -766,16 +941,50 @@ export default function App() {
     inputRef.current?.focus()
   }
 
-  const deleteConversation = async (id: string) => {
-    await api.deleteConversation(id)
-    if (id === activeId) {
-      loadTokenRef.current += 1
-      viewTokenRef.current += 1
-      setLoadingConversation(false)
-      setActiveId('')
-      setMessages([])
-    }
-    setConversations(await api.listConversations())
+  const resetActiveConversation = () => {
+    loadTokenRef.current += 1
+    viewTokenRef.current += 1
+    setLoadingConversation(false)
+    setActiveId('')
+    setMessages([])
+  }
+
+  /** Deletion is soft: the conversation waits in 回收站 for 30 days. */
+  const trashConversation = async (id: string) => {
+    await api.setConversationState([id], 'trash')
+    if (id === activeId) resetActiveConversation()
+    await reloadConversations()
+  }
+
+  const archiveConversation = async (id: string) => {
+    await api.setConversationState([id], 'archive')
+    await reloadConversations()
+    setNotice('已归档，可在「历史与归档」中找回')
+  }
+
+  const applyHistoryAction = async (
+    action: 'archive' | 'unarchive' | 'trash' | 'restore' | 'purge',
+    ids: string[],
+  ) => {
+    if (ids.length === 0) return
+    if (action === 'purge') await api.purgeConversations(ids)
+    else await api.setConversationState(ids, action)
+    setHistorySelection(new Set())
+    setHistoryConfirm('')
+    if (action === 'trash' && ids.includes(activeId)) resetActiveConversation()
+    if (action === 'purge' && ids.includes(activeId)) resetActiveConversation()
+    await reloadConversations()
+    setNotice(
+      action === 'purge'
+        ? `已彻底删除 ${ids.length} 个对话`
+        : action === 'trash'
+          ? `已移入回收站 ${ids.length} 个对话`
+          : action === 'restore'
+            ? `已恢复 ${ids.length} 个对话到最近列表`
+            : action === 'archive'
+              ? `已归档 ${ids.length} 个对话`
+              : `已放回最近对话 ${ids.length} 个`,
+    )
   }
 
   const abortRef = useRef<AbortController | null>(null)
@@ -800,7 +1009,7 @@ export default function App() {
       const title = await generateTitle(messageText(users[0]), assistantText, cfg, model)
       if (!title) return
       await api.renameConversation(targetId, title.slice(0, 30))
-      setConversations(await api.listConversations())
+      await reloadConversations()
     } catch {
       // A title is best-effort; never surface its failure.
     }
@@ -1137,7 +1346,8 @@ export default function App() {
       const title = (lastUser ? messageText(lastUser) : '').slice(0, 30) || '新对话'
       try {
         await api.saveConversation(targetId, title, JSON.stringify(convo))
-        setConversations(await api.listConversations())
+        await reloadConversations()
+        void runIndexing(true)
       } catch (e) {
         setError(`会话保存失败: ${String(e)}`)
       }
@@ -1209,7 +1419,7 @@ export default function App() {
     setLoadingConversation(false)
     setActiveId(newId)
     setMessages(slice)
-    setConversations(await api.listConversations())
+    await reloadConversations()
     setPage('chat')
     setNotice('已创建分支对话')
   }
@@ -1549,6 +1759,84 @@ export default function App() {
     })()
   }, [settings.embedding])
 
+  // Dev-only history probe: keyword + semantic search, archive, trash, restore, purge.
+  useEffect(() => {
+    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
+    if (!settings.embedding.baseUrl || !settings.embedding.model || historyRan.current) return
+    historyRan.current = true
+    void (async () => {
+      const lines: string[] = []
+      const id = `selftest-history-${Date.now()}`
+      try {
+        // Remove leftovers from an interrupted self-test run.
+        for (const view of ['active', 'archived', 'trash'] as const) {
+          for (const conv of await api.listConversations(view)) {
+            if (conv.title === '自测历史检索' || conv.id.startsWith('selftest-history-')) {
+              await api.purgeConversations([conv.id]).catch(() => undefined)
+            }
+          }
+        }
+        const convo = [
+          {
+            id: 'hu1',
+            role: 'user',
+            parts: [{ type: 'text', text: '自测历史标记：导航栏宽度是 268px。' }],
+            createdAt: Date.now(),
+          },
+          {
+            id: 'ha1',
+            role: 'assistant',
+            parts: [{ type: 'text', text: '收到，这个标记只用于历史检索自测。' }],
+            createdAt: Date.now(),
+          },
+        ]
+        await api.saveConversation(id, '自测历史检索', JSON.stringify(convo))
+        const activeRows = await api.listConversations('active')
+        lines.push(`saved=${activeRows.find((c) => c.id === id)?.messageCount ?? 'missing'}`)
+
+        const keyword = await api.searchHistoryFts('自测历史标记', 20)
+        lines.push(`keyword=${keyword.filter((h) => h.convId === id).length}`)
+
+        const model = settings.embedding.model
+        const pending = (await api.historyIndexPending(model, 50)).filter((p) => p.convId === id)
+        lines.push(`pending=${pending.length}`)
+        for (const msg of pending) {
+          const chunks = chunkText(msg.text)
+          const vectors = await embedTexts(chunks, settings.embedding)
+          await api.historyPutEmbeddings(id, msg.msgId, model, msg.hash, chunks, vectors)
+        }
+        const [queryVector] = await embedTexts(['侧边栏有多宽'], settings.embedding)
+        const semantic = await api.searchHistoryVectors(model, queryVector, 20)
+        lines.push(`semantic=${semantic.filter((h) => h.convId === id).length}`)
+        const stats = await api.historyIndexStats(model)
+        lines.push(`stats=${stats.indexed}/${stats.messages}`)
+
+        await api.setConversationState([id], 'archive')
+        const inActive = (await api.listConversations('active')).some((c) => c.id === id)
+        const inArchive = (await api.listConversations('archived')).some((c) => c.id === id)
+        lines.push(`archive active=${inActive} archived=${inArchive}`)
+
+        await api.setConversationState([id], 'trash')
+        const inTrash = (await api.listConversations('trash')).some((c) => c.id === id)
+        const trashHits = await api.searchHistoryFts('自测历史标记', 20)
+        lines.push(
+          `trash listed=${inTrash} searchable=${trashHits.some((h) => h.convId === id)}`,
+        )
+
+        await api.setConversationState([id], 'restore')
+        const restored = (await api.listConversations('active')).some((c) => c.id === id)
+        lines.push(`restored=${restored}`)
+
+        await api.purgeConversations([id])
+        const gone = !(await api.listConversations('active')).some((c) => c.id === id)
+        lines.push(`purged=${gone}`)
+      } catch (e) {
+        lines.push(`exception=${String(e)}`)
+      }
+      await api.writeDebugLog('selftest-history.log', lines.join('\n'))
+    })()
+  }, [settings.embedding])
+
   // Dev-only MCP probe: register both MinerU servers, list tools, upload one file.
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
@@ -1599,13 +1887,52 @@ export default function App() {
     })()
   }, [settings.mineruBaseUrl])
 
-  const title = conversations.find((c) => c.id === activeId)?.title || '新对话'
+  const title = [...conversations, ...archivedConversations, ...trashedConversations].find(
+    (c) => c.id === activeId,
+  )?.title || '新对话'
   const toolErrorCount = Object.keys(toolErrors).length
   const legacyMineruServers = servers.filter(
     (s) => s.id === 'mineru-gradio' || s.id === 'mineru-upload',
   )
   const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色' : '深色'
   const themeIcon: IconName = theme === 'system' ? 'monitor' : theme === 'light' ? 'sun' : 'moon'
+  const historyRows = historyTab === 'archived' ? archivedConversations : trashedConversations
+  const historyGroups = groupHistoryHits(historyHits)
+  const allHistorySelected =
+    historyRows.length > 0 && historyRows.every((c) => historySelection.has(c.id))
+
+  const toggleHistoryRow = (id: string) => {
+    setHistoryConfirm('')
+    setHistorySelection((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleAllHistory = () => {
+    setHistoryConfirm('')
+    setHistorySelection(allHistorySelected ? new Set() : new Set(historyRows.map((c) => c.id)))
+  }
+
+  const jumpToHit = async (convId: string, msgId: string) => {
+    await openConversation(convId, msgId)
+    setPage('chat')
+  }
+
+  /** Destructive actions need a second click instead of a blocking dialog. */
+  const confirmThen = (kind: 'purge' | 'empty', ids: string[]) => {
+    if (historyConfirm !== kind) {
+      setHistoryConfirm(kind)
+      window.setTimeout(
+        () => setHistoryConfirm((current) => (current === kind ? '' : current)),
+        4000,
+      )
+      return
+    }
+    void applyHistoryAction('purge', ids)
+  }
 
   const cycleTheme = () => {
     setTheme((t) => (t === 'system' ? 'light' : t === 'light' ? 'dark' : 'system'))
@@ -1786,20 +2113,53 @@ export default function App() {
                 }}
               >
                 <span className="conv-title">{c.title || '未命名'}</span>
-                <button
-                  className="icon-btn conv-del"
-                  disabled={busy}
-                  aria-label="删除对话"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    void deleteConversation(c.id)
-                  }}
-                >
-                  <Icon name="trash" size={14} />
-                </button>
+                <span className="conv-actions">
+                  <button
+                    className="icon-btn conv-del"
+                    disabled={busy}
+                    aria-label="归档对话"
+                    title="归档"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void archiveConversation(c.id)
+                    }}
+                  >
+                    <Icon name="archive" size={14} />
+                  </button>
+                  <button
+                    className="icon-btn conv-del"
+                    disabled={busy}
+                    aria-label="移入回收站"
+                    title="移入回收站"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void trashConversation(c.id)
+                    }}
+                  >
+                    <Icon name="trash" size={14} />
+                  </button>
+                </span>
               </div>
             ))}
             {conversations.length === 0 && <div className="conv-empty">还没有对话</div>}
+          </div>
+          <div className="conv-links">
+            <button
+              onClick={() => {
+                setPage('history')
+                setHistoryTab('archived')
+              }}
+            >
+              已归档 {archivedConversations.length}
+            </button>
+            <button
+              onClick={() => {
+                setPage('history')
+                setHistoryTab('trash')
+              }}
+            >
+              回收站 {trashedConversations.length}
+            </button>
           </div>
         </div>
 
@@ -1922,6 +2282,7 @@ export default function App() {
                       key={m.id}
                       message={m}
                       streaming={m.id === 'streaming'}
+                      focus={m.id === focusMessageId}
                       copied={copiedId === m.id}
                       isLast={index === messages.length - 1}
                       onCopy={() => void copyMessage(m)}
@@ -2270,6 +2631,246 @@ export default function App() {
                   />
                 </Field>
               </Section>
+            </div>
+          </div>
+        )}
+
+        {page === 'history' && (
+          <div className="page-wrap">
+            <div className="page">
+              <div className="page-head">
+                <h2>历史与归档</h2>
+                <p>关键词与语义混合检索；归档和回收站也在这里批量管理</p>
+              </div>
+
+              <div className="tabs">
+                <button
+                  className={`tab${historyTab === 'search' ? ' active' : ''}`}
+                  onClick={() => setHistoryTab('search')}
+                >
+                  <Icon name="search" size={14} /> 搜索
+                </button>
+                <button
+                  className={`tab${historyTab === 'archived' ? ' active' : ''}`}
+                  onClick={() => setHistoryTab('archived')}
+                >
+                  <Icon name="archive" size={14} /> 已归档
+                  <em>{archivedConversations.length}</em>
+                </button>
+                <button
+                  className={`tab${historyTab === 'trash' ? ' active' : ''}`}
+                  onClick={() => setHistoryTab('trash')}
+                >
+                  <Icon name="trash" size={14} /> 回收站
+                  <em>{trashedConversations.length}</em>
+                </button>
+              </div>
+
+              {historyTab === 'search' && (
+                <Section title="搜索对话" desc="标题和消息正文都会匹配，Ctrl + K 可随时打开">
+                  <div className="history-search">
+                    <Icon name="search" size={16} />
+                    <input
+                      ref={historyInputRef}
+                      value={historyQuery}
+                      onChange={(e) => setHistoryQuery(e.target.value)}
+                      placeholder="搜索标题或消息内容，例如「部署脚本」"
+                    />
+                    {historyQuery && (
+                      <button
+                        className="icon-btn"
+                        aria-label="清空搜索"
+                        onClick={() => setHistoryQuery('')}
+                      >
+                        <Icon name="x" size={14} />
+                      </button>
+                    )}
+                  </div>
+                  <div className="history-meta">
+                    <span>
+                      {historySearching
+                        ? '搜索中…'
+                        : historyQuery.trim()
+                          ? `${historyHits.length} 条结果`
+                          : '输入关键词开始搜索'}
+                    </span>
+                    <span className="history-index">
+                      {indexStats && indexStats.messages > 0
+                        ? `语义索引 ${indexStats.indexed}/${indexStats.messages}`
+                        : '语义索引尚未建立'}
+                    </span>
+                    <button
+                      className="btn small"
+                      disabled={indexing}
+                      onClick={() => void runIndexing(false)}
+                    >
+                      <Icon name="refresh" size={13} /> {indexing ? '索引中…' : '补全索引'}
+                    </button>
+                  </div>
+
+                  {historyGroups.map((group) => (
+                    <div className="history-group" key={group.convId}>
+                      <div className="history-group-head">
+                        <button
+                          className="history-conv"
+                          onClick={() => void jumpToHit(group.convId, group.items[0].msgId)}
+                        >
+                          {group.title || '未命名'}
+                        </button>
+                        {group.archived && <span className="pill">已归档</span>}
+                        <span className="history-when">{formatDate(group.updatedAt)}</span>
+                      </div>
+                      {group.items.map((hit) => (
+                        <button
+                          className="history-hit"
+                          key={`${hit.msgId}-${hit.sources.join('')}`}
+                          onClick={() => void jumpToHit(hit.convId, hit.msgId)}
+                        >
+                          <span className="hit-role">
+                            {hit.role === 'title' ? '标题' : hit.role === 'user' ? '你' : 'AI'}
+                          </span>
+                          <span className="hit-text">
+                            {highlightParts(hit.text, historyQuery).map((part, i) =>
+                              part.hit ? (
+                                <mark key={i}>{part.text}</mark>
+                              ) : (
+                                <span key={i}>{part.text}</span>
+                              ),
+                            )}
+                          </span>
+                          {hit.sources.includes('semantic') && (
+                            <span className="hit-src">语义</span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  ))}
+                  {historyQuery.trim() && !historySearching && historyHits.length === 0 && (
+                    <div className="history-empty">
+                      没有匹配的对话。换个说法试试，或先点「补全索引」。
+                    </div>
+                  )}
+                </Section>
+              )}
+
+              {historyTab !== 'search' && (
+                <Section
+                  title={historyTab === 'archived' ? '已归档' : '回收站'}
+                  desc={
+                    historyTab === 'archived'
+                      ? '归档的对话不会出现在最近列表，搜索仍然能找到'
+                      : '保留 30 天后自动清除；彻底删除后无法恢复'
+                  }
+                  actions={
+                    <button className="btn" onClick={() => void reloadConversations()}>
+                      <Icon name="refresh" size={14} /> 刷新
+                    </button>
+                  }
+                >
+                  <div className="history-toolbar">
+                    <label className="history-check">
+                      <input
+                        type="checkbox"
+                        checked={allHistorySelected}
+                        onChange={toggleAllHistory}
+                      />
+                      全选
+                    </label>
+                    <span className="history-count">
+                      {historySelection.size > 0
+                        ? `已选 ${historySelection.size} 项`
+                        : `${historyRows.length} 个对话`}
+                    </span>
+                    <span className="history-spacer" />
+                    {historyTab === 'archived' ? (
+                      <>
+                        <button
+                          className="btn"
+                          disabled={historySelection.size === 0}
+                          onClick={() =>
+                            void applyHistoryAction('unarchive', [...historySelection])
+                          }
+                        >
+                          <Icon name="archive" size={14} /> 放回最近
+                        </button>
+                        <button
+                          className="btn"
+                          disabled={historySelection.size === 0}
+                          onClick={() => void applyHistoryAction('trash', [...historySelection])}
+                        >
+                          <Icon name="trash" size={14} /> 移入回收站
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          className="btn"
+                          disabled={historySelection.size === 0}
+                          onClick={() =>
+                            void applyHistoryAction('restore', [...historySelection])
+                          }
+                        >
+                          恢复
+                        </button>
+                        <button
+                          className={`btn danger${historyConfirm === 'purge' ? ' confirm' : ''}`}
+                          disabled={historySelection.size === 0}
+                          onClick={() => confirmThen('purge', [...historySelection])}
+                        >
+                          {historyConfirm === 'purge'
+                            ? `确认删除 ${historySelection.size} 项`
+                            : '彻底删除'}
+                        </button>
+                        <button
+                          className={`btn danger${historyConfirm === 'empty' ? ' confirm' : ''}`}
+                          disabled={trashedConversations.length === 0}
+                          onClick={() =>
+                            confirmThen(
+                              'empty',
+                              trashedConversations.map((c) => c.id),
+                            )
+                          }
+                        >
+                          {historyConfirm === 'empty' ? '再点一次清空' : '清空回收站'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="manage-list">
+                    {historyRows.map((conv) => (
+                      <div
+                        className={`manage-row${historySelection.has(conv.id) ? ' selected' : ''}`}
+                        key={conv.id}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={historySelection.has(conv.id)}
+                          onChange={() => toggleHistoryRow(conv.id)}
+                        />
+                        <button
+                          className="manage-title"
+                          onClick={() => void jumpToHit(conv.id, '')}
+                        >
+                          {conv.title || '未命名'}
+                        </button>
+                        <span className="manage-meta">{conv.messageCount ?? 0} 条消息</span>
+                        <span className="manage-meta">{formatDate(conv.updatedAt)}</span>
+                        {historyTab === 'trash' && conv.deletedAt && (
+                          <span className="manage-meta warn">
+                            {trashDaysLeft(conv.deletedAt)} 天后清理
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                    {historyRows.length === 0 && (
+                      <div className="history-empty">
+                        {historyTab === 'archived' ? '还没有归档的对话。' : '回收站是空的。'}
+                      </div>
+                    )}
+                  </div>
+                </Section>
+              )}
             </div>
           </div>
         )}
@@ -2691,6 +3292,7 @@ export default function App() {
 function MessageRow({
   message,
   streaming,
+  focus,
   copied,
   isLast,
   onCopy,
@@ -2700,6 +3302,7 @@ function MessageRow({
 }: {
   message: Message
   streaming: boolean
+  focus: boolean
   copied: boolean
   isLast: boolean
   onCopy: () => void
@@ -2714,7 +3317,10 @@ function MessageRow({
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   return (
-    <article className={`msg ${message.role}`}>
+    <article
+      className={`msg ${message.role}${focus ? ' focus' : ''}`}
+      data-msg-id={message.id}
+    >
       <div className={`avatar${isUser ? ' user' : ''}`}>
         {isUser ? '你' : isTool ? <Icon name="tool" size={15} /> : 'B'}
       </div>

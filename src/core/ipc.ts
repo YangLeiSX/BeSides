@@ -28,6 +28,35 @@ export interface Conversation {
   title: string
   createdAt: number
   updatedAt: number
+  archivedAt?: number | null
+  deletedAt?: number | null
+  messageCount?: number
+}
+
+export type ConversationView = 'active' | 'archived' | 'trash'
+
+export interface HistoryHit {
+  convId: string
+  title: string
+  msgId: string
+  role: string
+  text: string
+  score: number
+  updatedAt: number
+  archived: boolean
+}
+
+export interface PendingIndexMessage {
+  convId: string
+  msgId: string
+  role: string
+  text: string
+  hash: string
+}
+
+export interface HistoryIndexStats {
+  messages: number
+  indexed: number
 }
 
 export interface KnowledgeBase {
@@ -89,8 +118,27 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
   switch (cmd) {
     case 'load_env':
       throw new Error('已移除 .env 导入，请在设置中手动填写供应商')
-    case 'list_conversations':
-      return db.conversations as T
+    case 'list_conversations': {
+      const view = String(args.view ?? 'active')
+      const countMessages = (id: string) => {
+        try {
+          const raw = db.conversationJson[id]
+          if (!raw) return 0
+          const messages = JSON.parse(raw) as Array<{ role?: string }>
+          return messages.filter((m) => m.role === 'user' || m.role === 'assistant').length
+        } catch {
+          return 0
+        }
+      }
+      const rows = db.conversations
+        .filter((c) => {
+          if (view === 'trash') return Boolean(c.deletedAt)
+          if (view === 'archived') return Boolean(c.archivedAt) && !c.deletedAt
+          return !c.archivedAt && !c.deletedAt
+        })
+        .map((c) => ({ ...c, messageCount: countMessages(c.id) }))
+      return rows as T
+    }
     case 'get_conversation':
       return (db.conversationJson[String(args.id)] ?? null) as T
     case 'save_conversation': {
@@ -98,7 +146,14 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       const now = Date.now()
       const prev = db.conversations.find((c) => c.id === id)
       db.conversations = [
-        { id, title: String(args.title), createdAt: prev?.createdAt ?? now, updatedAt: now },
+        {
+          id,
+          title: String(args.title),
+          createdAt: prev?.createdAt ?? now,
+          updatedAt: now,
+          archivedAt: null,
+          deletedAt: null,
+        },
         ...db.conversations.filter((c) => c.id !== id),
       ]
       db.conversationJson[id] = String(args.json)
@@ -119,6 +174,97 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       writeDb(db)
       return undefined as T
     }
+    case 'conversations_set_state': {
+      const ids = (args.ids as string[]).map(String)
+      const now = Date.now()
+      for (const conv of db.conversations) {
+        if (!ids.includes(conv.id)) continue
+        if (args.action === 'archive') {
+          conv.archivedAt = now
+          conv.deletedAt = null
+        } else if (args.action === 'unarchive') conv.archivedAt = null
+        else if (args.action === 'trash') conv.deletedAt = now
+        else if (args.action === 'restore') conv.deletedAt = null
+      }
+      writeDb(db)
+      return ids.length as T
+    }
+    case 'conversations_purge': {
+      const ids = (args.ids as string[]).map(String)
+      db.conversations = db.conversations.filter((c) => !ids.includes(c.id))
+      for (const id of ids) delete db.conversationJson[id]
+      writeDb(db)
+      return ids.length as T
+    }
+    case 'conversations_purge_expired': {
+      const cutoff = Date.now() - Number(args.days ?? 30) * 86_400_000
+      const gone = db.conversations.filter((c) => c.deletedAt && c.deletedAt <= cutoff)
+      db.conversations = db.conversations.filter((c) => !gone.includes(c))
+      for (const c of gone) delete db.conversationJson[c.id]
+      writeDb(db)
+      return gone.length as T
+    }
+    case 'history_search_fts': {
+      const query = String(args.query).trim().toLowerCase()
+      if (!query) return [] as T
+      const terms = query.split(/\s+/)
+      const hits: HistoryHit[] = []
+      for (const conv of db.conversations) {
+        if (conv.deletedAt) continue
+        if (terms.every((t) => conv.title.toLowerCase().includes(t))) {
+          hits.push({
+            convId: conv.id,
+            title: conv.title,
+            msgId: '',
+            role: 'title',
+            text: conv.title,
+            score: 1,
+            updatedAt: conv.updatedAt,
+            archived: Boolean(conv.archivedAt),
+          })
+        }
+        const raw = db.conversationJson[conv.id]
+        if (!raw) continue
+        try {
+          const messages = JSON.parse(raw) as Array<{
+            id: string
+            role: string
+            parts?: Array<{ type: string; text?: string }>
+          }>
+          for (const msg of messages) {
+            if (msg.role !== 'user' && msg.role !== 'assistant') continue
+            const text = (msg.parts ?? [])
+              .filter((p) => p.type === 'text')
+              .map((p) => p.text ?? '')
+              .join('\n')
+            if (!text) continue
+            const lower = text.toLowerCase()
+            if (!terms.every((t) => lower.includes(t))) continue
+            hits.push({
+              convId: conv.id,
+              title: conv.title,
+              msgId: msg.id,
+              role: msg.role,
+              text: text.slice(0, 220),
+              score: 1,
+              updatedAt: conv.updatedAt,
+              archived: Boolean(conv.archivedAt),
+            })
+          }
+        } catch {
+          // ignore malformed rows in the dev shim
+        }
+      }
+      return hits.slice(0, Number(args.limit ?? 50)) as T
+    }
+    case 'history_search_vectors':
+      return [] as T
+    case 'history_index_pending':
+      return [] as T
+    case 'history_put_embeddings':
+      return 0 as T
+    case 'history_index_stats':
+      return { messages: 0, indexed: 0 } as T
     case 'mcp_list_servers':
       return db.servers as T
     case 'mcp_save_server': {
@@ -268,12 +414,42 @@ const call = <T>(cmd: string, args?: Record<string, unknown>): Promise<T> =>
 
 export const api = {
   loadEnv: (path: string) => call<Record<string, string>>('load_env', { path }),
-  listConversations: () => call<Conversation[]>('list_conversations'),
+  listConversations: (view: ConversationView = 'active') =>
+    call<Conversation[]>('list_conversations', { view }),
   getConversation: (id: string) => call<string | null>('get_conversation', { id }),
   saveConversation: (id: string, title: string, json: string) =>
     call<void>('save_conversation', { id, title, json }),
   deleteConversation: (id: string) => call<void>('delete_conversation', { id }),
   renameConversation: (id: string, title: string) => call<void>('rename_conversation', { id, title }),
+  setConversationState: (ids: string[], action: 'archive' | 'unarchive' | 'trash' | 'restore') =>
+    call<number>('conversations_set_state', { ids, action }),
+  purgeConversations: (ids: string[]) => call<number>('conversations_purge', { ids }),
+  purgeExpiredConversations: (days = 30) =>
+    call<number>('conversations_purge_expired', { days }),
+  searchHistoryFts: (query: string, limit = 50) =>
+    call<HistoryHit[]>('history_search_fts', { query, limit }),
+  searchHistoryVectors: (model: string, embedding: number[], limit = 50) =>
+    call<HistoryHit[]>('history_search_vectors', { model, embedding, limit }),
+  historyIndexPending: (model: string, limit = 40) =>
+    call<PendingIndexMessage[]>('history_index_pending', { model, limit }),
+  historyPutEmbeddings: (
+    convId: string,
+    msgId: string,
+    model: string,
+    hash: string,
+    texts: string[],
+    embeddings: number[][],
+  ) =>
+    call<number>('history_put_embeddings', {
+      convId,
+      msgId,
+      model,
+      hash,
+      texts,
+      embeddings,
+    }),
+  historyIndexStats: (model: string) =>
+    call<HistoryIndexStats>('history_index_stats', { model }),
   listServers: () => call<McpServerConfig[]>('mcp_list_servers'),
   saveServer: (server: McpServerConfig) => call<void>('mcp_save_server', { server }),
   removeServer: (id: string) => call<void>('mcp_remove_server', { id }),

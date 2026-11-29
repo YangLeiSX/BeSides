@@ -12,7 +12,43 @@ pub struct Conversation {
     pub title: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub archived_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+    pub message_count: i64,
 }
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryHit {
+    pub conv_id: String,
+    pub title: String,
+    pub msg_id: String,
+    pub role: String,
+    pub text: String,
+    pub score: f64,
+    pub updated_at: i64,
+    pub archived: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMessage {
+    pub conv_id: String,
+    pub msg_id: String,
+    pub role: String,
+    pub text: String,
+    pub hash: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStats {
+    pub messages: i64,
+    pub indexed: i64,
+}
+
+/// How long trashed conversations stay restorable.
+pub const TRASH_RETENTION_DAYS: i64 = 30;
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +108,62 @@ impl Store {
                 status TEXT NOT NULL, related TEXT, created_at INTEGER NOT NULL
              );",
         )?;
-        Ok(Self { conn: Mutex::new(conn) })
+        ensure_column(&conn, "conversations", "archived_at", "INTEGER")?;
+        ensure_column(&conn, "conversations", "deleted_at", "INTEGER")?;
+        ensure_column(&conn, "conversations", "indexed_at", "INTEGER")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_conv_deleted ON conversations(deleted_at);
+             CREATE TABLE IF NOT EXISTS conv_chunks (
+                conv_id TEXT NOT NULL, msg_id TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+                model TEXT NOT NULL, hash TEXT NOT NULL, text TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                PRIMARY KEY (conv_id, msg_id, chunk_index)
+             );
+             CREATE INDEX IF NOT EXISTS idx_conv_chunks_conv ON conv_chunks(conv_id);",
+        )?;
+        // Trigram gives substring matching for CJK; fall back to the default tokenizer
+        // when the bundled SQLite predates it. The LIKE fallback in `search_fts` keeps
+        // short queries working either way.
+        let fts = "CREATE VIRTUAL TABLE IF NOT EXISTS conv_search USING fts5(
+                conv_id UNINDEXED, msg_id UNINDEXED, role UNINDEXED, hash UNINDEXED,
+                body, tokenize='trigram'
+             )";
+        if let Err(err) = conn.execute_batch(fts) {
+            conn.execute_batch(&fts.replace(", tokenize='trigram'", ""))?;
+            let _ = err;
+        }
+        let store = Self { conn: Mutex::new(conn) };
+        store.backfill_index()?;
+        Ok(store)
+    }
+
+    /// One-time upgrade path for conversations saved before the search index existed.
+    fn backfill_index(&self) -> Result<()> {
+        let mut conn = self.conn()?;
+        loop {
+            let rows: Vec<(String, String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id,title,json FROM conversations WHERE indexed_at IS NULL LIMIT 200",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let tx = conn.transaction()?;
+            for (id, title, json) in rows {
+                index_conversation(&tx, &id, &title, &json)?;
+                tx.execute(
+                    "UPDATE conversations SET indexed_at = ?1 WHERE id = ?2",
+                    params![Self::now(), id],
+                )?;
+            }
+            tx.commit()?;
+        }
     }
 
     fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -86,17 +177,28 @@ impl Store {
             .as_secs() as i64
     }
 
-    pub fn list_conversations(&self) -> Result<Vec<Conversation>> {
+    pub fn list_conversations(&self, view: &str) -> Result<Vec<Conversation>> {
+        let (filter, order) = match view {
+            "archived" => ("c.archived_at IS NOT NULL AND c.deleted_at IS NULL", "c.updated_at DESC"),
+            "trash" => ("c.deleted_at IS NOT NULL", "c.deleted_at DESC"),
+            _ => ("c.archived_at IS NULL AND c.deleted_at IS NULL", "c.updated_at DESC"),
+        };
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT c.id,c.title,c.created_at,c.updated_at,c.archived_at,c.deleted_at,
+                (SELECT COUNT(*) FROM conv_search s
+                  WHERE s.conv_id=c.id AND s.role IN ('user','assistant'))
+             FROM conversations c WHERE {filter} ORDER BY {order}"
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok(Conversation {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 created_at: row.get(2)?,
                 updated_at: row.get(3)?,
+                archived_at: row.get(4)?,
+                deleted_at: row.get(5)?,
+                message_count: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -110,31 +212,358 @@ impl Store {
     }
 
     pub fn save_conversation(&self, id: &str, title: &str, json: &str) -> Result<()> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
         let now = Self::now();
-        conn.execute(
-            "INSERT INTO conversations (id,title,created_at,updated_at,json) VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, json=excluded.json",
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO conversations (id,title,created_at,updated_at,json,indexed_at)
+             VALUES (?1,?2,?3,?4,?5,?4)
+             ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, json=excluded.json,
+                indexed_at=excluded.indexed_at, archived_at=NULL",
             params![id, title, now, now, json],
         )?;
+        // Titles are renamed by a background job, so index the title that actually lives
+        // in the row rather than the one this save was called with.
+        let stored_title: String = tx.query_row(
+            "SELECT title FROM conversations WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        index_conversation(&tx, id, &stored_title, json)?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn delete_conversation(&self, id: &str) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM conv_search WHERE conv_id = ?1", params![id])?;
+        tx.execute("DELETE FROM conv_chunks WHERE conv_id = ?1", params![id])?;
+        tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Update only the title, so a slow background title job cannot overwrite
     /// messages saved after it started.
     pub fn rename_conversation(&self, id: &str, title: &str) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3",
             params![title, Self::now(), id],
         )?;
+        tx.execute(
+            "UPDATE conv_search SET body = ?1, hash = ?2 WHERE conv_id = ?3 AND role = 'title'",
+            params![title, hash_text(title), id],
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Move conversations between 最近 / 已归档 / 回收站.
+    pub fn set_state(&self, ids: &[String], action: &str) -> Result<usize> {
+        let now = Self::now();
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        for id in ids {
+            let sql = match action {
+                "archive" => {
+                    "UPDATE conversations SET archived_at = ?1 WHERE id = ?2 AND deleted_at IS NULL"
+                }
+                "unarchive" => "UPDATE conversations SET archived_at = NULL WHERE id = ?1",
+                "trash" => "UPDATE conversations SET deleted_at = ?1 WHERE id = ?2",
+                "restore" => "UPDATE conversations SET deleted_at = NULL, archived_at = NULL WHERE id = ?1",
+                _ => return Err(anyhow!("unknown conversation action: {action}")),
+            };
+            changed += match action {
+                "archive" | "trash" => tx.execute(sql, params![now, id])?,
+                _ => tx.execute(sql, params![id])?,
+            };
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Irreversible: drop the row and every search artefact attached to it.
+    pub fn purge(&self, ids: &[String]) -> Result<usize> {
+        for id in ids {
+            self.delete_conversation(id)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Trash is emptied automatically after `days`; 0 or less means "everything in trash".
+    pub fn purge_expired(&self, days: i64) -> Result<usize> {
+        let cutoff = Self::now() - days.max(0) * 86_400;
+        let ids: Vec<String> = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        self.purge(&ids)
+    }
+
+    /// Keyword search over titles and message bodies. Trashed conversations are excluded.
+    pub fn search_fts(&self, query: &str, limit: i64) -> Result<Vec<HistoryHit>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 200);
+        let terms: Vec<String> = query.split_whitespace().map(|t| t.to_string()).collect();
+        let long: Vec<&str> = terms
+            .iter()
+            .filter(|t| t.chars().count() >= 3)
+            .map(|t| t.as_str())
+            .collect();
+        let conn = self.conn()?;
+        let mut hits: Vec<HistoryHit> = Vec::new();
+
+        if !long.is_empty() {
+            let expr = long
+                .iter()
+                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let mut stmt = conn.prepare(
+                "SELECT conv_search.conv_id, conv_search.msg_id, conv_search.role,
+                        conv_search.body, c.title, c.updated_at, c.archived_at IS NOT NULL
+                 FROM conv_search JOIN conversations c ON c.id = conv_search.conv_id
+                 WHERE conv_search MATCH ?1 AND c.deleted_at IS NULL
+                 ORDER BY bm25(conv_search) LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![expr, limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })?;
+            for (i, row) in rows.enumerate() {
+                let (conv_id, msg_id, role, body, title, updated_at, archived) = row?;
+                hits.push(HistoryHit {
+                    conv_id,
+                    title,
+                    msg_id,
+                    role: role.clone(),
+                    text: snippet(&body, query, 140),
+                    // Rank-based score: the merge step uses list position anyway.
+                    score: 1.0 / (1.0 + i as f64),
+                    updated_at,
+                    archived: archived != 0,
+                });
+            }
+        }
+
+        // Trigram needs 3+ characters, so short CJK queries and misspellings that
+        // tokenize to nothing fall back to a substring scan.
+        if hits.is_empty() {
+            let first = terms.first().cloned().unwrap_or_default().to_lowercase();
+            let mut stmt = conn.prepare(
+                "SELECT conv_search.conv_id, conv_search.msg_id, conv_search.role,
+                        conv_search.body, c.title, c.updated_at, c.archived_at IS NOT NULL
+                 FROM conv_search JOIN conversations c ON c.id = conv_search.conv_id
+                 WHERE conv_search.body LIKE ?1 AND c.deleted_at IS NULL
+                 ORDER BY c.updated_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![format!("%{first}%"), limit * 4], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (conv_id, msg_id, role, body, title, updated_at, archived) = row?;
+                let lower = body.to_lowercase();
+                if !terms.iter().all(|t| lower.contains(&t.to_lowercase())) {
+                    continue;
+                }
+                let rank = hits.len();
+                hits.push(HistoryHit {
+                    conv_id,
+                    title,
+                    msg_id,
+                    role,
+                    text: snippet(&body, query, 140),
+                    score: 1.0 / (1.0 + rank as f64),
+                    updated_at,
+                    archived: archived != 0,
+                });
+                if hits.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Messages whose vector is missing, stale or built with another embedding model.
+    pub fn pending_index(&self, model: &str, limit: i64) -> Result<Vec<PendingMessage>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.conv_id, s.msg_id, s.role, s.body, s.hash
+             FROM conv_search s JOIN conversations c ON c.id = s.conv_id
+             WHERE s.role IN ('user','assistant') AND c.deleted_at IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM conv_chunks h
+                 WHERE h.conv_id = s.conv_id AND h.msg_id = s.msg_id
+                   AND h.hash = s.hash AND h.model = ?1
+               )
+             ORDER BY c.updated_at DESC, s.msg_id
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![model, limit.clamp(1, 500)], |row| {
+            Ok(PendingMessage {
+                conv_id: row.get(0)?,
+                msg_id: row.get(1)?,
+                role: row.get(2)?,
+                text: row.get(3)?,
+                hash: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Replace one message's chunks. Stale writes (the message changed while the
+    /// embedding request was in flight) are dropped by matching the text hash.
+    pub fn put_embeddings(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        model: &str,
+        hash: &str,
+        texts: &[String],
+        embeddings: &[Vec<f32>],
+    ) -> Result<usize> {
+        if texts.len() != embeddings.len() {
+            return Err(anyhow!(
+                "embedding count {} does not match chunk count {}",
+                embeddings.len(),
+                texts.len()
+            ));
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT hash FROM conv_search WHERE conv_id = ?1 AND msg_id = ?2",
+                params![conv_id, msg_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.as_deref() != Some(hash) {
+            return Ok(0);
+        }
+        tx.execute(
+            "DELETE FROM conv_chunks WHERE conv_id = ?1 AND msg_id = ?2",
+            params![conv_id, msg_id],
+        )?;
+        for (i, (text, embedding)) in texts.iter().zip(embeddings.iter()).enumerate() {
+            if embedding.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO conv_chunks (conv_id,msg_id,chunk_index,model,hash,text,embedding)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    conv_id,
+                    msg_id,
+                    i as i64,
+                    model,
+                    hash,
+                    text,
+                    vec_to_blob(embedding)
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(texts.len())
+    }
+
+    pub fn search_vectors(
+        &self,
+        model: &str,
+        embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<HistoryHit>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT h.conv_id, h.msg_id, h.text, h.embedding,
+                    c.title, c.updated_at, c.archived_at IS NOT NULL,
+                    (SELECT MAX(role) FROM conv_search s
+                      WHERE s.conv_id = h.conv_id AND s.msg_id = h.msg_id)
+             FROM conv_chunks h JOIN conversations c ON c.id = h.conv_id
+             WHERE h.model = ?1 AND c.deleted_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![model], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        let mut scored = Vec::new();
+        for row in rows {
+            let (conv_id, msg_id, text, blob, title, updated_at, archived, role) = row?;
+            let score = cosine(embedding, &blob_to_vec(&blob)) as f64;
+            scored.push((
+                score,
+                HistoryHit {
+                    conv_id,
+                    title,
+                    msg_id,
+                    role: role.unwrap_or_else(|| "user".into()),
+                    text: text.chars().take(220).collect(),
+                    score,
+                    updated_at,
+                    archived: archived != 0,
+                },
+            ));
+        }
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit.clamp(1, 200) as usize);
+        Ok(scored.into_iter().map(|(_, hit)| hit).collect())
+    }
+
+    pub fn index_stats(&self, model: &str) -> Result<IndexStats> {
+        let conn = self.conn()?;
+        let messages: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM conv_search s JOIN conversations c ON c.id = s.conv_id
+             WHERE s.role IN ('user','assistant') AND c.deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let indexed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT DISTINCT s.conv_id, s.msg_id FROM conv_search s
+                JOIN conversations c ON c.id = s.conv_id
+                JOIN conv_chunks h ON h.conv_id = s.conv_id AND h.msg_id = s.msg_id
+                     AND h.model = ?1
+                WHERE s.role IN ('user','assistant') AND c.deleted_at IS NULL
+             )",
+            params![model],
+            |row| row.get(0),
+        )?;
+        Ok(IndexStats { messages, indexed })
     }
 
     pub fn save_server(&self, id: &str, name: &str, enabled: bool, config: &str) -> Result<()> {
@@ -384,6 +813,130 @@ impl Store {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|c| c == column) {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
+}
+
+fn message_text(msg: &Value) -> String {
+    let mut out = String::new();
+    if let Some(parts) = msg.get("parts").and_then(|v| v.as_array()) {
+        for part in parts {
+            if part.get("type").and_then(|v| v.as_str()) != Some("text") {
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+        }
+    }
+    out
+}
+
+fn hash_text(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn vec_to_blob(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn blob_to_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// Rebuild the searchable rows for one conversation. Embeddings are deliberately
+/// untouched here: they are keyed by the text hash and refreshed asynchronously.
+fn index_conversation(tx: &Connection, conv_id: &str, title: &str, json: &str) -> Result<()> {
+    tx.execute("DELETE FROM conv_search WHERE conv_id = ?1", params![conv_id])?;
+    tx.execute(
+        "INSERT INTO conv_search (conv_id,msg_id,role,hash,body) VALUES (?1,'','title',?2,?3)",
+        params![conv_id, hash_text(title), title],
+    )?;
+    let messages: Vec<Value> = serde_json::from_str(json).unwrap_or_default();
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO conv_search (conv_id,msg_id,role,hash,body) VALUES (?1,?2,?3,?4,?5)",
+        )?;
+        for msg in &messages {
+            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role != "user" && role != "assistant" {
+                continue;
+            }
+            let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let text = message_text(msg);
+            if msg_id.is_empty() || text.trim().is_empty() {
+                continue;
+            }
+            stmt.execute(params![conv_id, msg_id, role, hash_text(&text), text])?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM conv_chunks WHERE conv_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM conv_search s
+            WHERE s.conv_id = conv_chunks.conv_id AND s.msg_id = conv_chunks.msg_id
+              AND s.hash = conv_chunks.hash
+         )",
+        params![conv_id],
+    )?;
+    Ok(())
+}
+
+/// A readable window around the first matching term, so long answers do not flood
+/// the result list.
+fn snippet(body: &str, query: &str, width: usize) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    if chars.len() <= width {
+        return body.to_string();
+    }
+    let lower = body.to_lowercase();
+    let mut center = 0usize;
+    for term in query.split_whitespace() {
+        let term = term.to_lowercase();
+        if term.is_empty() {
+            continue;
+        }
+        if let Some(byte) = lower.find(&term) {
+            center = lower[..byte].chars().count();
+            break;
+        }
+    }
+    let half = width / 2;
+    let start = center.saturating_sub(half).min(chars.len() - width);
+    let end = (start + width).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -420,10 +973,10 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let store = super::Store::open(&dir.join("test.sqlite")).unwrap();
         store.save_conversation("c1", "title", "[]").unwrap();
-        assert_eq!(store.list_conversations().unwrap().len(), 1);
+        assert_eq!(store.list_conversations("active").unwrap().len(), 1);
         assert!(store.conversation_json("c1").unwrap().is_some());
         store.rename_conversation("c1", "新标题").unwrap();
-        assert_eq!(store.list_conversations().unwrap()[0].title, "新标题");
+        assert_eq!(store.list_conversations("active").unwrap()[0].title, "新标题");
         assert_eq!(store.conversation_json("c1").unwrap().unwrap(), "[]");
         let base = store.create_base("kb", "bge-m3").unwrap();
         let texts = vec!["hello".to_string(), "world".to_string()];
@@ -448,7 +1001,7 @@ mod tests {
 
         // A later message save must not revert a title set by the background job.
         store.save_conversation("c1", "新对话", "[1]").unwrap();
-        assert_eq!(store.list_conversations().unwrap()[0].title, "新标题");
+        assert_eq!(store.list_conversations("active").unwrap()[0].title, "新标题");
 
         store
             .save_memory(&serde_json::json!({
@@ -458,5 +1011,94 @@ mod tests {
             .unwrap();
         let memories = store.list_memories().unwrap();
         assert_eq!(memories[0]["relatedIds"], serde_json::json!(["m0"]));
+    }
+
+    #[test]
+    fn history_search_archive_trash_and_vectors() {
+        let dir = std::env::temp_dir().join(format!("besides-history-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("history.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let store = super::Store::open(&path).unwrap();
+        let json = r#"[
+            {"id":"m1","role":"user","parts":[{"type":"text","text":"帮我部署 BeSides 到服务器"}]},
+            {"id":"m2","role":"assistant","parts":[{"type":"text","text":"好的，先构建 release 包。"}]},
+            {"id":"m3","role":"tool","parts":[{"type":"tool_result","text":"ignored"}]}
+        ]"#;
+        store.save_conversation("c1", "部署记录", json).unwrap();
+        let active = store.list_conversations("active").unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].message_count, 2);
+
+        // 2-char CJK queries cannot hit the trigram index, so this proves the LIKE fallback.
+        let hits = store.search_fts("部署", 10).unwrap();
+        assert!(hits.iter().any(|h| h.msg_id == "m1" && h.text.contains("部署")));
+        assert!(!store.search_fts("besides", 10).unwrap().is_empty());
+        assert!(store
+            .search_fts("部署记录", 10)
+            .unwrap()
+            .iter()
+            .any(|h| h.role == "title"));
+        assert!(store.search_fts("不存在的词", 10).unwrap().is_empty());
+
+        assert_eq!(store.set_state(&["c1".into()], "archive").unwrap(), 1);
+        assert!(store.list_conversations("active").unwrap().is_empty());
+        assert_eq!(store.list_conversations("archived").unwrap().len(), 1);
+        // Archived history stays searchable, otherwise old notes would disappear.
+        assert!(!store.search_fts("部署", 10).unwrap().is_empty());
+        // Continuing an archived conversation brings it back to 最近.
+        store.save_conversation("c1", "部署记录", json).unwrap();
+        assert!(store.list_conversations("archived").unwrap().is_empty());
+
+        store.set_state(&["c1".into()], "trash").unwrap();
+        assert!(store.search_fts("部署", 10).unwrap().is_empty());
+        assert_eq!(store.list_conversations("trash").unwrap().len(), 1);
+        store.set_state(&["c1".into()], "restore").unwrap();
+        assert!(store.list_conversations("trash").unwrap().is_empty());
+        assert!(!store.search_fts("部署", 10).unwrap().is_empty());
+
+        let pending = store.pending_index("bge-m3", 10).unwrap();
+        assert_eq!(pending.len(), 2);
+        let first = pending.iter().find(|p| p.msg_id == "m1").unwrap();
+        let text = first.text.clone();
+        let hash = first.hash.clone();
+        assert_eq!(
+            store
+                .put_embeddings("c1", "m1", "bge-m3", &hash, &[text], &[vec![1.0, 0.0]])
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.pending_index("bge-m3", 10).unwrap().len(), 1);
+        // A write racing with an edit carries a stale hash and must be dropped.
+        assert_eq!(
+            store
+                .put_embeddings("c1", "m1", "bge-m3", "stale", &["x".into()], &[vec![1.0, 0.0]])
+                .unwrap(),
+            0
+        );
+        let hits = store.search_vectors("bge-m3", &[1.0, 0.0], 5).unwrap();
+        assert_eq!(hits[0].msg_id, "m1");
+        assert!(store.search_vectors("other-model", &[1.0, 0.0], 5).unwrap().is_empty());
+        // Changing the embedding model makes every message pending again.
+        assert_eq!(store.pending_index("other-model", 10).unwrap().len(), 2);
+        let stats = store.index_stats("bge-m3").unwrap();
+        assert_eq!((stats.messages, stats.indexed), (2, 1));
+
+        store.set_state(&["c1".into()], "trash").unwrap();
+        {
+            let conn = store.conn().unwrap();
+            conn.execute("UPDATE conversations SET deleted_at = 0 WHERE id = 'c1'", [])
+                .unwrap();
+        }
+        assert_eq!(store.purge_expired(super::TRASH_RETENTION_DAYS).unwrap(), 1);
+        assert!(store.conversation_json("c1").unwrap().is_none());
+        assert!(store.list_conversations("trash").unwrap().is_empty());
+
+        // A fresh store on the same file must not duplicate or lose the index.
+        store.save_conversation("c2", "第二条", json).unwrap();
+        drop(store);
+        let reopened = super::Store::open(&path).unwrap();
+        assert_eq!(reopened.list_conversations("active").unwrap().len(), 1);
+        assert!(!reopened.search_fts("部署", 10).unwrap().is_empty());
     }
 }

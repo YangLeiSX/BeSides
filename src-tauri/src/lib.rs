@@ -56,8 +56,8 @@ fn load_env(path: String, app: tauri::AppHandle) -> Result<HashMap<String, Strin
 }
 
 #[tauri::command]
-fn list_conversations(store: State<'_, Store>) -> Result<Vec<store::Conversation>, String> {
-    store.list_conversations().map_err(|e| e.to_string())
+fn list_conversations(view: String, store: State<'_, Store>) -> Result<Vec<store::Conversation>, String> {
+    store.list_conversations(&view).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -78,6 +78,82 @@ fn delete_conversation(id: String, store: State<'_, Store>) -> Result<(), String
 #[tauri::command]
 fn rename_conversation(id: String, title: String, store: State<'_, Store>) -> Result<(), String> {
     store.rename_conversation(&id, &title).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn conversations_set_state(
+    ids: Vec<String>,
+    action: String,
+    store: State<'_, Store>,
+) -> Result<usize, String> {
+    store.set_state(&ids, &action).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn conversations_purge(ids: Vec<String>, store: State<'_, Store>) -> Result<usize, String> {
+    store.purge(&ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn conversations_purge_expired(
+    days: Option<i64>,
+    store: State<'_, Store>,
+) -> Result<usize, String> {
+    store
+        .purge_expired(days.unwrap_or(store::TRASH_RETENTION_DAYS))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn history_search_fts(
+    query: String,
+    limit: i64,
+    store: State<'_, Store>,
+) -> Result<Vec<store::HistoryHit>, String> {
+    store.search_fts(&query, limit).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn history_search_vectors(
+    model: String,
+    embedding: Vec<f32>,
+    limit: i64,
+    store: State<'_, Store>,
+) -> Result<Vec<store::HistoryHit>, String> {
+    store
+        .search_vectors(&model, &embedding, limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn history_index_pending(
+    model: String,
+    limit: i64,
+    store: State<'_, Store>,
+) -> Result<Vec<store::PendingMessage>, String> {
+    store
+        .pending_index(&model, limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn history_put_embeddings(
+    conv_id: String,
+    msg_id: String,
+    model: String,
+    hash: String,
+    texts: Vec<String>,
+    embeddings: Vec<Vec<f32>>,
+    store: State<'_, Store>,
+) -> Result<usize, String> {
+    store
+        .put_embeddings(&conv_id, &msg_id, &model, &hash, &texts, &embeddings)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn history_index_stats(model: String, store: State<'_, Store>) -> Result<store::IndexStats, String> {
+    store.index_stats(&model).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -353,6 +429,8 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let store = Store::open(&dir.join("besides.sqlite"))?;
+            // Deleted conversations are only restorable for a limited window.
+            let _ = store.purge_expired(store::TRASH_RETENTION_DAYS);
             let mut servers = HashMap::new();
             for raw in store.all_server_configs()? {
                 if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
@@ -373,6 +451,14 @@ pub fn run() {
             save_conversation,
             delete_conversation,
             rename_conversation,
+            conversations_set_state,
+            conversations_purge,
+            conversations_purge_expired,
+            history_search_fts,
+            history_search_vectors,
+            history_index_pending,
+            history_put_embeddings,
+            history_index_stats,
             mcp_list_servers,
             mcp_save_server,
             mcp_remove_server,
