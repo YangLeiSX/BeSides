@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  filterSemanticHits,
   groupHistoryHits,
   highlightParts,
   mergeHistoryHits,
@@ -38,6 +39,29 @@ describe('mergeHistoryHits', () => {
   it('limits the number of hits', () => {
     const keyword = Array.from({ length: 10 }, (_, i) => hit('a', `m${i}`, `text ${i}`))
     expect(mergeHistoryHits(keyword, [], 3)).toHaveLength(3)
+  })
+})
+
+describe('filterSemanticHits', () => {
+  const scored = (score: number): HistoryHit => ({ ...hit('a', `m${score}`, 'x'), score })
+
+  it('drops a weak band entirely instead of returning noise', () => {
+    const hits = [scored(0.42), scored(0.35), scored(0.28)]
+    expect(filterSemanticHits(hits)).toEqual([])
+  })
+
+  it('keeps a middling band when it is the best available', () => {
+    const hits = [scored(0.55), scored(0.5), scored(0.47), scored(0.3)]
+    expect(filterSemanticHits(hits).map((h) => h.score)).toEqual([0.55, 0.5, 0.47])
+  })
+
+  it('keeps hits close to a strong best hit', () => {
+    const hits = [scored(0.78), scored(0.7), scored(0.6)]
+    expect(filterSemanticHits(hits).map((h) => h.score)).toEqual([0.78, 0.7])
+  })
+
+  it('returns nothing for an empty list', () => {
+    expect(filterSemanticHits([])).toEqual([])
   })
 })
 

@@ -51,6 +51,22 @@ export function mergeHistoryHits(
     .slice(0, Math.max(1, limit))
 }
 
+/**
+ * Semantic hits are cosine scores, and an embedding model gives every unrelated
+ * chunk a middling score. Keep only the strong band: a fixed floor plus a margin
+ * below the best hit, otherwise one vague query floods the result list.
+ */
+export function filterSemanticHits(
+  hits: HistoryHit[],
+  minScore = 0.45,
+  margin = 0.12,
+): HistoryHit[] {
+  if (hits.length === 0) return []
+  const best = hits[0].score
+  const cutoff = Math.max(minScore, best - margin)
+  return hits.filter((hit) => hit.score >= cutoff)
+}
+
 export interface HistoryGroup {
   convId: string
   title: string

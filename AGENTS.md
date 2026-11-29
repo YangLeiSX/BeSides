@@ -23,6 +23,7 @@ src/                    React UI + TypeScript core
     model-meta.ts      local model catalog + /models metadata detection
     title.ts           background conversation title generation
     history.ts         hybrid conversation search: RRF merge + embedding backfill
+    history-tools.ts   model-facing search_conversations / read_conversation tools
     providers/complete.ts  non-streaming completion for background jobs
     ipc.ts              typed wrappers over Tauri invoke (+ browser dev shim)
 src-tauri/
@@ -76,10 +77,10 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 ## Verification surface
 
 - TS unit: SSE parsing, three provider adapters, reasoning deltas, chunking/cosine/search, memory XML, embedding batch, memory pipeline repair, MCP header parsing.
-- TS live (`BESIDES_LIVE=1`): real streaming chat, real function-call round trip, real bge-m3 1024-dim embeddings, real memory extraction.
+- TS live (`BESIDES_LIVE=1`): real streaming chat, real function-call round trip, real bge-m3 1024-dim embeddings, real memory extraction, real model selection of `search_conversations` and answering from its result.
 - Rust unit: SSE/JSON-RPC parsing, SQLite round-trip, KB cosine search.
 - Rust live (`--ignored`): Gradio HTTP `tools/list` and uvx STDIO `tools/list` (proves no notification deadlock).
-- App self-test: send + SQLite save, KB create/embed/add/search/delete, MCP register/list/upload, history save → keyword + semantic search → archive/trash/restore/purge.
+- App self-test: send + SQLite save, KB create/embed/add/search/delete, MCP register/list/upload, history save → keyword + semantic search → archive/trash/restore/purge → the same `search_conversations` / `read_conversation` code path the model uses.
 - Visual: `npm run ui:check` seeds a demo transcript and screenshots chat/history/settings/MCP/KB/memory in dark, light, 760px and 420px. Screenshots land in `%TEMP%\besides-ui-shots`.
 - Known server-side blocker: MinerU `convert_handler` over Gradio MCP returns `pop index out of range` on this deployment; the native Gradio call works. See `progress.md`.
 
@@ -109,6 +110,9 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - `conv_chunks` rows are keyed by `(conv_id, msg_id, chunk_index)` and store the text hash plus embedding model. `put_embeddings` must drop writes whose hash no longer matches, so an embedding that finishes after an edit cannot resurrect old text.
 - The semantic index is best-effort background work: `indexHistory()` runs after each turn and at boot, and keyword search must keep working when the embedding endpoint is down or unconfigured.
 - History results jump to the exact message: `MessageRow` carries `data-msg-id`, and `openConversation(id, msgId)` scrolls and highlights it. Keep that contract when changing message rendering.
+- The model-facing history tools are built in, not MCP servers: `search_conversations` and `read_conversation` in `src/core/history-tools.ts`, gated by `settings.enableHistoryTool`. `search_conversations` excludes the active conversation (`excludeConvId`) and degrades to keyword-only when embeddings fail; `read_conversation` only returns user/assistant text and caps the window at 6000 chars / 800 chars per message. Keep both limits: the tool result goes straight into the model context.
+- All embedding requests go through `embedTexts` in `src/core/kb.ts`: one serialized queue plus a single retry on connection errors/429/5xx. Never call `/embeddings` directly, and never parallelize embedding calls — the self-hosted bge-m3 deployment resets connections under concurrency.
+- Semantic hits are cosine scores and every unrelated chunk gets a middling score. Always pass them through `filterSemanticHits` before RRF; otherwise one vague query floods the UI and the model with noise.
 - Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
 - KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.
 - Chat abort is a first-class path: adapters must return silently on `signal.aborted`, and `runChat` finalizes the partial assistant message. Do not turn aborts into error banners.

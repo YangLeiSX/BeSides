@@ -34,18 +34,59 @@ export interface EmbeddingConfig {
   model: string
 }
 
+let embeddingQueue: Promise<void> = Promise.resolve()
+
+/**
+ * All embedding calls go through one queue. The app has several callers
+ * (KB import, history backfill, search, memory), and a self-hosted bge-m3
+ * deployment drops requests when they arrive concurrently.
+ */
 export async function embedTexts(texts: string[], cfg: EmbeddingConfig): Promise<number[][]> {
   if (texts.length === 0) return []
+  const run = embeddingQueue.then(() => embedTextsNow(texts, cfg))
+  embeddingQueue = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+async function embedTextsNow(texts: string[], cfg: EmbeddingConfig): Promise<number[][]> {
   const fetchFn = await getFetch()
+  const url = joinUrl(cfg.baseUrl, 'embeddings')
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${cfg.apiKey}`,
+  }
   const batchSize = 50
   const out: number[][] = []
   for (let start = 0; start < texts.length; start += batchSize) {
     const batch = texts.slice(start, start + batchSize)
-    const res = await fetchFn(joinUrl(cfg.baseUrl, 'embeddings'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
-      body: JSON.stringify({ input: batch, model: cfg.model }),
-    })
+    const body = JSON.stringify({ input: batch, model: cfg.model })
+    // Self-hosted endpoints occasionally reset the connection; one retry is
+    // enough and saves a whole import/backfill from being thrown away.
+    let res: Response | null = null
+    let lastError: unknown = null
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        res = await fetchFn(url, { method: 'POST', headers, body })
+        if ((res.status === 429 || res.status >= 500) && attempt === 0) {
+          res = null
+          await delay(600)
+          continue
+        }
+        break
+      } catch (e) {
+        lastError = e
+        res = null
+        if (attempt === 0) await delay(600)
+      }
+    }
+    if (!res) {
+      throw new Error(
+        `embedding 请求失败：${lastError ? String(lastError) : '服务端持续返回错误'}`,
+      )
+    }
     if (!res.ok) {
       throw new Error(`embedding HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)
     }
@@ -60,6 +101,12 @@ export async function embedTexts(texts: string[], cfg: EmbeddingConfig): Promise
     out.push(...rows)
   }
   return out
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
 }
 
 export interface Scored {

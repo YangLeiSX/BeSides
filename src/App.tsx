@@ -22,12 +22,19 @@ import {
 } from './core/ipc'
 import { formatHeaderLines, parseHeaderLines } from './core/mcp-headers'
 import {
+  filterSemanticHits,
   groupHistoryHits,
   highlightParts,
   indexHistory,
   mergeHistoryHits,
   type MergedHistoryHit,
 } from './core/history'
+import {
+  HISTORY_TOOL_SCHEMAS,
+  isHistoryTool,
+  runHistoryTool,
+  toMillis,
+} from './core/history-tools'
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
 import { buildMemoryXml, MEMORY_TYPES, type MemoryEntry, type MemoryType } from './core/memory'
 import { runMemoryPipeline } from './core/memory-pipeline'
@@ -65,6 +72,8 @@ interface Settings {
   mineruBaseUrl: string
   providerTools: string[]
   enableMemory: boolean
+  /** Let the model call search_conversations / read_conversation. */
+  enableHistoryTool: boolean
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -76,6 +85,7 @@ const DEFAULT_SETTINGS: Settings = {
   mineruBaseUrl: 'http://127.0.0.1:7860/',
   providerTools: [],
   enableMemory: true,
+  enableHistoryTool: true,
 }
 
 const STORAGE_KEY = 'besides.settings.v1'
@@ -204,6 +214,8 @@ function migrateSettings(raw: Record<string, unknown>): Settings {
       typeof raw.mineruBaseUrl === 'string' ? raw.mineruBaseUrl : DEFAULT_SETTINGS.mineruBaseUrl,
     providerTools: Array.isArray(raw.providerTools) ? raw.providerTools.map(String) : [],
     enableMemory: typeof raw.enableMemory === 'boolean' ? raw.enableMemory : true,
+    enableHistoryTool:
+      typeof raw.enableHistoryTool === 'boolean' ? raw.enableHistoryTool : true,
   }
 }
 
@@ -248,15 +260,15 @@ function formatTime(ts: number): string {
 
 function formatDate(ts: number): string {
   if (!ts) return ''
-  const d = new Date(ts)
+  const d = new Date(toMillis(ts))
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
     d.getDate(),
-  ).padStart(2, '0')} ${formatTime(ts)}`
+  ).padStart(2, '0')} ${formatTime(d.getTime())}`
 }
 
 /** Days left before the 30-day trash retention window expires. */
 function trashDaysLeft(deletedAt: number): number {
-  const expires = deletedAt + 30 * 86_400_000
+  const expires = toMillis(deletedAt) + 30 * 86_400_000
   return Math.max(0, Math.ceil((expires - Date.now()) / 86_400_000))
 }
 
@@ -877,7 +889,7 @@ export default function App() {
             // Keyword results still stand when the embedding endpoint is offline.
           }
         }
-        if (!cancelled) setHistoryHits(mergeHistoryHits(keyword, semantic, 60))
+        if (!cancelled) setHistoryHits(mergeHistoryHits(keyword, filterSemanticHits(semantic), 60))
       } catch (e) {
         if (!cancelled) setError(String(e))
       } finally {
@@ -1049,6 +1061,7 @@ export default function App() {
     try {
       const toolSchemas: ToolSchema[] = [
         ...localToolSchemas(),
+        ...(settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []),
         ...tools.map((t) => ({
           name: t.name,
           description: t.description,
@@ -1239,6 +1252,12 @@ export default function App() {
               const localTool = findLocalTool(call.name)
               if (localTool) {
                 content = await localTool.run(call.args as Record<string, unknown>)
+              } else if (settings.enableHistoryTool && isHistoryTool(call.name)) {
+                content = await runHistoryTool(
+                  call.name,
+                  call.args as Record<string, unknown>,
+                  { embedding: settings.embedding, excludeConvId: activeId || undefined },
+                )
               } else if (call.name === 'query_knowledge_base') {
                 const query = String((call.args as { query?: string })?.query ?? '')
                 const kb = bases.find((b) => b.id === activeBase)
@@ -1800,16 +1819,40 @@ export default function App() {
         const model = settings.embedding.model
         const pending = (await api.historyIndexPending(model, 50)).filter((p) => p.convId === id)
         lines.push(`pending=${pending.length}`)
-        for (const msg of pending) {
-          const chunks = chunkText(msg.text)
-          const vectors = await embedTexts(chunks, settings.embedding)
-          await api.historyPutEmbeddings(id, msg.msgId, model, msg.hash, chunks, vectors)
+        try {
+          for (const msg of pending) {
+            const chunks = chunkText(msg.text)
+            const vectors = await embedTexts(chunks, settings.embedding)
+            await api.historyPutEmbeddings(id, msg.msgId, model, msg.hash, chunks, vectors)
+          }
+          const [queryVector] = await embedTexts(['侧边栏有多宽'], settings.embedding)
+          const semantic = await api.searchHistoryVectors(model, queryVector, 20)
+          lines.push(`semantic=${semantic.filter((h) => h.convId === id).length}`)
+          const stats = await api.historyIndexStats(model)
+          lines.push(`stats=${stats.indexed}/${stats.messages}`)
+        } catch (e) {
+          lines.push(`semanticError=${String(e)}`)
         }
-        const [queryVector] = await embedTexts(['侧边栏有多宽'], settings.embedding)
-        const semantic = await api.searchHistoryVectors(model, queryVector, 20)
-        lines.push(`semantic=${semantic.filter((h) => h.convId === id).length}`)
-        const stats = await api.historyIndexStats(model)
-        lines.push(`stats=${stats.indexed}/${stats.messages}`)
+
+        // Same code path the chat tool uses.
+        const toolSearch = JSON.parse(
+          await runHistoryTool(
+            'search_conversations',
+            { query: '自测历史标记' },
+            { embedding: settings.embedding },
+          ),
+        ) as { count?: number; results?: Array<{ conversationId?: string }> }
+        lines.push(
+          `toolSearch=${toolSearch.count ?? 0} hit=${toolSearch.results?.[0]?.conversationId === id}`,
+        )
+        const toolRead = JSON.parse(
+          await runHistoryTool(
+            'read_conversation',
+            { conversationId: id },
+            { embedding: settings.embedding },
+          ),
+        ) as { messages?: unknown[] }
+        lines.push(`toolRead=${toolRead.messages?.length ?? 0}`)
 
         await api.setConversationState([id], 'archive')
         const inActive = (await api.listConversations('active')).some((c) => c.id === id)
@@ -1891,6 +1934,13 @@ export default function App() {
     (c) => c.id === activeId,
   )?.title || '新对话'
   const toolErrorCount = Object.keys(toolErrors).length
+  const historyTools = settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []
+  const toolCount = tools.length + LOCAL_TOOLS.length + historyTools.length
+  const toolNames = [
+    ...tools.map((t) => t.name),
+    ...LOCAL_TOOLS.map((t) => t.name),
+    ...historyTools.map((t) => t.name),
+  ]
   const legacyMineruServers = servers.filter(
     (s) => s.id === 'mineru-gradio' || s.id === 'mineru-upload',
   )
@@ -2237,15 +2287,15 @@ export default function App() {
                   className={`control static${toolErrorCount > 0 ? ' warn' : ''}`}
                   onClick={() => setPage('mcp')}
                   title={
-                    tools.length > 0 || LOCAL_TOOLS.length > 0
-                      ? [...tools.map((t) => t.name), ...LOCAL_TOOLS.map((t) => t.name)].join('\n')
+                    toolCount > 0
+                      ? toolNames.join('\n')
                       : toolErrorCount > 0
                         ? 'MCP 连接失败，点开查看原因'
                         : '没有可用工具'
                   }
                 >
                   <Icon name="plug" size={15} />
-                  <span>工具 {tools.length + LOCAL_TOOLS.length}</span>
+                  <span>工具 {toolCount}</span>
                 </button>
               </div>
             </header>
@@ -2574,6 +2624,24 @@ export default function App() {
                     <span />
                   </button>
                 </div>
+                <div className="switch-row">
+                  <div>
+                    <div className="switch-title">允许模型检索历史对话</div>
+                    <div className="field-hint">
+                      提供 search_conversations 与 read_conversation 两个工具；回收站内容不会被读取。
+                    </div>
+                  </div>
+                  <button
+                    className={`switch${settings.enableHistoryTool ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={settings.enableHistoryTool}
+                    onClick={() =>
+                      setSettings({ ...settings, enableHistoryTool: !settings.enableHistoryTool })
+                    }
+                  >
+                    <span />
+                  </button>
+                </div>
               </Section>
 
               <Section title="嵌入" desc="bge-m3，OpenAI 兼容 /embeddings">
@@ -2884,22 +2952,30 @@ export default function App() {
               </div>
 
               <Section
-                title={`工具 · ${tools.length + LOCAL_TOOLS.length}`}
-                desc="本地工具始终可用，MCP 工具按服务命名空间隔离"
+                title={`工具 · ${toolCount}`}
+                desc="本地与历史工具始终可用，MCP 工具按服务命名空间隔离"
                 actions={
                   <button className="btn" onClick={() => void refreshAll()}>
                     <Icon name="refresh" size={15} /> 刷新
                   </button>
                 }
               >
-                {tools.length === 0 ? (
-                  <div className="empty-inline">
-                    {toolErrorCount > 0
-                      ? '已启用的服务都无法提供工具，原因见下方。'
-                      : '还没有可用工具。检查服务地址与 Headers 后点刷新。'}
-                  </div>
+                {toolCount === 0 ? (
+                  <div className="empty-inline">还没有可用工具。</div>
                 ) : (
                   <div className="tool-cloud">
+                    {LOCAL_TOOLS.map((t) => (
+                      <span className="tool-chip local" key={t.name} title={t.description}>
+                        <Icon name="spark" size={13} />
+                        {t.name}
+                      </span>
+                    ))}
+                    {historyTools.map((t) => (
+                      <span className="tool-chip local" key={t.name} title={t.description}>
+                        <Icon name="search" size={13} />
+                        {t.name}
+                      </span>
+                    ))}
                     {tools.map((t) => (
                       <span className="tool-chip" key={t.name} title={t.description}>
                         <Icon name="tool" size={13} />
@@ -2940,20 +3016,8 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                <div className="tool-cloud">
-                  {LOCAL_TOOLS.map((t) => (
-                    <span className="tool-chip local" key={t.name} title={t.description}>
-                      <Icon name="spark" size={13} />
-                      {t.name}
-                    </span>
-                  ))}
-                </div>
                 <div className="field-hint">
-                  本地工具：当前时间、四则运算、设备信息。它们不需要 MCP，也不会联网。
-                </div>
-                <div className="field-hint">
-                  这两个服务仅用于把 convert_handler 作为 MCP 工具暴露给模型；知识库导入已使用原生
-                  Gradio API，不再依赖它们。
+                  高亮的是内置工具：时间、计算、系统信息，以及历史对话检索；其余工具由 MCP 服务提供。
                 </div>
               </Section>
 
