@@ -116,12 +116,12 @@ fn mcp_remove_server(id: String, state: State<'_, McpState>, store: State<'_, St
 }
 
 #[tauri::command]
-fn mcp_list_tools(state: State<'_, McpState>) -> Result<mcp::ToolsResult, String> {
+async fn mcp_list_tools(state: State<'_, McpState>) -> Result<mcp::ToolsResult, String> {
     mcp::list_tools(&state).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn mcp_call_tool(server_id: String, name: String, args: Value, state: State<'_, McpState>) -> Result<Value, String> {
+async fn mcp_call_tool(server_id: String, name: String, args: Value, state: State<'_, McpState>) -> Result<Value, String> {
     mcp::call_tool(&state, &server_id, &name, args).map_err(|e| e.to_string())
 }
 
@@ -225,7 +225,7 @@ fn write_upload_file(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Resu
 }
 
 #[tauri::command]
-fn write_upload_file_base64(name: String, data: String, app: tauri::AppHandle) -> Result<String, String> {
+async fn write_upload_file_base64(name: String, data: String, app: tauri::AppHandle) -> Result<String, String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data.as_bytes())
@@ -234,7 +234,7 @@ fn write_upload_file_base64(name: String, data: String, app: tauri::AppHandle) -
 }
 
 #[tauri::command]
-fn copy_upload_file(src: String, app: tauri::AppHandle) -> Result<String, String> {
+async fn copy_upload_file(src: String, app: tauri::AppHandle) -> Result<String, String> {
     let source = std::path::Path::new(&src);
     if !source.is_file() {
         return Err(format!("文件不存在：{src}"));
@@ -269,7 +269,7 @@ fn copy_upload_file(src: String, app: tauri::AppHandle) -> Result<String, String
 }
 
 #[tauri::command]
-fn read_text_file(path: String) -> Result<String, String> {
+async fn read_text_file(path: String) -> Result<String, String> {
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if meta.len() > 40 * 1024 * 1024 {
         return Err("文本文件超过 40MB".to_string());
@@ -278,7 +278,7 @@ fn read_text_file(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn mineru_convert(
+async fn mineru_convert(
     file_path: String,
     base_url: String,
     tier: i64,
