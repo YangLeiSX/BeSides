@@ -1487,35 +1487,6 @@ export default function App() {
     }
   }
 
-  const registerMineru = async () => {
-    try {
-      const base = settings.mineruBaseUrl.replace(/\/+$/, '')
-      const dir = await api.uploadDir()
-      await api.saveServer({
-        id: 'mineru-gradio',
-        name: 'MinerU Gradio',
-        enabled: true,
-        transport: { type: 'http', url: `${base}/gradio_api/mcp/`, headers: {} },
-      })
-      await api.saveServer({
-        id: 'mineru-upload',
-        name: 'MinerU Upload',
-        enabled: true,
-        transport: {
-          type: 'stdio',
-          command: 'uvx',
-          args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', `${base}/`, dir],
-          env: {},
-        },
-      })
-      await refreshAll()
-      setError('')
-      setNotice('已注册 MinerU 的两个 MCP 服务')
-    } catch (e) {
-      setError(String(e))
-    }
-  }
-
   // Dev-only KB probe: real embeddings -> SQLite add -> cosine search -> cleanup.
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
@@ -1630,6 +1601,9 @@ export default function App() {
 
   const title = conversations.find((c) => c.id === activeId)?.title || '新对话'
   const toolErrorCount = Object.keys(toolErrors).length
+  const legacyMineruServers = servers.filter(
+    (s) => s.id === 'mineru-gradio' || s.id === 'mineru-upload',
+  )
   const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色' : '深色'
   const themeIcon: IconName = theme === 'system' ? 'monitor' : theme === 'light' ? 'sun' : 'moon'
 
@@ -2312,14 +2286,9 @@ export default function App() {
                 title={`工具 · ${tools.length + LOCAL_TOOLS.length}`}
                 desc="本地工具始终可用，MCP 工具按服务命名空间隔离"
                 actions={
-                  <>
-                    <button className="btn" onClick={() => void refreshAll()}>
-                      <Icon name="refresh" size={15} /> 刷新
-                    </button>
-                    <button className="btn primary" onClick={() => void registerMineru()}>
-                      <Icon name="spark" size={15} /> 注册 MinerU
-                    </button>
-                  </>
+                  <button className="btn" onClick={() => void refreshAll()}>
+                    <Icon name="refresh" size={15} /> 刷新
+                  </button>
                 }
               >
                 {tools.length === 0 ? (
@@ -2347,6 +2316,29 @@ export default function App() {
                     </div>
                   </div>
                 ))}
+                {legacyMineruServers.length > 0 && (
+                  <div className="alert-row info">
+                    <Icon name="spark" size={14} />
+                    <div>
+                      <strong>MinerU MCP 已不再需要</strong>
+                      <span>
+                        知识库解析已改用原生 Gradio API，这两个服务和相关工具可以删除。
+                      </span>
+                    </div>
+                    <button
+                      className="btn small"
+                      onClick={async () => {
+                        for (const s of legacyMineruServers) {
+                          await api.removeServer(s.id).catch(() => undefined)
+                        }
+                        await refreshAll()
+                        setNotice('已删除 MinerU MCP 服务')
+                      }}
+                    >
+                      删除
+                    </button>
+                  </div>
+                )}
                 <div className="tool-cloud">
                   {LOCAL_TOOLS.map((t) => (
                     <span className="tool-chip local" key={t.name} title={t.description}>
@@ -2359,8 +2351,8 @@ export default function App() {
                   本地工具：当前时间、四则运算、设备信息。它们不需要 MCP，也不会联网。
                 </div>
                 <div className="field-hint">
-                  知识库导入已使用原生 Gradio API，不再需要这两个 MCP 服务；这里注册仅用于把
-                  convert_handler 暴露给模型。
+                  这两个服务仅用于把 convert_handler 作为 MCP 工具暴露给模型；知识库导入已使用原生
+                  Gradio API，不再依赖它们。
                 </div>
               </Section>
 

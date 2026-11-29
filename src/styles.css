@@ -1818,6 +1818,18 @@ select {
   word-break: break-word;
 }
 
+.alert-row > .btn {
+  margin-left: auto;
+  align-self: center;
+  flex: 0 0 auto;
+}
+
+.alert-row.info {
+  color: var(--text-2);
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
 .server-error {
   display: flex;
   align-items: flex-start;
