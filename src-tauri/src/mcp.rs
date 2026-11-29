@@ -4,9 +4,15 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+
+/// Spawn console children (uvx/python MCP servers) without flashing a terminal.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(10);
 
@@ -173,6 +179,8 @@ fn send(
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null());
+                    #[cfg(windows)]
+                    cmd.creation_flags(CREATE_NO_WINDOW);
                     let mut child = cmd.spawn()?;
                     let stdout = child
                         .stdout
