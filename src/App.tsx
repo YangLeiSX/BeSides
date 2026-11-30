@@ -12,6 +12,7 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { chunkText, embedTexts } from './core/kb'
+import { buildChatMapItems, type ChatMapItem } from './core/chat-map'
 import { filesToImages, MAX_IMAGES, type ImageAttachment } from './core/images'
 import {
   api,
@@ -3728,22 +3729,9 @@ function ChatMap({
 }) {
   const [active, setActive] = useState('')
   const [marks, setMarks] = useState<
-    Array<{ id: string; role: string; top: number; height: number }>
+    Array<ChatMapItem & { top: number; height: number }>
   >([])
-  const items = messages.flatMap((message) => {
-    if (message.role !== 'user' && message.role !== 'assistant') return []
-    const text = messageText(message).replace(/\s+/g, ' ').trim()
-    if (!text) return []
-    return [
-      {
-        id: message.id,
-        role: message.role,
-        text,
-        summary: text.slice(0, 90),
-        at: message.createdAt,
-      },
-    ]
-  })
+  const items = buildChatMapItems(messages)
   const itemKey = items.map((item) => item.id).join('|')
 
   useEffect(() => {
@@ -3791,10 +3779,9 @@ function ChatMap({
         const rawTop = nodeRect.top - rect.top + el.scrollTop
         return [
           {
-            id: item.id,
-            role: item.role,
+            ...item,
             top: Math.max(0, (rawTop / total) * track),
-            height: Math.max(3, (nodeRect.height / total) * track - 2),
+            height: Math.max(item.kind === 'tool' ? 2 : 3, (nodeRect.height / total) * track - 2),
           },
         ]
       })
@@ -3827,10 +3814,10 @@ function ChatMap({
           {marks.map((mark) => (
             <button
               key={mark.id}
-              className={`map-block ${mark.role}${mark.id === active ? ' active' : ''}`}
+              className={`map-block ${mark.kind}${mark.error ? ' error' : ''}${mark.running ? ' running' : ''}${mark.id === active ? ' active' : ''}`}
               style={{ top: `${mark.top}px`, height: `${mark.height}px` }}
-              title={items.find((item) => item.id === mark.id)?.summary}
-              aria-label={items.find((item) => item.id === mark.id)?.summary}
+              title={mark.summary}
+              aria-label={mark.summary}
               onClick={() => jump(mark.id)}
             />
           ))}
@@ -3848,11 +3835,14 @@ function ChatMap({
             {items.map((item) => (
               <button
                 key={item.id}
-                className={`map-row${item.id === active ? ' active' : ''}`}
+                className={`map-row ${item.kind}${item.error ? ' error' : ''}${item.running ? ' running' : ''}${item.id === active ? ' active' : ''}`}
                 onClick={() => jump(item.id)}
               >
-                <span className="map-role">{item.role === 'user' ? '你' : 'AI'}</span>
+                <span className="map-role">
+                  {item.kind === 'user' ? '你' : item.kind === 'assistant' ? 'AI' : '工具'}
+                </span>
                 <span className="map-summary">{item.summary}</span>
+                {item.error && <span className="map-flag">错误</span>}
                 <time>{formatTime(item.at)}</time>
               </button>
             ))}

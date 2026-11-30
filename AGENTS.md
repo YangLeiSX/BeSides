@@ -18,6 +18,7 @@ src/                    React UI + TypeScript core
     sse.ts              SSE frame parsing
     providers/          openai-chat / openai-responses / anthropic adapters
     kb.ts               chunking, embeddings, cosine search helpers
+    chat-map.ts         minimap/outline model (user/assistant/tool rows)
     images.ts           image downscale/re-encode and data-URL helpers
     memory.ts           memory types, XML injection, pipeline prompts
     memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration (serialized queue)
@@ -120,7 +121,7 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - History results jump to the exact message: `MessageRow` carries `data-msg-id`, and `openConversation(id, msgId)` scrolls and highlights it. Keep that contract when changing message rendering.
 - Images are `ImagePart` message parts holding a downscaled `data:image/...` URL (max edge 1568px, WebP preferred). `src/core/images.ts` does the resize; the composer supports picker, paste and drag-drop. Every provider adapter must convert image parts (`image_url` for Chat, `input_image` for Responses, base64 `image` blocks for Anthropic); never send images on assistant/tool messages.
 - Image text is intentionally invisible to `messageText`: history search, memory, titles and copy operate on text only. Render images separately (`MessageImage` with a click-to-zoom lightbox).
-- The chat map rail (`ChatMap`) derives one summary from each user/assistant message, positions blocks proportionally from rendered rects, and jumps via `data-msg-id`. It lives beside `.messages` inside `.thread-wrap`; keep that wrapper when changing chat layout.
+- The chat map rail (`ChatMap`) is built by `src/core/chat-map.ts` from user/assistant text plus tool call/result rows. Tool rows are a separate `tool` kind with an amber `--tool` token, error/running state and a bounded result snippet; without them the rail shows gaps where tools ran. Blocks are positioned proportionally from rendered rects and jump via `data-msg-id`. It lives beside `.messages` inside `.thread-wrap`; keep that wrapper when changing chat layout.
 - Returning to the chat page must scroll to the bottom unless a history jump is pending (`focusMessageId`); the chat DOM unmounts on page switches, so a `[messages]`-only scroll effect is not enough.
 - The model-facing history tools are built in, not MCP servers: `search_conversations` and `read_conversation` in `src/core/history-tools.ts`, gated by `settings.enableHistoryTool`. `search_conversations` excludes the active conversation (`excludeConvId`) and degrades to keyword-only when embeddings fail; `read_conversation` only returns user/assistant text and caps the window at 6000 chars / 800 chars per message. Keep both limits: the tool result goes straight into the model context.
 - All embedding requests go through `embedTexts` in `src/core/kb.ts`: one serialized queue plus a single retry on connection errors/429/5xx. Never call `/embeddings` directly, and never parallelize embedding calls — the self-hosted bge-m3 deployment resets connections under concurrency.

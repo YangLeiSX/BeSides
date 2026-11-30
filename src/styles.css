@@ -32,6 +32,8 @@
   --ok: #86cfae;
   --ok-soft: rgba(90, 200, 150, 0.12);
   --warn: #e8b878;
+  --tool: #d7a45f;
+  --tool-soft: rgba(215, 164, 95, 0.14);
 
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.025) inset;
   --shadow-float: 0 18px 44px -22px rgba(0, 0, 0, 0.85), 0 2px 8px rgba(0, 0, 0, 0.28);
@@ -69,6 +71,8 @@
   --ok: #20795b;
   --ok-soft: rgba(32, 121, 91, 0.09);
   --warn: #9a6a1c;
+  --tool: #8a5a12;
+  --tool-soft: rgba(138, 90, 18, 0.1);
 
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.8) inset;
   --shadow-float: 0 18px 40px -26px rgba(46, 40, 28, 0.5), 0 2px 6px rgba(46, 40, 28, 0.08);
@@ -2698,6 +2702,37 @@ select {
   opacity: 0.8;
 }
 
+/* Tool calls have no text of their own; their own hue fills the rail gap. */
+.map-block.tool {
+  width: 5px;
+  min-height: 2px;
+  background: var(--tool);
+  opacity: 0.65;
+}
+
+.map-block.tool.error {
+  background: var(--danger);
+}
+
+.map-block.tool.running {
+  animation: map-pulse 1.35s ease-in-out infinite;
+}
+
+.map-block.tool.active {
+  animation: none;
+  opacity: 1;
+}
+
+@keyframes map-pulse {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
 .map-block:hover {
   width: 10px;
   opacity: 1;
@@ -2763,6 +2798,24 @@ select {
 .map-row.active {
   background: var(--accent-soft);
   color: var(--text);
+}
+
+.map-row.tool .map-role {
+  color: var(--tool);
+}
+
+.map-row.tool:hover {
+  background: var(--tool-soft);
+}
+
+.map-row.tool.error .map-summary {
+  color: var(--danger);
+}
+
+.map-flag {
+  flex: 0 0 auto;
+  color: var(--danger);
+  font-size: 10.5px;
 }
 
 .map-role {
