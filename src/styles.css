@@ -2672,6 +2672,30 @@ select {
   min-width: 0;
 }
 
+.to-bottom {
+  position: absolute;
+  right: 34px;
+  bottom: 14px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  animation: rise 0.16s ease-out both;
+}
+
+.to-bottom:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
 .chat-map {
   position: relative;
   flex: 0 0 24px;

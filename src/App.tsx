@@ -735,8 +735,10 @@ export default function App() {
   /** A just-created KB id that must survive the stale `bases` state. */
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
-  /** Follow late image layout after a message change, without hijacking old scrolls. */
-  const autoStick = useRef(false)
+  /** Whether the transcript should keep following streaming output. */
+  const stickToBottom = useRef(true)
+  const [following, setFollowing] = useState(true)
+  const scrollFrame = useRef(0)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const historyInputRef = useRef<HTMLInputElement>(null)
@@ -749,6 +751,33 @@ export default function App() {
     : null
   const utilityProvider = utilitySelection?.provider ?? activeProvider
   const utilityModel = utilitySelection?.model ?? activeModel
+
+  /** Keep the ref and the rendered "回到底部" hint in sync. */
+  const markFollowing = (next: boolean) => {
+    stickToBottom.current = next
+    setFollowing((prev) => (prev === next ? prev : next))
+  }
+
+  /** Only a real scroll can pause follow mode; token deltas never touch it. */
+  const onMessagesScroll = () => {
+    const el = messagesRef.current
+    if (!el) return
+    // Update the ref synchronously so a token arriving before the next frame
+    // cannot snap the reader back down.
+    stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+    if (scrollFrame.current) return
+    scrollFrame.current = window.requestAnimationFrame(() => {
+      scrollFrame.current = 0
+      setFollowing(stickToBottom.current)
+    })
+  }
+
+  const scrollToBottom = () => {
+    const el = messagesRef.current
+    if (!el) return
+    markFollowing(true)
+    el.scrollTop = el.scrollHeight
+  }
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings))
@@ -774,14 +803,14 @@ export default function App() {
 
   useEffect(() => {
     const el = messagesRef.current
-    if (!el) return
-    autoStick.current = true
+    // Streaming rewrites `messages` on every token; never drag a reader back
+    // down once they scrolled away.
+    if (!el || !stickToBottom.current) return
     el.scrollTop = el.scrollHeight
     // Images decode after layout; re-pin once the height settles.
     const timers = [120, 500].map((ms) =>
       window.setTimeout(() => {
-        el.scrollTop = el.scrollHeight
-        if (ms === 500) autoStick.current = false
+        if (stickToBottom.current) el.scrollTop = el.scrollHeight
       }, ms),
     )
     return () => timers.forEach((timer) => window.clearTimeout(timer))
@@ -790,25 +819,38 @@ export default function App() {
   useEffect(() => {
     const onImage = () => {
       const el = messagesRef.current
-      if (el && autoStick.current) el.scrollTop = el.scrollHeight
+      if (el && stickToBottom.current) el.scrollTop = el.scrollHeight
     }
     window.addEventListener('besides:image-loaded', onImage)
     return () => window.removeEventListener('besides:image-loaded', onImage)
   }, [])
 
+  useEffect(
+    () => () => {
+      if (scrollFrame.current) window.cancelAnimationFrame(scrollFrame.current)
+    },
+    [],
+  )
+
   useEffect(() => {
     const el = messagesRef.current
     if (!el) return
+    markFollowing(true)
     el.scrollTop = el.scrollHeight
   }, [page])
 
   // The chat DOM unmounts when another page is shown; coming back must land at
-  // the end of the transcript, not the top.
+  // the end of the transcript, not the top. Deliberately does not depend on
+  // `focusMessageId`: clearing a history jump must not yank the view back down.
   useEffect(() => {
     if (page !== 'chat' || focusMessageId) return
     const el = messagesRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [page, loadingConversation, focusMessageId])
+    if (el) {
+      markFollowing(true)
+      el.scrollTop = el.scrollHeight
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, loadingConversation])
 
   useEffect(() => {
     if (!mapOpen) return
@@ -1008,6 +1050,8 @@ export default function App() {
       const parsed = raw ? (JSON.parse(raw) as Message[]) : []
       if (!Array.isArray(parsed)) throw new Error('会话数据格式无效')
       viewTokenRef.current += 1
+      // A history jump reads from the middle; following would fight the jump.
+      markFollowing(!focusMsgId)
       setActiveId(id)
       setMessages(parsed)
       setFocusMessageId(focusMsgId)
@@ -1023,6 +1067,7 @@ export default function App() {
     viewTokenRef.current += 1
     setLoadingConversation(false)
     setActiveId('')
+    markFollowing(true)
     setMessages([])
     setPage('chat')
     setError('')
@@ -1035,6 +1080,7 @@ export default function App() {
     viewTokenRef.current += 1
     setLoadingConversation(false)
     setActiveId('')
+    markFollowing(true)
     setMessages([])
   }
 
@@ -1119,6 +1165,8 @@ export default function App() {
       setError('当前模型没有填写模型 ID，请在设置中补全')
       return
     }
+    // Sending is an explicit request to watch the new output.
+    markFollowing(true)
     let convo: Message[] = base
     let ok = true
     let aborted = false
@@ -1574,6 +1622,7 @@ export default function App() {
     viewTokenRef.current += 1
     setLoadingConversation(false)
     setActiveId(newId)
+    markFollowing(true)
     setMessages(slice)
     await reloadConversations()
     setPage('chat')
@@ -2481,7 +2530,7 @@ export default function App() {
                 open={mapOpen}
                 onClose={() => setMapOpen(false)}
               />
-              <div className="messages" ref={messagesRef}>
+              <div className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
               {messages.length === 0 ? (
                 <div className="empty">
                   <div className="empty-mark">B</div>
@@ -2516,6 +2565,7 @@ export default function App() {
                       focus={m.id === focusMessageId}
                       copied={copiedId === m.id}
                       isLast={index === messages.length - 1}
+                      follow={following}
                       onCopy={() => void copyMessage(m)}
                       onRegenerate={() => void regenerate()}
                       onEdit={(text) => void editAndRerun(m.id, text)}
@@ -2525,6 +2575,12 @@ export default function App() {
                 </div>
               )}
               </div>
+              {!following && messages.length > 0 && (
+                <button className="to-bottom" onClick={scrollToBottom} aria-label="回到底部">
+                  <Icon name="chevron" size={14} />
+                  回到底部
+                </button>
+              )}
             </div>
 
             <div
@@ -3897,6 +3953,7 @@ function MessageRow({
   focus,
   copied,
   isLast,
+  follow,
   onCopy,
   onRegenerate,
   onEdit,
@@ -3907,6 +3964,7 @@ function MessageRow({
   focus: boolean
   copied: boolean
   isLast: boolean
+  follow: boolean
   onCopy: () => void
   onRegenerate: () => void
   onEdit: (text: string) => void
@@ -4006,7 +4064,15 @@ function MessageRow({
                 return <MessageImage key={i} part={p} />
               }
               if (p.type === 'reasoning') {
-                return <ReasoningBlock key={i} text={p.text} streaming={streaming} hasAnswer={hasAnswer} />
+                return (
+                  <ReasoningBlock
+                    key={i}
+                    text={p.text}
+                    streaming={streaming}
+                    hasAnswer={hasAnswer}
+                    follow={follow}
+                  />
+                )
               }
               if (p.type === 'tool_call') {
                 return (
@@ -4059,15 +4125,29 @@ function ReasoningBlock({
   text,
   streaming,
   hasAnswer,
+  follow,
 }: {
   text: string
   streaming: boolean
   hasAnswer: boolean
+  follow: boolean
 }) {
   const [open, setOpen] = useState(streaming && !hasAnswer)
+  const collapsed = useRef(false)
   useEffect(() => {
-    if (!streaming || hasAnswer) setOpen(false)
-  }, [streaming, hasAnswer])
+    if (streaming && !hasAnswer) {
+      setOpen(true)
+      collapsed.current = false
+      return
+    }
+    // The answer started. Collapse as usual, but hold off while the reader has
+    // scrolled up into the reasoning text; closing then would move the page
+    // under them. Once they return to the bottom, fold it.
+    if (follow && !collapsed.current) {
+      setOpen(false)
+      collapsed.current = true
+    }
+  }, [streaming, hasAnswer, follow])
   return (
     <details
       className={`reasoning${streaming && !hasAnswer ? ' live' : ''}`}
