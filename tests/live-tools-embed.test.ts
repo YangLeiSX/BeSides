@@ -9,7 +9,7 @@ import type { ProviderConfig } from '../src/core/providers/types'
 function readEnv(): Record<string, string> {
   const out: Record<string, string> = {}
   try {
-    for (const line of readFileSync('.env', 'utf8').split(/\r?\n/)) {
+    for (const line of readFileSync((process.env.BESIDES_ENV_PATH ?? '.env'), 'utf8').split(/\r?\n/)) {
       const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$/)
       if (m) out[m[1]] = m[2].trim().replace(/^["']|["']$/g, '')
     }

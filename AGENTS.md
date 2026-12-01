@@ -77,17 +77,20 @@ refs/                   cloned reference repos (not part of this project's build
 | `npm run tauri dev` | desktop dev mode |
 | `cd src-tauri && cargo test` | Rust unit tests |
 | `cd src-tauri && cargo test -- --ignored` | live MCP tests (needs MinerU + uvx) |
-| `BESIDES_LIVE=1 npx vitest run tests/live-*.test.ts` | live chat / tools / embeddings / memory against `.env` |
+| `BESIDES_LIVE=1 npx vitest run tests/live` | live chat / tools / embeddings / memory against `.env` (`BESIDES_ENV_PATH` when it lives outside the repo) |
 | `npm run ui:check` | screenshot the Web UI (needs `npm run dev` + Edge/Chrome) |
 | `npm run perf:stream` | streaming-render probe (starts its own dev server + fake SSE provider; needs Edge/Chrome) |
 | `npm run tauri:build` | release bundles |
 
-On Windows PowerShell use `$env:BESIDES_LIVE='1'; npx vitest run tests/live-*.test.ts`.
+On Windows PowerShell use `$env:BESIDES_LIVE='1'; npx vitest run tests/live`. Both the live suite and the
+self-test read `BESIDES_ENV_PATH` (tests) / `VITE_BESIDES_ENV_PATH` (app) and otherwise fall back to `.env`
+at the repo root; point the variable at an external `.env` instead of editing paths in code.
 
 ### End-to-end self-test inside the real app
 
 ```powershell
 $env:VITE_BESIDES_SELFTEST='1'; npm run tauri dev
+# .env outside the repo? add: $env:VITE_BESIDES_ENV_PATH='D:\path\to\.env'
 ```
 
 It drives the real send path, KB add/search (real embeddings), and MCP registration/upload, then writes

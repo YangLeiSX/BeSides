@@ -21,7 +21,7 @@ export async function bootstrapEnvSettings(
   setError: (text: string) => void,
 ): Promise<void> {
   try {
-    const envPath = import.meta.env.VITE_BESIDES_ENV_PATH ?? 'D:\\Sides\\.env'
+    const envPath = import.meta.env.VITE_BESIDES_ENV_PATH ?? '.env'
     const env = await api.loadEnv(envPath)
     const baseUrl = (env.LLM_BASE_URL ?? '').trim()
     const model = (env.LLM_MODEL_ID ?? '').trim()
