@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { chunkText, embedTexts } from './core/kb'
 import {
-  clampImageTurns,
   filesToImages,
-  IMAGE_KEEP_MAX,
-  IMAGE_KEEP_MIN,
   MAX_IMAGES,
   trimHistoryImages,
   type ImageAttachment,
@@ -35,7 +32,7 @@ import {
 } from './core/memory'
 import { enqueueMemoryPipeline, runMemoryGatekeeper } from './core/memory-pipeline'
 import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
-import { adapters, type ProviderConfig } from './core/providers'
+import { adapters } from './core/providers'
 import { generateTitle } from './core/title'
 import { detectModelMeta, inferModelMeta } from './core/model-meta'
 import { getFetch, joinUrl } from './core/http'
@@ -44,7 +41,6 @@ import type {
   ImagePart,
   Message,
   MessagePart,
-  ReasoningEffort,
   StreamEvent,
   ToolSchema,
 } from './core/types'
@@ -61,53 +57,6 @@ type Page = 'chat' | 'history' | 'settings' | 'mcp' | 'kb' | 'memory'
 type HistoryTab = 'search' | 'archived' | 'trash' | 'memory'
 type ThemeMode = 'system' | 'light' | 'dark'
 
-interface ModelSetting {
-  id: string
-  model: string
-  contextWindow?: number
-  maxOutputTokens?: number
-  supportsReasoning?: boolean
-  reasoningEffort?: ReasoningEffort
-}
-
-interface ProviderSetting extends ProviderConfig {
-  models: ModelSetting[]
-}
-
-interface Settings {
-  providers: ProviderSetting[]
-  /** Model entry id, unique across all providers. */
-  activeModelId: string
-  /** Empty means "follow the active chat model". */
-  utilityModelId: string
-  systemPrompt: string
-  embedding: { baseUrl: string; apiKey: string; model: string }
-  mineruBaseUrl: string
-  providerTools: string[]
-  enableMemory: boolean
-  /** Let the model call memory_save / memory_archive. */
-  enableMemoryTools: boolean
-  /** Let the model call search_conversations / read_conversation. */
-  enableHistoryTool: boolean
-  /** How many recent image-bearing user messages keep their images per request. */
-  historyImageTurns: number
-}
-
-const DEFAULT_SETTINGS: Settings = {
-  providers: [],
-  activeModelId: '',
-  utilityModelId: '',
-  systemPrompt: '',
-  embedding: { baseUrl: '', apiKey: '', model: 'bge-m3' },
-  mineruBaseUrl: 'http://127.0.0.1:7860/',
-  providerTools: [],
-  enableMemory: true,
-  enableMemoryTools: true,
-  enableHistoryTool: true,
-  historyImageTurns: 2,
-}
-
-const STORAGE_KEY = 'besides.settings.v1'
 const THEME_KEY = 'besides.theme.v1'
 const MEMORY_LABEL: Record<string, string> = {
   identity: '身份',
@@ -115,7 +64,6 @@ const MEMORY_LABEL: Record<string, string> = {
   voice: '语气',
   instruction: '指令',
 }
-const uid = () => (globalThis.crypto?.randomUUID?.() ?? String(Date.now() + Math.random()))
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 const NAV: Array<{ id: Page; label: string; icon: IconName }> = [
@@ -127,132 +75,16 @@ const NAV: Array<{ id: Page; label: string; icon: IconName }> = [
   { id: 'memory', label: '长期记忆', icon: 'brain' },
 ]
 
-function loadSettings(): Settings {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) return migrateSettings(JSON.parse(raw) as Record<string, unknown>)
-  } catch {
-    // ignore
-  }
-  return DEFAULT_SETTINGS
-}
-
-type LegacyProvider = Record<string, unknown> & {
-  models?: unknown
-  model?: unknown
-  contextWindow?: unknown
-  maxOutputTokens?: unknown
-  supportsReasoning?: unknown
-  reasoningEffort?: unknown
-}
-
-function migrateSettings(raw: Record<string, unknown>): Settings {
-  const rawProviders = Array.isArray(raw.providers) ? (raw.providers as LegacyProvider[]) : []
-  const providers: ProviderSetting[] = rawProviders.map((p) => {
-    const rawModels = Array.isArray(p.models) ? p.models : []
-    const looksStructured =
-      rawModels.length > 0 && typeof rawModels[0] === 'object' && rawModels[0] !== null
-    const baseMeta = {
-      contextWindow: typeof p.contextWindow === 'number' ? p.contextWindow : undefined,
-      maxOutputTokens: typeof p.maxOutputTokens === 'number' ? p.maxOutputTokens : undefined,
-      supportsReasoning:
-        typeof p.supportsReasoning === 'boolean' ? p.supportsReasoning : undefined,
-      reasoningEffort: p.reasoningEffort as ReasoningEffort | undefined,
-    }
-    const models: ModelSetting[] = looksStructured
-      ? (rawModels as Array<Record<string, unknown>>).map((m) => ({
-          id: String(m.id ?? uid()),
-          model: String(m.model ?? m.name ?? ''),
-          contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : baseMeta.contextWindow,
-          maxOutputTokens:
-            typeof m.maxOutputTokens === 'number' ? m.maxOutputTokens : baseMeta.maxOutputTokens,
-          supportsReasoning:
-            typeof m.supportsReasoning === 'boolean'
-              ? m.supportsReasoning
-              : baseMeta.supportsReasoning,
-          reasoningEffort: (m.reasoningEffort as ReasoningEffort | undefined) ?? baseMeta.reasoningEffort,
-        }))
-      : [
-          ...new Set([
-            ...(typeof p.model === 'string' && p.model ? [p.model] : []),
-            ...rawModels.map(String),
-          ]),
-        ]
-          .filter((id) => id.trim())
-          .map((model) => ({ id: uid(), model, ...baseMeta }))
-    return {
-      id: String(p.id ?? uid()),
-      name: String(p.name ?? '供应商'),
-      protocol: (p.protocol as ProviderConfig['protocol']) ?? 'openai-chat',
-      baseUrl: String(p.baseUrl ?? ''),
-      apiKey: String(p.apiKey ?? ''),
-      models,
-    }
-  })
-
-  const findModel = (id: string) =>
-    providers.flatMap((p) => p.models.map((m) => ({ p, m }))).find(({ m }) => m.id === id)
-
-  let activeModelId = typeof raw.activeModelId === 'string' ? raw.activeModelId : ''
-  if (!findModel(activeModelId)) {
-    const legacyProvider = providers.find((p) => p.id === raw.activeId)
-    activeModelId = (legacyProvider ?? providers[0])?.models[0]?.id ?? ''
-  }
-
-  let utilityModelId = typeof raw.utilityModelId === 'string' ? raw.utilityModelId : ''
-  if (!findModel(utilityModelId)) {
-    utilityModelId = ''
-    const legacyProvider = providers.find((p) => p.id === raw.utilityProviderId)
-    const legacyModel = typeof raw.utilityModel === 'string' ? raw.utilityModel.trim() : ''
-    if (legacyProvider) {
-      if (legacyModel) {
-        let match = legacyProvider.models.find((m) => m.model === legacyModel)
-        if (!match) {
-          match = { id: uid(), model: legacyModel }
-          legacyProvider.models.push(match)
-        }
-        utilityModelId = match.id
-      } else {
-        // Old settings could point at a provider without a model; use its default
-        // instead of silently falling back to the chat model.
-        utilityModelId = legacyProvider.models[0]?.id ?? ''
-      }
-    }
-  }
-
-  return {
-    providers,
-    activeModelId,
-    utilityModelId,
-    systemPrompt: typeof raw.systemPrompt === 'string' ? raw.systemPrompt : '',
-    embedding:
-      raw.embedding && typeof raw.embedding === 'object'
-        ? { ...DEFAULT_SETTINGS.embedding, ...(raw.embedding as Settings['embedding']) }
-        : DEFAULT_SETTINGS.embedding,
-    mineruBaseUrl:
-      typeof raw.mineruBaseUrl === 'string' ? raw.mineruBaseUrl : DEFAULT_SETTINGS.mineruBaseUrl,
-    providerTools: Array.isArray(raw.providerTools) ? raw.providerTools.map(String) : [],
-    enableMemory: typeof raw.enableMemory === 'boolean' ? raw.enableMemory : true,
-    enableMemoryTools:
-      typeof raw.enableMemoryTools === 'boolean' ? raw.enableMemoryTools : true,
-    enableHistoryTool:
-      typeof raw.enableHistoryTool === 'boolean' ? raw.enableHistoryTool : true,
-    historyImageTurns: clampImageTurns(
-      typeof raw.historyImageTurns === 'number' ? raw.historyImageTurns : 2,
-    ),
-  }
-}
-
-function findModelSelection(
-  settings: Settings,
-  id: string,
-): { provider: ProviderSetting; model: ModelSetting } | null {
-  for (const provider of settings.providers) {
-    const model = provider.models.find((m) => m.id === id)
-    if (model) return { provider, model }
-  }
-  return null
-}
+import {
+  findModelSelection,
+  loadSettings,
+  STORAGE_KEY,
+  uid,
+  type ModelSetting,
+  type ProviderSetting,
+  type Settings,
+} from './core/settings'
+import { SettingsPage } from './pages/SettingsPage'
 
 function maskTransport(transport: McpServerConfig['transport']): unknown {
   if (transport.type === 'stdio') return transport
@@ -2346,362 +2178,23 @@ export default function App() {
         )}
 
         {page === 'settings' && (
-          <div className="page-wrap">
-            <div className="page">
-              <div className="page-head">
-                <h2>设置</h2>
-                <p>模型、后台任务与知识库的默认配置</p>
-              </div>
-
-              <Section
-                title="供应商"
-                desc="一个供应商可配置多个模型，共用 Base URL 与 Key"
-                actions={
-                  <>
-                    <button
-                      className="btn"
-                      disabled={testing || !settings.activeModelId}
-                      onClick={() => void testConnection()}
-                    >
-                      {testing ? '测试中…' : '测试当前模型'}
-                    </button>
-                    <button
-                      className="btn"
-                      onClick={() => {
-                        const providerId = uid()
-                        const modelId = uid()
-                        setSettings((s) => ({
-                          ...s,
-                          providers: [
-                            ...s.providers,
-                            {
-                              id: providerId,
-                              name: '新供应商',
-                              protocol: 'openai-chat',
-                              baseUrl: '',
-                              apiKey: '',
-                              models: [{ id: modelId, model: '', reasoningEffort: 'default' }],
-                            },
-                          ],
-                          activeModelId: s.activeModelId || modelId,
-                        }))
-                      }}
-                    >
-                      <Icon name="plus" size={15} /> 添加
-                    </button>
-                  </>
-                }
-              >
-                {testResult && (
-                  <div className={`test-result${/成功/.test(testResult) ? ' ok' : testResult ? ' danger' : ''}`}>
-                    {testResult}
-                  </div>
-                )}
-                {settings.providers.length === 0 && (
-                  <div className="empty-inline">还没有供应商，点右上角添加，手动填写 Base URL、模型和 Key。</div>
-                )}
-                {settings.providers.map((p) => (
-                  <div className="provider-card" key={p.id}>
-                    <div className="provider-head">
-                      <span
-                        className={`dot${p.models.some((m) => m.id === settings.activeModelId) ? ' on' : ''}`}
-                      />
-                      <input
-                        className="provider-name"
-                        value={p.name}
-                        onChange={(e) => patchProvider(p.id, { name: e.target.value })}
-                      />
-                      <select
-                        value={p.protocol}
-                        onChange={(e) => patchProvider(p.id, { protocol: e.target.value as ProviderConfig['protocol'] })}
-                      >
-                        <option value="openai-chat">Chat Completions</option>
-                        <option value="openai-responses">Responses</option>
-                        <option value="anthropic">Anthropic</option>
-                      </select>
-                      <button className="btn small" onClick={() => void fetchModels(p)}>
-                        <Icon name="refresh" size={14} /> 拉取模型
-                      </button>
-                      <button
-                        className="icon-btn danger"
-                        aria-label="删除供应商"
-                        onClick={() => removeProvider(p.id)}
-                      >
-                        <Icon name="trash" size={15} />
-                      </button>
-                    </div>
-                    <div className="provider-grid provider-endpoint">
-                      <Field label="Base URL">
-                        <input value={p.baseUrl} onChange={(e) => patchProvider(p.id, { baseUrl: e.target.value })} />
-                      </Field>
-                      <Field label="API Key">
-                        <input
-                          type="password"
-                          value={p.apiKey}
-                          onChange={(e) => patchProvider(p.id, { apiKey: e.target.value })}
-                        />
-                      </Field>
-                    </div>
-                    {modelFetchStatus[p.id] && (
-                      <div className="field-hint">{modelFetchStatus[p.id]}</div>
-                    )}
-                    <div className="model-list">
-                      {p.models.map((m) => (
-                        <div className="model-row" key={m.id}>
-                          <Field label="模型 ID">
-                            <input
-                              value={m.model}
-                              placeholder="例如 Qwen3.8-Flash-Next"
-                              list={`models-${p.id}`}
-                              onChange={(e) => patchModel(p.id, m.id, { model: e.target.value })}
-                              onBlur={() => {
-                                if (m.contextWindow || m.maxOutputTokens) return
-                                const meta = inferModelMeta(m.model, p.protocol)
-                                patchModel(p.id, m.id, {
-                                  contextWindow: meta.contextWindow,
-                                  maxOutputTokens: meta.maxOutputTokens,
-                                  supportsReasoning: meta.supportsReasoning,
-                                })
-                              }}
-                            />
-                          </Field>
-                          <Field label="上下文">
-                            <input
-                              type="number"
-                              min={0}
-                              value={m.contextWindow ?? ''}
-                              onChange={(e) =>
-                                patchModel(p.id, m.id, {
-                                  contextWindow: Number(e.target.value) > 0 ? Number(e.target.value) : undefined,
-                                })
-                              }
-                            />
-                          </Field>
-                          <Field label="最大输出">
-                            <input
-                              type="number"
-                              min={0}
-                              value={m.maxOutputTokens ?? ''}
-                              onChange={(e) =>
-                                patchModel(p.id, m.id, {
-                                  maxOutputTokens: Number(e.target.value) > 0 ? Number(e.target.value) : undefined,
-                                })
-                              }
-                            />
-                          </Field>
-                          <Field label="思考强度">
-                            <select
-                              value={m.reasoningEffort ?? 'default'}
-                              onChange={(e) =>
-                                patchModel(p.id, m.id, {
-                                  reasoningEffort: e.target.value as ReasoningEffort,
-                                })
-                              }
-                            >
-                              <option value="default">默认</option>
-                              <option value="off">关闭</option>
-                              <option value="low">低</option>
-                              <option value="medium">中</option>
-                              <option value="high">高</option>
-                            </select>
-                          </Field>
-                          <button className="btn small model-detect" onClick={() => void detectModel(p, m)}>
-                            <Icon name="spark" size={14} /> 检测
-                          </button>
-                          <button
-                            className="icon-btn danger"
-                            aria-label="删除模型"
-                            onClick={() => removeModel(p.id, m.id)}
-                          >
-                            <Icon name="trash" size={15} />
-                          </button>
-                          {(metaStatus[m.id] || m.supportsReasoning === false) && (
-                            <div className="field-hint model-row-hint">
-                              {metaStatus[m.id] ?? '本地模型表未标记该模型支持思考强度，非默认值可能被忽略。'}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                      <div className="model-actions">
-                        <button className="btn small" onClick={() => addModel(p.id)}>
-                          <Icon name="plus" size={14} /> 添加模型
-                        </button>
-                        <span className="field-hint">同一供应商下的模型共用 Base URL 和 API Key。</span>
-                      </div>
-                    </div>
-                    <datalist id={`models-${p.id}`}>
-                      {(modelOptions[p.id] ?? []).map((id) => (
-                        <option key={id} value={id} />
-                      ))}
-                    </datalist>
-                  </div>
-                ))}
-              </Section>
-
-              <Section title="后台模型" desc="记忆整理与对话标题使用，可以和聊天模型不同">
-                <Field label="模型" hint="留空表示跟随当前聊天模型">
-                  <select
-                    value={settings.utilityModelId}
-                    onChange={(e) => setSettings({ ...settings, utilityModelId: e.target.value })}
-                  >
-                    <option value="">跟随当前聊天模型</option>
-                    {settings.providers.map((p) =>
-                      p.models.length > 0 ? (
-                        <optgroup key={p.id} label={p.name}>
-                          {p.models.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.model || '未命名模型'}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ) : null,
-                    )}
-                  </select>
-                </Field>
-                <div className="field-hint">
-                  聊天可以用大模型，记忆与标题建议用更小更快的模型；失败不会影响聊天。
-                </div>
-              </Section>
-
-              <Section title="对话" desc="系统提示词与记忆行为">
-                <Field label="系统提示词">
-                  <textarea
-                    rows={4}
-                    value={settings.systemPrompt}
-                    onChange={(e) => setSettings({ ...settings, systemPrompt: e.target.value })}
-                    placeholder="例如：回答简洁，先给结论。"
-                  />
-                </Field>
-                <div className="switch-row">
-                  <div>
-                    <div className="switch-title">对话后自动整理长期记忆</div>
-                    <div className="field-hint">后台运行 Gatekeeper → Extract → Smart Add。</div>
-                  </div>
-                  <button
-                    className={`switch${settings.enableMemory ? ' on' : ''}`}
-                    role="switch"
-                    aria-checked={settings.enableMemory}
-                    onClick={() => setSettings({ ...settings, enableMemory: !settings.enableMemory })}
-                  >
-                    <span />
-                  </button>
-                </div>
-                <div className="switch-row">
-                  <div>
-                    <div className="switch-title">允许助手修改记忆</div>
-                    <div className="field-hint">
-                      提供 memory_save / memory_archive；删除只归档，可在「历史与归档」恢复。
-                    </div>
-                  </div>
-                  <button
-                    className={`switch${settings.enableMemoryTools ? ' on' : ''}`}
-                    role="switch"
-                    aria-checked={settings.enableMemoryTools}
-                    disabled={!settings.enableMemory}
-                    onClick={() =>
-                      setSettings({ ...settings, enableMemoryTools: !settings.enableMemoryTools })
-                    }
-                  >
-                    <span />
-                  </button>
-                </div>
-                <div className="switch-row">
-                  <div>
-                    <div className="switch-title">允许模型检索历史对话</div>
-                    <div className="field-hint">
-                      提供 search_conversations 与 read_conversation 两个工具；回收站内容不会被读取。
-                    </div>
-                  </div>
-                  <button
-                    className={`switch${settings.enableHistoryTool ? ' on' : ''}`}
-                    role="switch"
-                    aria-checked={settings.enableHistoryTool}
-                    onClick={() =>
-                      setSettings({ ...settings, enableHistoryTool: !settings.enableHistoryTool })
-                    }
-                  >
-                    <span />
-                  </button>
-                </div>
-                <Field
-                  label="历史图片携带轮数"
-                  hint="仅最近几条带图的用户消息会随请求携带图片，更早的只在本地保留、不重发给模型。"
-                >
-                  <select
-                    value={String(clampImageTurns(settings.historyImageTurns))}
-                    onChange={(e) =>
-                      setSettings({ ...settings, historyImageTurns: Number(e.target.value) })
-                    }
-                  >
-                    {Array.from(
-                      { length: IMAGE_KEEP_MAX - IMAGE_KEEP_MIN + 1 },
-                      (_, i) => IMAGE_KEEP_MIN + i,
-                    ).map((n) => (
-                      <option key={n} value={String(n)}>
-                        最近 {n} 条
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-              </Section>
-
-              <Section title="嵌入" desc="bge-m3，OpenAI 兼容 /embeddings">
-                <div className="provider-grid">
-                  <Field label="Base URL">
-                    <input
-                      value={settings.embedding.baseUrl}
-                      onChange={(e) =>
-                        setSettings({ ...settings, embedding: { ...settings.embedding, baseUrl: e.target.value } })
-                      }
-                    />
-                  </Field>
-                  <Field label="模型" hint="新建知识库默认使用此模型；每个库创建后固定。">
-                    <input
-                      value={settings.embedding.model}
-                      onChange={(e) =>
-                        setSettings({ ...settings, embedding: { ...settings.embedding, model: e.target.value } })
-                      }
-                    />
-                  </Field>
-                  <Field label="API Key">
-                    <input
-                      type="password"
-                      value={settings.embedding.apiKey}
-                      onChange={(e) =>
-                        setSettings({ ...settings, embedding: { ...settings.embedding, apiKey: e.target.value } })
-                      }
-                    />
-                  </Field>
-                </div>
-              </Section>
-
-              <Section title="供应商原生工具" desc="必须直连官方 API endpoint">
-                <Field label="工具类型" hint="逗号分隔，例如 deepseek_web_search, deepseek_read_url">
-                  <input
-                    value={settings.providerTools.join(', ')}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        providerTools: e.target.value
-                          .split(',')
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      })
-                    }
-                  />
-                </Field>
-              </Section>
-
-              <Section title="MinerU" desc="知识库解析服务地址">
-                <Field label="服务地址">
-                  <input
-                    value={settings.mineruBaseUrl}
-                    onChange={(e) => setSettings({ ...settings, mineruBaseUrl: e.target.value })}
-                  />
-                </Field>
-              </Section>
-            </div>
-          </div>
+          <SettingsPage
+            settings={settings}
+            setSettings={setSettings}
+            testing={testing}
+            testResult={testResult}
+            testConnection={testConnection}
+            metaStatus={metaStatus}
+            modelOptions={modelOptions}
+            modelFetchStatus={modelFetchStatus}
+            patchProvider={patchProvider}
+            patchModel={patchModel}
+            addModel={addModel}
+            removeModel={removeModel}
+            removeProvider={removeProvider}
+            fetchModels={fetchModels}
+            detectModel={detectModel}
+          />
         )}
 
         {page === 'history' && (
