@@ -44,8 +44,7 @@ import { enqueueMemoryPipeline, runMemoryGatekeeper } from './core/memory-pipeli
 import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
 import { adapters } from './core/providers'
 import { generateTitle } from './core/title'
-import { detectModelMeta } from './core/model-meta'
-import { getFetch, joinUrl } from './core/http'
+import { detectModelMeta, fetchModelList } from './core/model-meta'
 import type {
   ChatRequest,
   ImagePart,
@@ -1517,22 +1516,21 @@ export default function App() {
     }
     setModelFetchStatus((s) => ({ ...s, [p.id]: '拉取中…' }))
     try {
-      const fetchFn = await getFetch()
-      const headers: Record<string, string> = {}
-      if (p.protocol === 'anthropic') {
-        headers['x-api-key'] = p.apiKey
-        headers['anthropic-version'] = '2023-06-01'
-      } else {
-        headers.Authorization = `Bearer ${p.apiKey}`
-      }
-      const res = await fetchFn(
-        joinUrl(p.baseUrl, p.protocol === 'anthropic' ? 'v1/models' : 'models'),
-        { method: 'GET', headers },
-      )
+      const res = await fetchModelList(p)
       if (!res.ok) {
         // An empty key and a 401 usually mean the credential never made it
-        // into the request; name that instead of a bare HTTP code.
-        const hint = res.status === 401 && !p.apiKey ? '（本次请求没有携带 API Key）' : ''
+        // into the request; name that instead of a bare HTTP code. Anthropic-
+        // compatible gateways often expose only /v1/messages, so a rejected
+        // model list there is not an auth failure.
+        let hint = ''
+        if (res.status === 401 && !p.apiKey) {
+          hint = '（本次请求没有携带 API Key）'
+        } else if (
+          p.protocol === 'anthropic' &&
+          (res.status === 401 || res.status === 404 || res.status === 405)
+        ) {
+          hint = '（如果 Key 可正常对话，说明该接口不提供模型列表；请手动填写模型 ID）'
+        }
         throw new Error(`HTTP ${res.status}${hint}`)
       }
       const json = (await res.json()) as { data?: Array<{ id?: string }> }

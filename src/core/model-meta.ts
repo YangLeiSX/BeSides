@@ -90,6 +90,39 @@ export interface MetaDetection extends ModelMeta {
 }
 
 /**
+ * GET the provider's model list. Anthropic-compatible gateways are inconsistent
+ * about auth on this endpoint: `/v1/messages` takes `x-api-key`, but some
+ * (Volcengine Ark Agent Plan) only read `Authorization: Bearer` for
+ * `/v1/models`. Try `x-api-key` first, then retry once with both headers when
+ * the first attempt is rejected.
+ */
+export async function fetchModelList(
+  cfg: Pick<ProviderConfig, 'baseUrl' | 'apiKey' | 'protocol'>,
+): Promise<Response> {
+  const fetchFn = await getFetch()
+  const url = joinUrl(cfg.baseUrl, cfg.protocol === 'anthropic' ? 'v1/models' : 'models')
+  const headers: Record<string, string> = {}
+  if (cfg.protocol === 'anthropic') {
+    headers['x-api-key'] = cfg.apiKey
+    headers['anthropic-version'] = '2023-06-01'
+  } else {
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  }
+  let res = await fetchFn(url, { method: 'GET', headers })
+  if (
+    cfg.apiKey &&
+    cfg.protocol === 'anthropic' &&
+    (res.status === 401 || res.status === 403)
+  ) {
+    res = await fetchFn(url, {
+      method: 'GET',
+      headers: { ...headers, Authorization: `Bearer ${cfg.apiKey}` },
+    })
+  }
+  return res
+}
+
+/**
  * Try the provider's `/models` endpoint for real limits, then fall back to the
  * local catalog. Never throws; a model can always be configured offline.
  */
@@ -100,16 +133,7 @@ export async function detectModelMeta(
   const local = inferModelMeta(modelId, cfg.protocol)
   if (!modelId.trim() || !cfg.baseUrl.trim()) return { ...local, source: 'catalog' }
   try {
-    const fetchFn = await getFetch()
-    const headers: Record<string, string> = {}
-    if (cfg.protocol === 'anthropic') {
-      headers['x-api-key'] = cfg.apiKey
-      headers['anthropic-version'] = '2023-06-01'
-    } else {
-      headers.Authorization = `Bearer ${cfg.apiKey}`
-    }
-    const url = joinUrl(cfg.baseUrl, cfg.protocol === 'anthropic' ? 'v1/models' : 'models')
-    const res = await fetchFn(url, { method: 'GET', headers })
+    const res = await fetchModelList(cfg)
     if (!res.ok) return { ...local, source: 'catalog' }
     const json = (await res.json()) as { data?: Array<Record<string, unknown>> }
     const item = (json.data ?? []).find((m) => String(m.id ?? '') === modelId.trim())

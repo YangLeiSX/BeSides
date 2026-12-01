@@ -6,7 +6,7 @@ vi.mock('../src/core/http', () => ({
   joinUrl: (base: string, path: string) => base.replace(/\/+$/, '') + '/' + path.replace(/^\/+/, ''),
 }))
 
-import { detectModelMeta, inferModelMeta, readRemoteMeta } from '../src/core/model-meta'
+import { detectModelMeta, fetchModelList, inferModelMeta, readRemoteMeta } from '../src/core/model-meta'
 
 describe('model metadata', () => {
   beforeEach(() => {
@@ -81,5 +81,41 @@ describe('model metadata', () => {
     )
     expect(offline.source).toBe('catalog')
     expect(offline.maxOutputTokens).toBe(32768)
+  })
+
+  it('retries an Anthropic model list with a bearer token when x-api-key is rejected', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = []
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (calls.length === 1) return new Response('{}', { status: 401 })
+      return new Response(JSON.stringify({ data: [{ id: 'ark-code-latest' }] }), { status: 200 })
+    })
+    const res = await fetchModelList({
+      baseUrl: 'https://ark.example.com/api/plan',
+      apiKey: 'ark-key',
+      protocol: 'anthropic',
+    })
+    expect(res.status).toBe(200)
+    expect(calls).toHaveLength(2)
+    expect(calls[0].url).toBe('https://ark.example.com/api/plan/v1/models')
+    const first = calls[0].init?.headers as Record<string, string>
+    expect(first['x-api-key']).toBe('ark-key')
+    expect(first.Authorization).toBeUndefined()
+    const retry = calls[1].init?.headers as Record<string, string>
+    expect(retry['x-api-key']).toBe('ark-key')
+    expect(retry.Authorization).toBe('Bearer ark-key')
+  })
+
+  it('does not retry a non-Anthropic model list', async () => {
+    fetchMock.mockResolvedValue(new Response('{}', { status: 401 }))
+    const res = await fetchModelList({
+      baseUrl: 'https://x/v1',
+      apiKey: 'k',
+      protocol: 'openai-chat',
+    })
+    expect(res.status).toBe(401)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const headers = fetchMock.mock.calls[0][1]?.headers as Record<string, string>
+    expect(headers.Authorization).toBe('Bearer k')
   })
 })
