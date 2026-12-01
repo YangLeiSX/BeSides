@@ -8,6 +8,7 @@ import {
 } from './core/images'
 import {
   api,
+  resultText,
   type Conversation,
   type KnowledgeBase,
   type McpServerConfig,
@@ -30,7 +31,7 @@ import { enqueueMemoryPipeline, runMemoryGatekeeper } from './core/memory-pipeli
 import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
 import { adapters } from './core/providers'
 import { generateTitle } from './core/title'
-import { detectModelMeta, inferModelMeta } from './core/model-meta'
+import { detectModelMeta } from './core/model-meta'
 import { getFetch, joinUrl } from './core/http'
 import type {
   ChatRequest,
@@ -75,20 +76,6 @@ import { KbPage } from './pages/KbPage'
 import { MemoryPage } from './pages/MemoryPage'
 import { IN_TAURI } from './core/env'
 
-
-function resultText(value: unknown): string {
-  if (value && typeof value === 'object') {
-    const v = value as {
-      content?: Array<{ text?: string }>
-      result?: { content?: Array<{ text?: string }> }
-    }
-    const parts = v.content ?? v.result?.content
-    if (Array.isArray(parts)) {
-      return parts.map((p) => p.text ?? '').join('\n') || JSON.stringify(value)
-    }
-  }
-  return JSON.stringify(value)
-}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = ''
@@ -1109,53 +1096,14 @@ export default function App() {
   }, [settings])
 
   // Dev-only: the self-test still needs a real endpoint, while the product UI
-  // intentionally has no .env import.
+  // intentionally has no .env import. The probes live behind a dynamic import,
+  // so they are excluded from every normal build by construction — a separate
+  // async chunk that is simply never loaded.
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
     if (bootstrapped.current) return
     bootstrapped.current = true
-    void (async () => {
-      try {
-        const envPath = import.meta.env.VITE_BESIDES_ENV_PATH ?? 'D:\\Sides\\.env'
-        const env = await api.loadEnv(envPath)
-        const baseUrl = (env.LLM_BASE_URL ?? '').trim()
-        const model = (env.LLM_MODEL_ID ?? '').trim()
-        if (!baseUrl || !model) throw new Error('.env 缺少 LLM_BASE_URL 或 LLM_MODEL_ID')
-        const meta = inferModelMeta(model, 'openai-chat')
-        setSettings((s) => ({
-          ...s,
-          providers: [
-            {
-              id: 'env-llm',
-              name: `Env · ${model}`,
-              protocol: 'openai-chat',
-              baseUrl,
-              apiKey: (env.LLM_API_KEY ?? '').trim(),
-              models: [
-                {
-                  id: 'env-model',
-                  model,
-                  contextWindow: meta.contextWindow,
-                  maxOutputTokens: meta.maxOutputTokens,
-                  supportsReasoning: meta.supportsReasoning,
-                  reasoningEffort: 'default',
-                },
-              ],
-            },
-            ...s.providers.filter((p) => p.id !== 'env-llm'),
-          ],
-          activeModelId: 'env-model',
-          embedding: {
-            baseUrl: env.EMBED_BASE_URL?.trim() || s.embedding.baseUrl,
-            apiKey: env.EMBED_API_KEY?.trim() || s.embedding.apiKey,
-            model: env.EMBED_MODEL_ID?.trim() || s.embedding.model,
-          },
-          mineruBaseUrl: env.MINERU_BASE_URL?.trim() || s.mineruBaseUrl,
-        }))
-      } catch (e) {
-        setError(`自测读取 .env 失败：${String(e)}`)
-      }
-    })()
+    void import('./dev/selftest').then((m) => m.bootstrapEnvSettings(setSettings, setError))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -1178,32 +1126,14 @@ export default function App() {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
     if (busy || messages.length < 2 || autoLogged.current) return
     autoLogged.current = true
-    void (async () => {
-      const last = messages[messages.length - 1]
-      const conversationsNow = await api.listConversations().catch(() => [])
-      const stored = conversationsNow.find((c) => c.id === activeId)
-      const reasoningChars = last.parts.reduce(
-        (n, p) => n + (p.type === 'reasoning' ? p.text.length : 0),
-        0,
-      )
-      await api.writeDebugLog(
-        'selftest.log',
-        [
-          `model=${settings.activeModelId}`,
-          `messages=${messages.length}`,
-          `lastRole=${last.role}`,
-          `lastText=${JSON.stringify(messageText(last).slice(0, 80))}`,
-          `reasoningChars=${reasoningChars}`,
-          `savedConversation=${stored ? 'yes' : 'no'}`,
-          `error=${error || 'none'}`,
-        ].join('\n'),
-      )
-      window.setTimeout(async () => {
-        const latest = await api.listConversations().catch(() => [])
-        const current = latest.find((c) => c.id === activeId)
-        await api.writeDebugLog('selftest-title.log', `title=${current?.title ?? 'missing'}`)
-      }, 8000)
-    })()
+    void import('./dev/selftest').then((m) =>
+      m.logSendResult({
+        messages,
+        activeId,
+        activeModelId: settings.activeModelId,
+        error,
+      }),
+    )
   }, [busy, messages, settings.activeModelId, activeId, error])
 
   const testConnection = async () => {
@@ -1379,61 +1309,9 @@ export default function App() {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
     if (!settings.embedding.baseUrl || !settings.embedding.model || kbRan.current) return
     kbRan.current = true
-    void (async () => {
-      const lines: string[] = []
-      let baseId = 0
-      try {
-        for (const old of await api.listBases()) {
-          if (old.name === 'selftest-kb') await api.deleteBase(old.id).catch(() => undefined)
-        }
-        baseId = await api.createBase('selftest-kb', settings.embedding.model)
-        lines.push(`createBase=${baseId}`)
-        const texts = [
-          'BeSides 使用 Tauri v2 和 React 构建桌面应用。',
-          '知识库使用 bge-m3 远程嵌入模型。',
-          'MinerU 负责解析 PDF 与扫描件。',
-        ]
-        const vectors = await embedTexts(texts, settings.embedding)
-        lines.push(`vectors=${vectors.length}x${vectors[0]?.length ?? 0}`)
-        const count = await api.addDocument(baseId, 'selftest.txt', texts, vectors, settings.embedding.model)
-        lines.push(`addDocument=${count}`)
-        const listedFiles = await api.listFiles(baseId)
-        lines.push(`files=${JSON.stringify(listedFiles)}`)
-        const base = (await api.listBases()).find((b) => b.id === baseId)
-        lines.push(`stats=${base?.fileCount ?? '?'}f/${base?.chunkCount ?? '?'}c`)
-
-        const pdf =
-          'JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAzMDAgMjAwXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA1MyA+PgpzdHJlYW0KQlQgL0YxIDE4IFRmIDMwIDEyMCBUZCAoSGVsbG8gQmVTaWRlcyBQREYgdGVzdCkgVGogRVQKZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZvbnQgL0hlbHZldGljYSA+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAwMDAwIG4gCjAwMDAwMDAzNDQgMDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+CnN0YXJ0eHJlZgo0MTQKJSVFT0YK'
-        const pdfPath = await api.writeUploadFileBase64('selftest.pdf', pdf)
-        const mineruText = await api.mineruConvert(
-          pdfPath,
-          settings.mineruBaseUrl,
-          2,
-          '',
-          true,
-        )
-        lines.push(`mineru=${JSON.stringify(mineruText.slice(0, 60))}`)
-        const query = (await embedTexts(['嵌入模型是什么'], settings.embedding))[0] ?? []
-        const hits = await api.searchBase(baseId, query, 2, settings.embedding.model)
-        lines.push(
-          `hits=${JSON.stringify(
-            hits.map((h) => ({ file: h.filename, score: Number(h.score.toFixed(3)), text: h.text.slice(0, 18) })),
-          )}`,
-        )
-      } catch (e) {
-        lines.push(`exception=${String(e)}`)
-      } finally {
-        if (baseId) {
-          try {
-            await api.deleteBase(baseId)
-            lines.push('cleaned up')
-          } catch (e) {
-            lines.push(`cleanup failed=${String(e)}`)
-          }
-        }
-      }
-      await api.writeDebugLog('selftest-kb.log', lines.join('\n'))
-    })()
+    void import('./dev/selftest').then((m) =>
+      m.runKbProbe(settings.embedding, settings.mineruBaseUrl),
+    )
   }, [settings.embedding])
 
   // Dev-only history probe: keyword + semantic search, archive, trash, restore, purge.
@@ -1441,124 +1319,7 @@ export default function App() {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
     if (!settings.embedding.baseUrl || !settings.embedding.model || historyRan.current) return
     historyRan.current = true
-    void (async () => {
-      const lines: string[] = []
-      const id = `selftest-history-${Date.now()}`
-      try {
-        // Remove leftovers from an interrupted self-test run.
-        for (const view of ['active', 'archived', 'trash'] as const) {
-          for (const conv of await api.listConversations(view)) {
-            if (conv.title === '自测历史检索' || conv.id.startsWith('selftest-history-')) {
-              await api.purgeConversations([conv.id]).catch(() => undefined)
-            }
-          }
-        }
-        const convo = [
-          {
-            id: 'hu1',
-            role: 'user',
-            parts: [{ type: 'text', text: '自测历史标记：导航栏宽度是 268px。' }],
-            createdAt: Date.now(),
-          },
-          {
-            id: 'ha1',
-            role: 'assistant',
-            parts: [{ type: 'text', text: '收到，这个标记只用于历史检索自测。' }],
-            createdAt: Date.now(),
-          },
-        ]
-        await api.saveConversation(id, '自测历史检索', JSON.stringify(convo))
-        const activeRows = await api.listConversations('active')
-        lines.push(`saved=${activeRows.find((c) => c.id === id)?.messageCount ?? 'missing'}`)
-
-        const keyword = await api.searchHistoryFts('自测历史标记', 20)
-        lines.push(`keyword=${keyword.filter((h) => h.convId === id).length}`)
-
-        const model = settings.embedding.model
-        const pending = (await api.historyIndexPending(model, 50)).filter((p) => p.convId === id)
-        lines.push(`pending=${pending.length}`)
-        try {
-          for (const msg of pending) {
-            const chunks = chunkText(msg.text)
-            const vectors = await embedTexts(chunks, settings.embedding)
-            await api.historyPutEmbeddings(id, msg.msgId, model, msg.hash, chunks, vectors)
-          }
-          const [queryVector] = await embedTexts(['侧边栏有多宽'], settings.embedding)
-          const semantic = await api.searchHistoryVectors(model, queryVector, 20)
-          lines.push(`semantic=${semantic.filter((h) => h.convId === id).length}`)
-          const stats = await api.historyIndexStats(model)
-          lines.push(`stats=${stats.indexed}/${stats.messages}`)
-        } catch (e) {
-          lines.push(`semanticError=${String(e)}`)
-        }
-
-        // Same code path the chat tool uses.
-        const toolSearch = JSON.parse(
-          await runHistoryTool(
-            'search_conversations',
-            { query: '自测历史标记' },
-            { embedding: settings.embedding },
-          ),
-        ) as { count?: number; results?: Array<{ conversationId?: string }> }
-        lines.push(
-          `toolSearch=${toolSearch.count ?? 0} hit=${toolSearch.results?.[0]?.conversationId === id}`,
-        )
-        const toolRead = JSON.parse(
-          await runHistoryTool(
-            'read_conversation',
-            { conversationId: id },
-            { embedding: settings.embedding },
-          ),
-        ) as { messages?: unknown[] }
-        lines.push(`toolRead=${toolRead.messages?.length ?? 0}`)
-
-        await api.setConversationState([id], 'archive')
-        const inActive = (await api.listConversations('active')).some((c) => c.id === id)
-        const inArchive = (await api.listConversations('archived')).some((c) => c.id === id)
-        lines.push(`archive active=${inActive} archived=${inArchive}`)
-
-        await api.setConversationState([id], 'trash')
-        const inTrash = (await api.listConversations('trash')).some((c) => c.id === id)
-        const trashHits = await api.searchHistoryFts('自测历史标记', 20)
-        lines.push(
-          `trash listed=${inTrash} searchable=${trashHits.some((h) => h.convId === id)}`,
-        )
-
-        await api.setConversationState([id], 'restore')
-        const restored = (await api.listConversations('active')).some((c) => c.id === id)
-        lines.push(`restored=${restored}`)
-
-        await api.purgeConversations([id])
-        const gone = !(await api.listConversations('active')).some((c) => c.id === id)
-        lines.push(`purged=${gone}`)
-
-        // Real memory write path: add -> duplicate -> versioned archive -> delete.
-        const content = `自测记忆 ${Date.now()}`
-        const [addedMemory] = await api.applyMemories([
-          { action: 'add', type: 'workflow', content, source: 'tool', scope: 'global' },
-        ])
-        lines.push(`memoryAdd=${addedMemory?.status ?? 'missing'}`)
-        if (addedMemory?.id) {
-          const [duplicate] = await api.applyMemories([
-            { action: 'add', type: 'workflow', content: `${content}。`, source: 'extracted' },
-          ])
-          lines.push(`memoryDuplicate=${duplicate?.status ?? 'missing'}`)
-          const [archived] = await api.applyMemories([
-            {
-              action: 'archive',
-              id: addedMemory.id,
-              source: 'tool',
-              expectedUpdatedAt: Number(addedMemory.entry?.updatedAt ?? 0),
-            },
-          ])
-          lines.push(`memoryArchive=${archived?.status ?? 'missing'}`)
-          await api.deleteMemory(addedMemory.id)
-        }
-      } catch (e) {
-        lines.push(`exception=${String(e)}`)
-      }
-      await api.writeDebugLog('selftest-history.log', lines.join('\n'))
-    })()
+    void import('./dev/selftest').then((m) => m.runHistoryProbe(settings.embedding))
   }, [settings.embedding])
 
   // Dev-only MCP probe: register both MinerU servers, list tools, upload one file.
@@ -1566,49 +1327,7 @@ export default function App() {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
     if (!settings.mineruBaseUrl || mcpRan.current) return
     mcpRan.current = true
-    void (async () => {
-      const lines: string[] = []
-      const base = settings.mineruBaseUrl.replace(/\/+$/, '')
-      try {
-        await api.saveServer({
-          id: 'selftest-gradio',
-          name: 'selftest gradio',
-          enabled: true,
-          transport: { type: 'http', url: `${base}/gradio_api/mcp/`, headers: {} },
-        })
-        const dir = await api.uploadDir()
-        await api.saveServer({
-          id: 'selftest-upload',
-          name: 'selftest upload',
-          enabled: true,
-          transport: {
-            type: 'stdio',
-            command: 'uvx',
-            args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', `${base}/`, dir],
-            env: {},
-          },
-        })
-        const listed = (await api.listTools()).tools
-        lines.push(`tools=${JSON.stringify(listed.map((t) => t.name))}`)
-        const uploadTool = listed.find((t) => t.remoteName === 'upload_file_to_gradio')
-        if (uploadTool) {
-          const path = await api.writeUploadFileBase64(
-            'selftest.txt',
-            btoa('hello mineru'),
-          )
-          const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
-          lines.push(`upload=${resultText(uploaded).slice(0, 120)}`)
-        } else {
-          lines.push('upload tool missing')
-        }
-      } catch (e) {
-        lines.push(`exception=${String(e)}`)
-      } finally {
-        await api.removeServer('selftest-upload').catch(() => undefined)
-        await api.removeServer('selftest-gradio').catch(() => undefined)
-      }
-      await api.writeDebugLog('selftest-mcp.log', lines.join('\n'))
-    })()
+    void import('./dev/selftest').then((m) => m.runMcpProbe(settings.mineruBaseUrl))
   }, [settings.mineruBaseUrl])
 
   const title = [...conversations, ...archivedConversations, ...trashedConversations].find(

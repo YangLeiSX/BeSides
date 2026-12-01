@@ -88,6 +88,21 @@ export interface KbFile {
   chunks: number
 }
 
+/** Extract readable text from an MCP `tools/call` result for the transcript. */
+export function resultText(value: unknown): string {
+  if (value && typeof value === 'object') {
+    const v = value as {
+      content?: Array<{ text?: string }>
+      result?: { content?: Array<{ text?: string }> }
+    }
+    const parts = v.content ?? v.result?.content
+    if (Array.isArray(parts)) {
+      return parts.map((p) => p.text ?? '').join('\n') || JSON.stringify(value)
+    }
+  }
+  return JSON.stringify(value)
+}
+
 interface LocalDb {
   conversations: Conversation[]
   conversationJson: Record<string, string>
