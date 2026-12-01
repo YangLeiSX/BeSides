@@ -1,4 +1,5 @@
 import type { Dispatch, SetStateAction } from 'react'
+import { useImeGuard } from '../core/ime'
 import { api, type KnowledgeBase } from '../core/ipc'
 import { IN_TAURI } from '../core/env'
 import type { Settings } from '../core/settings'
@@ -71,6 +72,7 @@ export function KbPage({
   setNotice: (text: string) => void
   settings: Settings
 }) {
+  const ime = useImeGuard()
   return (
           <div className="page-wrap">
             <div className="page">
@@ -247,9 +249,11 @@ export function KbPage({
                   <input
                     value={kbSearch}
                     onChange={(e) => setKbSearch(e.target.value)}
+                    onCompositionStart={ime.onCompositionStart}
+                    onCompositionEnd={ime.onCompositionEnd}
                     placeholder="输入查询"
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') void runKbSearch()
+                      if (e.key === 'Enter' && !ime.isComposing(e)) void runKbSearch()
                     }}
                   />
                   <button className="btn" disabled={!selectedBase} onClick={() => void runKbSearch()}>

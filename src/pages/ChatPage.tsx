@@ -1,4 +1,5 @@
 import type { Dispatch, RefObject, SetStateAction } from 'react'
+import { useImeGuard } from '../core/ime'
 import type { KnowledgeBase } from '../core/ipc'
 import type { ModelSetting, ProviderSetting, Settings } from '../core/settings'
 import type { ImageAttachment } from '../core/images'
@@ -96,6 +97,7 @@ export function ChatPage({
   onCompact: () => void
   canCompact: boolean
 }) {
+  const ime = useImeGuard()
   return (
           <div className="chat">
             <header className="chat-header">
@@ -302,8 +304,11 @@ export function ChatPage({
                   value={input}
                   rows={1}
                   onChange={(e) => setInput(e.target.value)}
+                  onCompositionStart={ime.onCompositionStart}
+                  onCompositionEnd={ime.onCompositionEnd}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
+                      if (ime.isComposing(e)) return
                       e.preventDefault()
                       void send()
                     }
