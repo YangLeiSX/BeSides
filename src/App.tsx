@@ -137,6 +137,7 @@ export default function App() {
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
   const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [appVersion, setAppVersion] = useState('')
   const [loadingConversation, setLoadingConversation] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -176,6 +177,8 @@ export default function App() {
   const viewTokenRef = useRef(0)
   /** Ignores results from conversation loads that were superseded by another click. */
   const loadTokenRef = useRef(0)
+  /** Aborts the one active generation; null when idle. */
+  const abortRef = useRef<AbortController | null>(null)
   /** A just-created KB id that must survive the stale `bases` state. */
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -282,6 +285,16 @@ export default function App() {
     media.addEventListener('change', apply)
     return () => media.removeEventListener('change', apply)
   }, [theme])
+
+  // The footer shows the running bundle version, which also makes it obvious
+  // whether an update actually replaced the app.
+  useEffect(() => {
+    if (!IN_TAURI) return
+    void import('@tauri-apps/api/app')
+      .then((m) => m.getVersion())
+      .then(setAppVersion)
+      .catch(() => undefined)
+  }, [])
 
   useEffect(() => {
     const el = messagesRef.current
@@ -524,7 +537,15 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [importing, importStarted])
 
+  /** Abort the active generation (a no-op when idle). */
+  const stop = () => {
+    abortRef.current?.abort()
+  }
+
   const openConversation = async (id: string, focusMsgId = '') => {
+    // Leaving the transcript ends the in-flight generation; runChat finalizes
+    // and saves the partial reply through its abort path.
+    stop()
     const token = ++loadTokenRef.current
     setLoadingConversation(true)
     setError('')
@@ -548,6 +569,7 @@ export default function App() {
   }
 
   const newConversation = () => {
+    stop()
     loadTokenRef.current += 1
     viewTokenRef.current += 1
     setLoadingConversation(false)
@@ -561,6 +583,7 @@ export default function App() {
   }
 
   const resetActiveConversation = () => {
+    stop()
     loadTokenRef.current += 1
     viewTokenRef.current += 1
     setLoadingConversation(false)
@@ -607,8 +630,6 @@ export default function App() {
     )
   }
 
-  const abortRef = useRef<AbortController | null>(null)
-
   const maybeGenerateTitle = async (
     convo: Message[],
     targetId: string,
@@ -633,10 +654,6 @@ export default function App() {
     } catch {
       // A title is best-effort; never surface its failure.
     }
-  }
-
-  const stop = () => {
-    abortRef.current?.abort()
   }
 
   const runChat = async (base: Message[], targetId: string) => {
@@ -1675,7 +1692,7 @@ export default function App() {
                 key={c.id}
                 className={`conv-item${c.id === activeId ? ' active' : ''}`}
                 onClick={() => {
-                  if (!busy) void openConversation(c.id)
+                  if (c.id !== activeId) void openConversation(c.id)
                 }}
               >
                 <span className="conv-title">{c.title || '未命名'}</span>
@@ -1734,7 +1751,7 @@ export default function App() {
             <Icon name={themeIcon} size={16} />
             <span>{themeLabel}</span>
           </button>
-          <span className="version">v0.1.0</span>
+          <span className="version">{appVersion ? `v${appVersion}` : 'dev'}</span>
         </div>
       </aside>
 
