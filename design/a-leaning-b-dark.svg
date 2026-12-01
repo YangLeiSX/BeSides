@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80" fill="none" role="img" aria-label="BeSides logo: leaning b, dark surface">
+  <title>BeSides — leaning b (dark surface)</title>
+  <rect x="12" y="16" width="23" height="48" rx="6" fill="#F4EEE4"/>
+  <rect
+    x="41" y="31" width="27" height="33" rx="7"
+    fill="#D97757"
+    transform="rotate(-5 54.5 47.5)"
+  />
+</svg>

@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BeSides · logo directions</title>
+<style>
+  :root {
+    --ink: #1a1a1c;
+    --clay: #d97757;
+    --clay-deep: #c9634a;
+    --paper: #f4eee4;
+    --card: #fbf8f1;
+    --graphite: #26262c;
+    --night: #14151a;
+    --line: rgba(26, 26, 28, 0.14);
+    --line-strong: rgba(26, 26, 28, 0.24);
+    --muted: #6d675e;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body { margin: 0; }
+
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  .wrap {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 54px 52px 70px;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 22px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand img { width: 38px; height: 38px; }
+
+  .brand-name {
+    font-family: var(--serif);
+    font-size: 22px;
+    letter-spacing: -0.01em;
+  }
+
+  .meta {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+    text-align: right;
+    line-height: 1.7;
+  }
+
+  .hero {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 48px;
+    padding: 46px 0 38px;
+  }
+
+  .kicker {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 10px;
+  }
+
+  h1 {
+    margin: 0;
+    font-family: var(--serif);
+    font-size: 46px;
+    font-weight: 500;
+    line-height: 1.06;
+    letter-spacing: -0.025em;
+  }
+
+  .lede {
+    max-width: 430px;
+    margin: 0 0 3px;
+    font-size: 13.5px;
+    line-height: 1.8;
+    color: var(--muted);
+  }
+
+  .lede b {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .variants {
+    border-top: 1px solid var(--line-strong);
+  }
+
+  .variant {
+    display: grid;
+    grid-template-columns: 286px 1fr;
+    gap: 38px;
+    padding: 34px 0 32px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .variant-head .index {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 0.1em;
+    margin-bottom: 8px;
+  }
+
+  .variant-head h2 {
+    margin: 0 0 10px;
+    font-family: var(--serif);
+    font-size: 27px;
+    font-weight: 500;
+    letter-spacing: -0.015em;
+  }
+
+  .variant-head p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.75;
+    color: var(--muted);
+  }
+
+  .tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 15px;
+  }
+
+  .tag {
+    padding: 4px 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 9px;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .stage-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+
+  .tile {
+    position: relative;
+    width: 174px;
+    height: 174px;
+    border-radius: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tile.light {
+    background: var(--card);
+    border: 1px solid var(--line);
+  }
+
+  .tile.dark {
+    background: var(--night);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .tile img { width: 112px; height: 112px; }
+
+  .tile .tile-label {
+    position: absolute;
+    left: 14px;
+    bottom: 12px;
+    font-family: var(--mono);
+    font-size: 8.5px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+
+  .tile.light .tile-label { color: rgba(26, 26, 28, 0.42); }
+  .tile.dark .tile-label { color: rgba(244, 238, 228, 0.44); }
+
+  .sizes {
+    display: flex;
+    align-items: flex-end;
+    gap: 26px;
+    margin-top: 18px;
+    padding-left: 6px;
+  }
+
+  .size {
+    font-family: var(--mono);
+    font-size: 9px;
+    color: var(--muted);
+    text-align: center;
+  }
+
+  .size img {
+    display: block;
+    margin: 0 auto 7px;
+    background: var(--card);
+    border-radius: 4px;
+  }
+
+  .section {
+    padding: 44px 0 0;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 24px;
+    margin-bottom: 18px;
+  }
+
+  .section h2 {
+    margin: 0;
+    font-family: var(--serif);
+    font-size: 25px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+  }
+
+  .section-head span {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    color: var(--muted);
+    letter-spacing: 0.08em;
+  }
+
+  .lockups {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+
+  .lockup {
+    display: flex;
+    align-items: center;
+    gap: 17px;
+    min-height: 142px;
+    padding: 34px 42px;
+    border-radius: 18px;
+  }
+
+  .lockup.light {
+    background: var(--card);
+    border: 1px solid var(--line);
+  }
+
+  .lockup.dark {
+    background: var(--night);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .lockup img { width: 40px; height: 40px; }
+
+  .lockup .word {
+    font-family: var(--serif);
+    font-size: 30px;
+    letter-spacing: -0.012em;
+    color: var(--ink);
+  }
+
+  .lockup.dark .word { color: #f4eee4; }
+
+  .lockup .caption {
+    margin-left: auto;
+    font-family: var(--mono);
+    font-size: 8.5px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: rgba(26, 26, 28, 0.38);
+  }
+
+  .lockup.dark .caption { color: rgba(244, 238, 228, 0.4); }
+
+  .palette {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .swatch {
+    width: 154px;
+  }
+
+  .swatch .chip {
+    height: 54px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+  }
+
+  .swatch .name {
+    margin-top: 8px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+
+  .notes {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 24px;
+    padding-top: 4px;
+  }
+
+  .note h3 {
+    margin: 0 0 7px;
+    font-family: var(--serif);
+    font-size: 17px;
+    font-weight: 500;
+  }
+
+  .note p {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.75;
+    color: var(--muted);
+  }
+
+  .footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 24px;
+    margin-top: 40px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 9px;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+
+  @media (max-width: 860px) {
+    .wrap { padding: 34px 24px 48px; }
+    .hero { display: block; padding: 34px 0 30px; }
+    .lede { margin-top: 18px; }
+    .variant { grid-template-columns: 1fr; gap: 22px; }
+    .lockups { grid-template-columns: 1fr; }
+    .notes { grid-template-columns: 1fr; }
+    h1 { font-size: 38px; }
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <img src="a-leaning-b.svg" alt="" />
+        <span class="brand-name">BeSides</span>
+      </div>
+      <div class="meta">Logo directions<br />2026.12.01</div>
+    </div>
+
+    <div class="hero">
+      <div>
+        <div class="kicker">Three quiet options</div>
+        <h1>不是等你下指令，<br />是已经侧过身。</h1>
+      </div>
+      <p class="lede">
+        一个你想起什么都能转头说一句的朋友。<b>安静、亲近、有一点古怪，但不幼稚；有存在感，但不催促你。</b>
+        这三版都去掉动效，只保留静态形状；深色界面使用纸色竖笔的夜色版。
+      </p>
+    </div>
+
+    <div class="variants">
+      <div class="variant">
+        <div class="variant-head">
+          <div class="index">A / 05°</div>
+          <h2>侧头的 b</h2>
+          <p>保留字母锚点。暖色块向竖笔偏 5°，像听见你说话时，头先转过来一点。</p>
+          <div class="tags">
+            <span class="tag">字母标</span>
+            <span class="tag">静态倾斜</span>
+            <span class="tag">最适合小尺寸</span>
+            <span class="tag">明暗两版</span>
+          </div>
+        </div>
+        <div>
+          <div class="stage-wrap">
+            <div class="tile light">
+              <img src="a-leaning-b.svg" alt="侧头的 b，浅色底" />
+              <span class="tile-label">paper</span>
+            </div>
+            <div class="tile dark">
+              <img src="a-leaning-b-dark.svg" alt="侧头的 b，深色底" />
+              <span class="tile-label">night</span>
+            </div>
+          </div>
+          <div class="sizes">
+            <div class="size"><img src="a-leaning-b.svg" width="48" height="48" alt="" />48</div>
+            <div class="size"><img src="a-leaning-b.svg" width="32" height="32" alt="" />32</div>
+            <div class="size"><img src="a-leaning-b.svg" width="20" height="20" alt="" />20</div>
+            <div class="size"><img src="a-leaning-b.svg" width="16" height="16" alt="" />16</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="variant">
+        <div class="variant-head">
+          <div class="index">B / TWO FRIENDS</div>
+          <h2>两个朋友</h2>
+          <p>不再读成字母。高而窄的那块很安静，矮而宽的那块坐在旁边，靠得近，但没有黏在一起。</p>
+          <div class="tags">
+            <span class="tag">无字母</span>
+            <span class="tag">更亲近</span>
+            <span class="tag">轮廓最有记忆点</span>
+          </div>
+        </div>
+        <div>
+          <div class="stage-wrap">
+            <div class="tile light">
+              <img src="b-two-friends.svg" alt="两个朋友，浅色底" />
+              <span class="tile-label">paper</span>
+            </div>
+            <div class="tile dark">
+              <img src="b-two-friends-dark.svg" alt="两个朋友，深色底" />
+              <span class="tile-label">night</span>
+            </div>
+          </div>
+          <div class="sizes">
+            <div class="size"><img src="b-two-friends.svg" width="48" height="48" alt="" />48</div>
+            <div class="size"><img src="b-two-friends.svg" width="32" height="32" alt="" />32</div>
+            <div class="size"><img src="b-two-friends.svg" width="20" height="20" alt="" />20</div>
+            <div class="size"><img src="b-two-friends.svg" width="16" height="16" alt="" />16</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="variant">
+        <div class="variant-head">
+          <div class="index">C / QUIET SIDES</div>
+          <h2>安静的两边</h2>
+          <p>两块等宽，短的停在视平线上。没有字母，没有倾斜，只留下“两个人在同一张桌子边”的平衡。</p>
+          <div class="tags">
+            <span class="tag">无字母</span>
+            <span class="tag">最安静</span>
+            <span class="tag">适合做系统图标</span>
+          </div>
+        </div>
+        <div>
+          <div class="stage-wrap">
+            <div class="tile light">
+              <img src="c-quiet-sides.svg" alt="安静的两边，浅色底" />
+              <span class="tile-label">paper</span>
+            </div>
+            <div class="tile dark">
+              <img src="c-quiet-sides-dark.svg" alt="安静的两边，深色底" />
+              <span class="tile-label">night</span>
+            </div>
+          </div>
+          <div class="sizes">
+            <div class="size"><img src="c-quiet-sides.svg" width="48" height="48" alt="" />48</div>
+            <div class="size"><img src="c-quiet-sides.svg" width="32" height="32" alt="" />32</div>
+            <div class="size"><img src="c-quiet-sides.svg" width="20" height="20" alt="" />20</div>
+            <div class="size"><img src="c-quiet-sides.svg" width="16" height="16" alt="" />16</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">
+        <h2>和字标放在一起</h2>
+        <span>serif wordmark / A mark</span>
+      </div>
+      <div class="lockups">
+        <div class="lockup light">
+          <img src="a-leaning-b.svg" alt="" />
+          <span class="word">BeSides</span>
+          <span class="caption">paper</span>
+        </div>
+        <div class="lockup dark">
+          <img src="a-leaning-b-dark.svg" alt="" />
+          <span class="word">BeSides</span>
+          <span class="caption">night</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">
+        <h2>颜色</h2>
+        <span>warm ink + clay</span>
+      </div>
+      <div class="palette">
+        <div class="swatch">
+          <div class="chip" style="background:#1a1a1c"></div>
+          <div class="name">Ink · #1A1A1C</div>
+        </div>
+        <div class="swatch">
+          <div class="chip" style="background:#d97757"></div>
+          <div class="name">Clay · #D97757</div>
+        </div>
+        <div class="swatch">
+          <div class="chip" style="background:#c9634a"></div>
+          <div class="name">Deep clay · #C9634A</div>
+        </div>
+        <div class="swatch">
+          <div class="chip" style="background:#f4eee4"></div>
+          <div class="name">Paper · #F4EEE4</div>
+        </div>
+        <div class="swatch">
+          <div class="chip" style="background:#14151a"></div>
+          <div class="name">Night · #14151A</div>
+        </div>
+        <div class="swatch">
+          <div class="chip" style="background:#26262c"></div>
+          <div class="name">Graphite · #26262C</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">
+        <h2>使用注意</h2>
+        <span>small print</span>
+      </div>
+      <div class="notes">
+        <div class="note">
+          <h3>静态，不动</h3>
+          <p>A 的 5° 是形状本身的倾斜，不是加载动效。三个版本都不需要旋转、呼吸或脉冲。</p>
+        </div>
+        <div class="note">
+          <h3>深色界面</h3>
+          <p>夜色版把竖笔换成暖纸色，黑底也清楚。纸色版继续用墨色竖笔；两版不要混用。</p>
+        </div>
+        <div class="note">
+          <h3>16px</h3>
+          <p>小尺寸不要直接缩。A 用 6° / 7px 缝；B、C 用更大的圆角和更少的细节。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>BeSides · logo directions</span>
+      <span>A / B / C · no motion</span>
+    </div>
+  </div>
+</body>
+</html>

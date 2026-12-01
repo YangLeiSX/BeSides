@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="BeSides app icon">
+  <title>BeSides app icon</title>
+  <rect x="48" y="48" width="928" height="928" rx="216" fill="#14151A"/>
+  <g transform="translate(512 512) scale(10.2) translate(-40.5 -40.5)">
+    <rect x="12" y="16" width="23" height="48" rx="6" fill="#F4EEE4"/>
+    <rect
+      x="41" y="31" width="27" height="33" rx="7"
+      fill="#D97757"
+      transform="rotate(-5 54.5 47.5)"
+    />
+  </g>
+</svg>
