@@ -545,7 +545,9 @@ async fn secret_put(key: String, value: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(any(windows, target_os = "macos"))]
         {
-            secret_entry(&key)?.set_password(&value).map_err(|e| e.to_string())
+            secret_entry(&key)?
+                .set_password(&value)
+                .map_err(|e| e.to_string())
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
