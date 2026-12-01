@@ -49,6 +49,8 @@ export function ChatPage({
   activeProvider,
   contextLabel,
   genLabel,
+  onCompact,
+  canCompact,
 }: {
   title: string
   messages: Message[]
@@ -91,6 +93,8 @@ export function ChatPage({
   activeProvider: ProviderSetting | undefined
   contextLabel: string
   genLabel: string
+  onCompact: () => void
+  canCompact: boolean
 }) {
   return (
           <div className="chat">
@@ -149,6 +153,15 @@ export function ChatPage({
                   onClick={() => setMapOpen((v) => !v)}
                 >
                   <Icon name="list" size={16} />
+                </button>
+                <button
+                  className="icon-btn"
+                  title="压缩较早的对话历史"
+                  aria-label="压缩上下文"
+                  disabled={!canCompact}
+                  onClick={() => void onCompact()}
+                >
+                  <Icon name="spark" size={16} />
                 </button>
                 <button
                   className={`control static${toolErrorCount > 0 ? ' warn' : ''}`}

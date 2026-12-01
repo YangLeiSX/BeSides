@@ -67,23 +67,24 @@ function MessageRowImpl({
 }) {
   const isUser = message.role === 'user'
   const isTool = message.role === 'tool'
-  const label = isUser ? '你' : isTool ? '工具' : 'BeSides'
+  const isSummary = message.kind === 'summary'
+  const label = isSummary ? '摘要' : isUser ? '你' : isTool ? '工具' : 'BeSides'
   const hasAnswer = message.parts.some((p) => p.type === 'text' && p.text.trim().length > 0)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   return (
     <article
-      className={`msg ${message.role}${focus ? ' focus' : ''}`}
+      className={`msg ${message.role}${isSummary ? ' summary' : ''}${focus ? ' focus' : ''}`}
       data-msg-id={message.id}
     >
-      <div className={`avatar${isUser ? ' user' : ''}`}>
-        {isUser ? '你' : isTool ? <Icon name="tool" size={15} /> : 'B'}
+      <div className={`avatar${isUser ? ' user' : ''}${isSummary ? ' summary' : ''}`}>
+        {isSummary ? <Icon name="spark" size={15} /> : isUser ? '你' : isTool ? <Icon name="tool" size={15} /> : 'B'}
       </div>
       <div className="msg-main">
         <div className="msg-meta">
           <span className="msg-label">{label}</span>
           {message.createdAt > 0 && <time>{formatTime(message.createdAt)}</time>}
-          {!streaming && !isTool && (
+          {!streaming && !isTool && !isSummary && (
             <>
               <button className="msg-copy" onClick={onCopy} aria-label="复制">
                 <Icon name={copied ? 'check' : 'copy'} size={13} />
@@ -151,6 +152,19 @@ function MessageRowImpl({
         ) : (
           <div className="msg-body">
             {message.parts.map((p, i) => {
+              if (isSummary && p.type === 'text') {
+                if (!p.text) return null
+                return (
+                  <details className="summary-block" key={i}>
+                    <summary>
+                      <Icon name="spark" size={13} />
+                      <span>已压缩的历史摘要</span>
+                      <Icon name="chevron" size={13} />
+                    </summary>
+                    <RichText text={p.text} />
+                  </details>
+                )
+              }
               if (p.type === 'text') {
                 if (!p.text) return null
                 return <RichText key={i} text={p.text} />

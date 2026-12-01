@@ -94,4 +94,15 @@ describe('migrateSettings', () => {
       DEFAULT_SETTINGS.historyImageTurns,
     )
   })
+
+  it('migrates auto-compaction settings with a clamped threshold', () => {
+    expect(migrateSettings({}).autoCompact).toBe(true)
+    expect(migrateSettings({}).compactThreshold).toBe(0.7)
+    expect(migrateSettings({ autoCompact: false, compactThreshold: 0.5 })).toMatchObject({
+      autoCompact: false,
+      compactThreshold: 0.5,
+    })
+    expect(migrateSettings({ compactThreshold: 4 }).compactThreshold).toBe(0.9)
+    expect(migrateSettings({ compactThreshold: 0.1 }).compactThreshold).toBe(0.3)
+  })
 })

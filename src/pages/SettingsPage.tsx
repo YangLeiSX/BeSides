@@ -416,6 +416,37 @@ export function SettingsPage({
                     ))}
                   </select>
                 </Field>
+                <div className="switch-row">
+                  <div>
+                    <div className="switch-title">上下文自动压缩</div>
+                    <div className="field-hint">
+                      达到阈值后，用后台模型把较早的对话压成一段摘要，最近几轮保留原文。
+                    </div>
+                  </div>
+                  <button
+                    className={`switch${settings.autoCompact ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={settings.autoCompact}
+                    onClick={() => setSettings({ ...settings, autoCompact: !settings.autoCompact })}
+                  >
+                    <span />
+                  </button>
+                </div>
+                <Field label="自动压缩阈值" hint="回复结束后检查上下文占用，达到比例就压缩。">
+                  <select
+                    value={String(settings.compactThreshold)}
+                    disabled={!settings.autoCompact}
+                    onChange={(e) =>
+                      setSettings({ ...settings, compactThreshold: Number(e.target.value) })
+                    }
+                  >
+                    {[0.5, 0.6, 0.7, 0.8].map((n) => (
+                      <option key={n} value={String(n)}>
+                        {Math.round(n * 100)}%
+                      </option>
+                    ))}
+                  </select>
+                </Field>
               </Section>
 
               <Section title="嵌入" desc="bge-m3，OpenAI 兼容 /embeddings">

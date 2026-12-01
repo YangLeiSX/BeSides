@@ -809,6 +809,11 @@ select {
   color: var(--text-2);
 }
 
+.avatar.summary {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
 .msg-main {
   min-width: 0;
   max-width: calc(100% - 44px);
@@ -1193,6 +1198,30 @@ select {
   border-radius: 10px;
   background: var(--surface-2);
   overflow: hidden;
+}
+
+.summary-block {
+  margin: 8px 0;
+  border: 1px solid var(--accent-line);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+
+.summary-block summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--accent-fill);
+  font-size: 12px;
+}
+
+.summary-block[open] .markdown {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--accent-line);
 }
 
 .tool-block summary {

@@ -38,6 +38,8 @@ export interface Message {
   role: Role
   parts: MessagePart[]
   createdAt: number
+  /** A model-written summary that replaces older turns; sent back like normal text. */
+  kind?: 'summary'
 }
 
 export interface ToolSchema {

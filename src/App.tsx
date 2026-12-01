@@ -45,6 +45,7 @@ import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-
 import { adapters } from './core/providers'
 import { generateTitle } from './core/title'
 import { detectModelMeta, fetchModelList, inferModelMeta } from './core/model-meta'
+import { compactMessages } from './core/compact'
 import {
   estimateTokens,
   formatTokenCount,
@@ -572,6 +573,22 @@ export default function App() {
     if (activeIdRef.current) abortRun(activeIdRef.current)
   }
 
+  const compactConversation = async (
+    msgs: Message[],
+    contextWindow: number,
+  ): Promise<Message[] | null> => {
+    await keychainReady()
+    const provider = utilitySelection ? hydrateProvider(utilitySelection.provider) : activeProvider
+    const model = (utilityModel?.model ?? activeModel?.model ?? '').trim()
+    if (!provider || !model) return null
+    const keepTokens = Math.max(400, Math.floor((contextWindow || 131072) * 0.3))
+    try {
+      return await compactMessages(msgs, provider, model, { keepTokens })
+    } catch {
+      return null
+    }
+  }
+
   const openConversation = async (id: string, focusMsgId = '') => {
     // A live run has the newest transcript; show it instead of hitting SQLite.
     const token = ++loadTokenRef.current
@@ -787,6 +804,9 @@ export default function App() {
     const initialTitle = (firstUser ? messageText(firstUser) : '').slice(0, 30) || '新对话'
     // Keep a generated title on later turns; only a new row takes the user text.
     const saveTitle = existingTitle || initialTitle
+    const memoryXml = buildMemoryXml(memories as unknown as MemoryEntry[])
+    const memoryRules = settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : ''
+    const systemText = [settings.systemPrompt, memoryRules, memoryXml].filter(Boolean).join('\n')
     try {
       await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
       await reloadConversations()
@@ -823,13 +843,6 @@ export default function App() {
           },
         })
       }
-      const memoryXml = buildMemoryXml(memories as unknown as MemoryEntry[])
-      const memoryRules =
-        settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : ''
-      const systemText = [settings.systemPrompt, memoryRules, memoryXml]
-        .filter(Boolean)
-        .join('\n')
-
       for (let step = 0; step < 8; step += 1) {
         if (controller.signal.aborted) {
           aborted = true
@@ -1145,6 +1158,29 @@ export default function App() {
         if (activeIdRef.current === targetId) setError(String(e))
       }
     } finally {
+      const bgProvider =
+        (utilitySelection ? hydrateProvider(utilitySelection.provider) : undefined) ?? provider
+      const bgModel = (utilityModel?.model ?? model.model).trim()
+      // Auto-compact a successful turn before persisting it, so the saved
+      // transcript is the compacted one and the next request stays small.
+      if (settings.autoCompact && !aborted && ok && bgModel) {
+        const window =
+          model.contextWindow ?? inferModelMeta(model.model, provider.protocol).contextWindow
+        const used = estimateTokens(systemText) + convo.reduce((n, m) => n + messageTokens(m), 0)
+        if (window > 0 && used / window >= settings.compactThreshold) {
+          try {
+            const compacted = await compactMessages(convo, bgProvider, bgModel, {
+              keepTokens: Math.max(400, Math.floor(window * 0.3)),
+            })
+            if (compacted) {
+              convo = compacted
+              commit(convo)
+            }
+          } catch {
+            // Best-effort: keep the full transcript if the summary fails.
+          }
+        }
+      }
       try {
         await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
         await reloadConversations()
@@ -1154,9 +1190,6 @@ export default function App() {
       }
       try {
         if (!aborted && ok) {
-          const bgProvider =
-            (utilitySelection ? hydrateProvider(utilitySelection.provider) : undefined) ?? provider
-          const bgModel = (utilityModel?.model ?? model.model).trim()
           if (settings.enableMemory && bgModel) {
             if (usedMemoryTool) {
               // The agent already wrote memory this turn. Keep the cheap gate as a
@@ -1286,6 +1319,29 @@ export default function App() {
     await reloadConversations()
     setPage('chat')
     setNotice('已创建分支对话')
+  }
+
+  const compactActive = async () => {
+    const id = activeIdRef.current
+    if (!id || busy || loadingConversation || messages.length < 4) return
+    const window = activeModel
+      ? activeModel.contextWindow ??
+        inferModelMeta(activeModel.model, activeProvider?.protocol ?? 'openai-chat').contextWindow
+      : 0
+    const next = await compactConversation(messages, window)
+    if (!next) {
+      setError('压缩失败：请检查后台模型配置或服务')
+      return
+    }
+    setMessages(next)
+    try {
+      const existingTitle = conversations.find((c) => c.id === id)?.title?.trim()
+      await api.saveConversation(id, existingTitle || '新对话', JSON.stringify(next))
+      await reloadConversations()
+      setNotice('已压缩较早的对话历史')
+    } catch (e) {
+      setError(`压缩失败：${String(e)}`)
+    }
   }
 
   // Keep a valid active model when providers or models change.
@@ -1969,6 +2025,8 @@ export default function App() {
             activeProvider={activeProvider}
             contextLabel={contextLabel}
             genLabel={genLabel}
+            onCompact={() => void compactActive()}
+            canCompact={messages.length >= 4 && !busy && !loadingConversation}
           />
         )}
 

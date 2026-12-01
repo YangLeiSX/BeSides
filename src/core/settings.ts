@@ -31,6 +31,10 @@ export interface Settings {
   enableMemoryTools: boolean
   /** Let the model call search_conversations / read_conversation. */
   enableHistoryTool: boolean
+  /** Replace the older part of a transcript with a model-written summary. */
+  autoCompact: boolean
+  /** Context-window ratio that triggers automatic compaction. */
+  compactThreshold: number
   /** How many recent image-bearing user messages keep their images per request. */
   historyImageTurns: number
 }
@@ -46,6 +50,8 @@ export const DEFAULT_SETTINGS: Settings = {
   enableMemory: true,
   enableMemoryTools: true,
   enableHistoryTool: true,
+  autoCompact: true,
+  compactThreshold: 0.7,
   historyImageTurns: 2,
 }
 
@@ -163,6 +169,12 @@ export function migrateSettings(raw: Record<string, unknown>): Settings {
       typeof raw.enableMemoryTools === 'boolean' ? raw.enableMemoryTools : true,
     enableHistoryTool:
       typeof raw.enableHistoryTool === 'boolean' ? raw.enableHistoryTool : true,
+    autoCompact:
+      typeof raw.autoCompact === 'boolean' ? raw.autoCompact : DEFAULT_SETTINGS.autoCompact,
+    compactThreshold:
+      typeof raw.compactThreshold === 'number' && Number.isFinite(raw.compactThreshold)
+        ? Math.min(0.9, Math.max(0.3, raw.compactThreshold))
+        : DEFAULT_SETTINGS.compactThreshold,
     historyImageTurns: clampImageTurns(
       typeof raw.historyImageTurns === 'number' ? raw.historyImageTurns : 2,
     ),

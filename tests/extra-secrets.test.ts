@@ -49,6 +49,8 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   enableMemory: true,
   enableMemoryTools: true,
   enableHistoryTool: true,
+  autoCompact: true,
+  compactThreshold: 0.7,
   historyImageTurns: 2,
   ...over,
 })

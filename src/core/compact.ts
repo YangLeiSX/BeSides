@@ -1,0 +1,93 @@
+/** Compress the older part of a transcript into one model-written summary. */
+import { messageTokens } from './metrics'
+import { complete } from './providers/complete'
+import type { ProviderConfig } from './providers/types'
+import { uid, type ProviderSetting } from './settings'
+import type { Message } from './types'
+
+export interface CompactOptions {
+  /** Output budget for the summary itself. */
+  maxTokens?: number
+  /** Token budget for the recent messages kept verbatim after the summary. */
+  keepTokens?: number
+}
+
+/**
+ * Index of the first message kept verbatim. The prefix before it becomes the
+ * summary; the tail stays in the transcript so the model still sees the latest
+ * turns exactly as they were.
+ */
+export function compactSplitIndex(messages: Message[], keepTokens: number): number {
+  if (messages.length < 4) return messages.length
+  const budget = Math.max(200, keepTokens)
+  let start = messages.length
+  let used = 0
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const tokens = messageTokens(messages[i])
+    if (used + tokens > budget && start < messages.length) break
+    used += tokens
+    start = i
+  }
+  // Need at least two messages on each side for the summary to be meaningful.
+  if (start < 2 || messages.length - start < 2) return messages.length
+  return start
+}
+
+function serializePrefix(messages: Message[]): string {
+  const lines: string[] = []
+  let chars = 0
+  for (const message of messages) {
+    const parts = message.parts
+      .filter((part) => part.type === 'text' || part.type === 'tool_call' || part.type === 'tool_result')
+      .map((part) => {
+        if (part.type === 'text') return part.text
+        if (part.type === 'tool_call') return `调用工具 ${part.name}：${JSON.stringify(part.args ?? {})}`
+        return `工具结果 ${part.name}：${part.content}`
+      })
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!parts) continue
+    const line = `${message.role === 'user' ? '用户' : message.role === 'tool' ? '工具' : '助手'}：${parts.slice(0, 1500)}`
+    if (chars + line.length > 30_000) break
+    lines.push(line)
+    chars += line.length
+  }
+  return lines.join('\n')
+}
+
+/** Returns a compacted transcript, or `null` when nothing worth compressing. */
+export async function compactMessages(
+  messages: Message[],
+  cfg: ProviderSetting | ProviderConfig,
+  model: string,
+  options: CompactOptions = {},
+): Promise<Message[] | null> {
+  const split = compactSplitIndex(messages, options.keepTokens ?? 4000)
+  if (split >= messages.length) return null
+  const prefix = serializePrefix(messages.slice(0, split))
+  if (!prefix) return null
+  const prompt = [
+    '请把下面的对话历史压缩成一段中文摘要，供后续继续对话使用。',
+    '保留：用户目标与约束、已做出的决定、关键事实和数据、已完成与待办事项、需要延续的上下文。',
+    '去掉：寒暄、重复内容、冗长的工具原始输出。',
+    '只输出摘要正文，不要标题、不要解释，控制在 800 字以内。',
+    '',
+    '---',
+    prefix,
+  ].join('\n')
+  const summary = (
+    await complete(prompt, cfg, model, options.maxTokens ?? 1000, { reasoning: 'off' })
+  ).trim()
+  if (!summary) return null
+  return [
+    {
+      id: uid(),
+      role: 'assistant',
+      kind: 'summary',
+      parts: [{ type: 'text', text: summary }],
+      createdAt: Date.now(),
+    },
+    ...messages.slice(split),
+  ]
+}
