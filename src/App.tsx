@@ -27,6 +27,7 @@ import {
   hydrateEmbedding,
   hydrateProvider,
   KEYCHAIN_SENTINEL,
+  keychainReady,
   loadKeychainCache,
   migrateKeysToKeychain,
   providerSecretKey,
@@ -236,18 +237,22 @@ export default function App() {
   // Re-runs on every settings change so the dev self-test's env bootstrap is
   // covered too; it is a no-op once no plaintext keys remain. Without a
   // credential store (browser preview) plain keys keep working untouched.
+  // `keysReady` gates the dev auto-send: with a persisted sentinel provider,
+  // sending before the cache resolves would put an empty key on the wire.
+  const [keysReady, setKeysReady] = useState(false)
   useEffect(() => {
     const plain =
       settings.providers.some((p) => p.apiKey && p.apiKey !== KEYCHAIN_SENTINEL) ||
       (Boolean(settings.embedding.apiKey) && settings.embedding.apiKey !== KEYCHAIN_SENTINEL)
     if (!plain) {
-      void loadKeychainCache(settings)
+      void loadKeychainCache(settings).then(() => setKeysReady(true))
       return
     }
     void (async () => {
       const next = await migrateKeysToKeychain(settings)
       if (next) setSettings(next)
       await loadKeychainCache(next ?? settings)
+      setKeysReady(true)
     })()
   }, [settings])
 
@@ -379,6 +384,8 @@ export default function App() {
       if (indexing) return
       setIndexing(true)
       try {
+        // The boot backfill can run before the credential cache resolves.
+        await keychainReady()
         const result = await indexHistory(hydrateEmbedding(settings.embedding), 40)
         setIndexStats(await api.historyIndexStats(model))
         if (!silent && result.processed > 0) {
@@ -623,7 +630,10 @@ export default function App() {
   }
 
   const runChat = async (base: Message[], targetId: string) => {
-    const provider = activeProvider
+    // A persisted sentinel provider can render before the credential cache has
+    // loaded; wait, then re-hydrate from the raw settings row.
+    await keychainReady()
+    const provider = activeSelection ? hydrateProvider(activeSelection.provider) : undefined
     const model = activeModel
     if (!provider || !model) {
       setError('请先在设置中添加供应商和模型')
@@ -631,6 +641,15 @@ export default function App() {
     }
     if (!model.model.trim()) {
       setError('当前模型没有填写模型 ID，请在设置中补全')
+      return
+    }
+    // A sentinel provider with no cached key means the credential entry is
+    // missing (or the store is unavailable) — say so instead of a bare 401.
+    if (
+      !provider.apiKey &&
+      settings.providers.some((p) => p.id === provider.id && p.apiKey === KEYCHAIN_SENTINEL)
+    ) {
+      setError('未找到该供应商的 API Key，请在设置中重新填写')
       return
     }
     // Sending is an explicit request to watch the new output.
@@ -1144,10 +1163,10 @@ export default function App() {
   // Dev-only end-to-end probe that drives the real send() path.
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
-    if (!settings.activeModelId || busy || autoSent.current) return
+    if (!settings.activeModelId || busy || autoSent.current || !keysReady) return
     autoSent.current = true
     setInput('只回复两个字母：ok')
-  }, [settings.activeModelId, busy])
+  }, [settings.activeModelId, busy, keysReady])
 
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
@@ -1171,7 +1190,8 @@ export default function App() {
   }, [busy, messages, settings.activeModelId, activeId, error])
 
   const testConnection = async () => {
-    const provider = activeProvider
+    await keychainReady()
+    const provider = activeSelection ? hydrateProvider(activeSelection.provider) : undefined
     const model = activeModel
     if (!provider || !model) {
       setTestResult('')
@@ -1341,20 +1361,22 @@ export default function App() {
   // Dev-only KB probe: real embeddings -> SQLite add -> cosine search -> cleanup.
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
+    if (!keysReady) return
     if (!settings.embedding.baseUrl || !settings.embedding.model || kbRan.current) return
     kbRan.current = true
     void import('./dev/selftest').then((m) =>
       m.runKbProbe(hydrateEmbedding(settings.embedding), settings.mineruBaseUrl),
     )
-  }, [settings.embedding, settings.mineruBaseUrl])
+  }, [settings.embedding, settings.mineruBaseUrl, keysReady])
 
   // Dev-only history probe: keyword + semantic search, archive, trash, restore, purge.
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
+    if (!keysReady) return
     if (!settings.embedding.baseUrl || !settings.embedding.model || historyRan.current) return
     historyRan.current = true
     void import('./dev/selftest').then((m) => m.runHistoryProbe(hydrateEmbedding(settings.embedding)))
-  }, [settings.embedding])
+  }, [settings.embedding, keysReady])
 
   // Dev-only MCP probe: register both MinerU servers, list tools, upload one file.
   useEffect(() => {
@@ -1441,7 +1463,9 @@ export default function App() {
     }))
   }
 
-  const fetchModels = async (p: ProviderSetting) => {
+  const fetchModels = async (rawProvider: ProviderSetting) => {
+    // The settings object holds the keychain sentinel; hydrate before the call.
+    const p = hydrateProvider(rawProvider)
     if (!p.baseUrl.trim()) {
       setModelFetchStatus((s) => ({ ...s, [p.id]: '先填写 Base URL' }))
       return
@@ -1475,7 +1499,8 @@ export default function App() {
     }
   }
 
-  const detectModel = async (p: ProviderSetting, m: ModelSetting) => {
+  const detectModel = async (rawProvider: ProviderSetting, m: ModelSetting) => {
+    const p = hydrateProvider(rawProvider)
     if (!m.model.trim()) {
       setMetaStatus((s) => ({ ...s, [m.id]: '先填写模型 ID' }))
       return

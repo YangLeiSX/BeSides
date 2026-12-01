@@ -14,8 +14,10 @@ export const KEYCHAIN_SENTINEL = '«keychain»'
 const EMBEDDING_CACHE_KEY = '__embedding'
 /** Real key values, keyed by provider id (or EMBEDDING_CACHE_KEY). */
 const cache = new Map<string, string>()
-/** Owners whose keychain entry has been read at least once this session. */
+/** Owners whose keychain entry has been read successfully this session. */
 const attempted = new Set<string>()
+/** Resolves when the most recent cache load settles; send paths await it. */
+let inflight: Promise<void> = Promise.resolve()
 
 export function providerSecretKey(providerId: string): string {
   return `api.provider.${providerId}`
@@ -86,35 +88,47 @@ export async function migrateKeysToKeychain(settings: Settings): Promise<Setting
   return { ...settings, providers, embedding }
 }
 
-/** Fill the in-memory cache for every sentinel-held key. Best-effort, and
- * idempotent per owner: a second call (settings change) skips known owners. */
+/** Fill the in-memory cache for every sentinel-held key. Best-effort and
+ * idempotent per owner: owners whose entry was read successfully are skipped
+ * on later calls. A failed or empty read is NOT marked, so the next settings
+ * change retries it instead of leaving the key empty for the whole session. */
 export async function loadKeychainCache(settings: Settings): Promise<void> {
-  const jobs: Array<Promise<void>> = []
-  for (const p of settings.providers) {
-    if (p.apiKey !== KEYCHAIN_SENTINEL) continue
-    if (attempted.has(p.id)) continue
-    attempted.add(p.id)
-    jobs.push(
-      api
-        .secretGet(providerSecretKey(p.id))
-        .then((value) => {
-          if (value) setCachedKey(p.id, value)
-        })
-        .catch(() => undefined),
-    )
-  }
-  if (settings.embedding.apiKey === KEYCHAIN_SENTINEL && !attempted.has(EMBEDDING_CACHE_KEY)) {
-    attempted.add(EMBEDDING_CACHE_KEY)
-    jobs.push(
-      api
-        .secretGet(embeddingSecretKey())
-        .then((value) => {
-          if (value) setCachedKey(EMBEDDING_CACHE_KEY, value)
-        })
-        .catch(() => undefined),
-    )
-  }
-  await Promise.all(jobs)
+  inflight = (async () => {
+    const jobs: Array<Promise<void>> = []
+    for (const p of settings.providers) {
+      if (p.apiKey !== KEYCHAIN_SENTINEL) continue
+      if (attempted.has(p.id)) continue
+      jobs.push(
+        api
+          .secretGet(providerSecretKey(p.id))
+          .then((value) => {
+            if (!value) return
+            setCachedKey(p.id, value)
+            attempted.add(p.id)
+          })
+          .catch(() => undefined),
+      )
+    }
+    if (settings.embedding.apiKey === KEYCHAIN_SENTINEL && !attempted.has(EMBEDDING_CACHE_KEY)) {
+      jobs.push(
+        api
+          .secretGet(embeddingSecretKey())
+          .then((value) => {
+            if (!value) return
+            setCachedKey(EMBEDDING_CACHE_KEY, value)
+            attempted.add(EMBEDDING_CACHE_KEY)
+          })
+          .catch(() => undefined),
+      )
+    }
+    await Promise.all(jobs)
+  })()
+  await inflight
+}
+
+/** Await the latest keychain load before building a request. */
+export async function keychainReady(): Promise<void> {
+  await inflight.catch(() => undefined)
 }
 
 /** Forget a cached owner so a re-added provider reloads its key. */

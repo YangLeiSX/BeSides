@@ -93,7 +93,7 @@ describe('secrets', () => {
     expect(s.hydrateProvider(settings().providers[0]).apiKey).toBe('sk-plain')
   })
 
-  it('loads the cache for sentinel-held keys exactly once per owner', async () => {
+  it('loads the cache once per owner and retries owners with no stored value', async () => {
     const s = await fresh()
     mocks.get.mockImplementation(async (key: string) =>
       key === 'api.provider.p2' ? null : 'sk-stored',
@@ -104,8 +104,11 @@ describe('secrets', () => {
     cfg.embedding.apiKey = s.KEYCHAIN_SENTINEL
     await s.loadKeychainCache(cfg)
     expect(mocks.get).toHaveBeenCalledTimes(3)
+    // Owners that returned a value are not fetched again; the empty entry is
+    // retried so a later write (or a transient read failure) can self-heal.
     await s.loadKeychainCache(cfg)
-    expect(mocks.get).toHaveBeenCalledTimes(3)
+    expect(mocks.get).toHaveBeenCalledTimes(4)
+    expect(mocks.get).toHaveBeenLastCalledWith('api.provider.p2')
     expect(s.hydrateEmbedding(cfg.embedding).apiKey).toBe('sk-stored')
     expect(s.hydrateProvider(cfg.providers[0]).apiKey).toBe('sk-stored')
     // A sentinel whose entry is missing (fresh provider, nothing typed yet)
@@ -125,6 +128,26 @@ describe('secrets', () => {
     await s.loadKeychainCache(cfg)
     expect(mocks.get).toHaveBeenCalledTimes(2)
     expect(s.hydrateProvider(cfg.providers[0]).apiKey).toBe('sk-again')
+  })
+
+  it('keychainReady waits for the in-flight cache load', async () => {
+    const s = await fresh()
+    let release: (value: string) => void = () => undefined
+    mocks.get.mockImplementation(() => new Promise<string>((resolve) => (release = resolve)))
+    const cfg = settings()
+    cfg.providers[0].apiKey = s.KEYCHAIN_SENTINEL
+    cfg.embedding.apiKey = ''
+    const load = s.loadKeychainCache(cfg)
+    let ready = false
+    const wait = s.keychainReady().then(() => {
+      ready = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(ready).toBe(false)
+    release('sk-late')
+    await Promise.all([load, wait])
+    expect(ready).toBe(true)
+    expect(s.hydrateProvider(cfg.providers[0]).apiKey).toBe('sk-late')
   })
 
   it('hydration never mutates and never leaks the sentinel to a request', async () => {
