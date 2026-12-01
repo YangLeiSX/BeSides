@@ -71,11 +71,6 @@ fn save_conversation(id: String, title: String, json: String, store: State<'_, S
 }
 
 #[tauri::command]
-fn delete_conversation(id: String, store: State<'_, Store>) -> Result<(), String> {
-    store.delete_conversation(&id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn rename_conversation(id: String, title: String, store: State<'_, Store>) -> Result<(), String> {
     store.rename_conversation(&id, &title).map_err(|e| e.to_string())
 }
@@ -318,11 +313,6 @@ fn write_upload(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<St
 }
 
 #[tauri::command]
-fn write_upload_file(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<String, String> {
-    write_upload(name, data, app)
-}
-
-#[tauri::command]
 async fn write_upload_file_base64(name: String, data: String, app: tauri::AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use base64::Engine;
@@ -411,11 +401,6 @@ fn memory_list(store: State<'_, Store>) -> Result<Vec<Value>, String> {
 }
 
 #[tauri::command]
-fn memory_save(entry: Value, store: State<'_, Store>) -> Result<(), String> {
-    store.save_memory(&entry).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn memory_apply(ops: Vec<Value>, store: State<'_, Store>) -> Result<Vec<Value>, String> {
     store.apply_memories(&ops).map_err(|e| e.to_string())
 }
@@ -462,7 +447,6 @@ pub fn run() {
             list_conversations,
             get_conversation,
             save_conversation,
-            delete_conversation,
             rename_conversation,
             conversations_set_state,
             conversations_purge,
@@ -486,13 +470,11 @@ pub fn run() {
             kb_update_embedding_model,
             upload_dir,
             write_debug_log,
-            write_upload_file,
             write_upload_file_base64,
             copy_upload_file,
             read_text_file,
             mineru_convert,
             memory_list,
-            memory_save,
             memory_apply,
             memory_delete
         ])

@@ -180,11 +180,6 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       writeDb(db)
       return undefined as T
     }
-    case 'delete_conversation':
-      db.conversations = db.conversations.filter((c) => c.id !== String(args.id))
-      delete db.conversationJson[String(args.id)]
-      writeDb(db)
-      return undefined as T
     case 'rename_conversation': {
       const conv = db.conversations.find((c) => c.id === String(args.id))
       if (conv) {
@@ -399,8 +394,6 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       console.log(`[besides ${String(args.name)}]`, args.text)
       localStorage.setItem(`besides.${String(args.name)}`, String(args.text))
       return `localStorage:besides.${String(args.name)}` as T
-    case 'write_upload_file':
-      throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
     case 'write_upload_file_base64':
       throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
     case 'copy_upload_file':
@@ -411,14 +404,6 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       throw new Error('浏览器模式下无法调用 MinerU；请用 npm run tauri dev 测试')
     case 'memory_list':
       return db.memories as T
-    case 'memory_save': {
-      const entry = args.entry as Record<string, unknown>
-      const id = String(entry.id)
-      const next = { ...entry, updatedAt: Number(entry.updatedAt ?? entry.createdAt ?? Date.now()) }
-      db.memories = [next, ...db.memories.filter((m) => String(m.id) !== id)]
-      writeDb(db)
-      return undefined as T
-    }
     case 'memory_apply': {
       const normalize = (text: string) =>
         text
@@ -520,7 +505,6 @@ export const api = {
     call<string | null>('get_conversation', { id, includeTrash }),
   saveConversation: (id: string, title: string, json: string) =>
     call<void>('save_conversation', { id, title, json }),
-  deleteConversation: (id: string) => call<void>('delete_conversation', { id }),
   renameConversation: (id: string, title: string) => call<void>('rename_conversation', { id, title }),
   setConversationState: (ids: string[], action: 'archive' | 'unarchive' | 'trash' | 'restore') =>
     call<number>('conversations_set_state', { ids, action }),
@@ -586,7 +570,6 @@ export const api = {
     }),
   uploadDir: () => call<string>('upload_dir'),
   writeDebugLog: (name: string, text: string) => call<string>('write_debug_log', { name, text }),
-  writeUploadFile: (name: string, data: number[]) => call<string>('write_upload_file', { name, data }),
   writeUploadFileBase64: (name: string, data: string) =>
     call<string>('write_upload_file_base64', { name, data }),
   copyUploadFile: (path: string) => call<string>('copy_upload_file', { path }),
@@ -599,7 +582,6 @@ export const api = {
     forceOcr: boolean,
   ) => call<string>('mineru_convert', { filePath, baseUrl, tier, pageRange, forceOcr }),
   listMemories: () => call<Array<Record<string, unknown>>>('memory_list'),
-  saveMemory: (entry: Record<string, unknown>) => call<void>('memory_save', { entry }),
   applyMemories: (ops: Array<Record<string, unknown>>) =>
     call<MemoryOpResult[]>('memory_apply', { ops }),
   deleteMemory: (id: string) => call<void>('memory_delete', { id }),

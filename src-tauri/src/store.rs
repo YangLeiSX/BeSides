@@ -252,7 +252,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_conversation(&self, id: &str) -> Result<()> {
+    /// Hard delete of one row plus its search artefacts. Internal only: `purge`
+    /// uses it. The UI soft-deletes via `set_state`, so no command exposes this.
+    fn delete_conversation(&self, id: &str) -> Result<()> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM conv_search WHERE conv_id = ?1", params![id])?;
@@ -783,36 +785,6 @@ impl Store {
         Ok(hits)
     }
 
-    /// Low-level upsert used by tests and emergency paths. UI/agent/pipeline writes
-    /// go through `apply_memories` so dedupe, versions and source priority apply.
-    pub fn save_memory(&self, entry: &Value) -> Result<()> {
-        let conn = self.conn()?;
-        let get = |k: &str| entry.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let related = related_json(entry.get("relatedIds"));
-        let created_at = entry
-            .get("createdAt")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(Self::now_ms);
-        let updated_at = entry
-            .get("updatedAt")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(created_at);
-        conn.execute(
-            "INSERT INTO memories (id,type,content,source,scope,assistant_id,status,related,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-             ON CONFLICT(id) DO UPDATE SET
-                content=excluded.content, type=excluded.type, source=excluded.source,
-                scope=excluded.scope, assistant_id=excluded.assistant_id,
-                status=excluded.status, related=excluded.related, created_at=excluded.created_at,
-                updated_at=excluded.updated_at",
-            params![
-                get("id"), get("type"), get("content"), get("source"), get("scope"),
-                get("assistantId"), get("status"), related, created_at, updated_at
-            ],
-        )?;
-        Ok(())
-    }
-
     pub fn delete_memory(&self, id: &str) -> Result<()> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
@@ -1237,12 +1209,13 @@ mod tests {
         store.save_conversation("c1", "新对话", "[1]").unwrap();
         assert_eq!(store.list_conversations("active").unwrap()[0].title, "新标题");
 
-        store
-            .save_memory(&serde_json::json!({
-                "id": "m1", "type": "identity", "content": "x", "source": "extracted",
-                "scope": "global", "status": "active", "relatedIds": ["m0"], "createdAt": 1
-            }))
+        let added = store
+            .apply_memories(&[serde_json::json!({
+                "action": "add", "id": "m1", "type": "identity", "content": "x",
+                "source": "extracted", "scope": "global", "relatedIds": ["m0"]
+            })])
             .unwrap();
+        assert_eq!(added[0]["status"], "applied");
         let memories = store.list_memories().unwrap();
         assert_eq!(memories[0]["relatedIds"], serde_json::json!(["m0"]));
     }
