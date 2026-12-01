@@ -50,6 +50,10 @@ pub struct IndexStats {
 /// How long trashed conversations stay restorable.
 pub const TRASH_RETENTION_DAYS: i64 = 30;
 
+/// Current on-disk schema version. Bump this and append a matching
+/// `if version < N` block in `migrate` whenever the schema changes.
+pub const SCHEMA_VERSION: i64 = 1;
+
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeBase {
@@ -81,9 +85,15 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+/// Ordered schema migrations keyed on `PRAGMA user_version`.
+///
+/// Version 0 is what every database created before versioning shipped has, so
+/// the v1 statements must stay idempotent (`IF NOT EXISTS` / `ensure_column`)
+/// for old installs to converge on first open. Append one `if version < N`
+/// block per future change; never rewrite an old block.
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 1 {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL,
@@ -108,10 +118,10 @@ impl Store {
                 status TEXT NOT NULL, related TEXT, created_at INTEGER NOT NULL
              );",
         )?;
-        ensure_column(&conn, "conversations", "archived_at", "INTEGER")?;
-        ensure_column(&conn, "conversations", "deleted_at", "INTEGER")?;
-        ensure_column(&conn, "conversations", "indexed_at", "INTEGER")?;
-        ensure_column(&conn, "memories", "updated_at", "INTEGER")?;
+        ensure_column(conn, "conversations", "archived_at", "INTEGER")?;
+        ensure_column(conn, "conversations", "deleted_at", "INTEGER")?;
+        ensure_column(conn, "conversations", "indexed_at", "INTEGER")?;
+        ensure_column(conn, "memories", "updated_at", "INTEGER")?;
         conn.execute(
             "UPDATE memories SET updated_at = created_at WHERE updated_at IS NULL",
             [],
@@ -138,6 +148,15 @@ impl Store {
             conn.execute_batch(&fts.replace(", tokenize='trigram'", ""))?;
             let _ = err;
         }
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        migrate(&conn)?;
         let store = Self { conn: Mutex::new(conn) };
         store.backfill_index()?;
         Ok(store)
@@ -1165,6 +1184,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::cosine;
+    use rusqlite::Connection;
 
     #[test]
     fn cosine_works() {
@@ -1401,5 +1421,78 @@ mod tests {
         let reopened = super::Store::open(&path).unwrap();
         assert_eq!(reopened.list_conversations("active").unwrap().len(), 1);
         assert!(!reopened.search_fts("部署", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn schema_is_versioned_and_reopening_is_stable() {
+        let dir = std::env::temp_dir().join(format!("besides-schema-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("schema.sqlite");
+        let _ = std::fs::remove_file(&path);
+
+        let store = super::Store::open(&path).unwrap();
+        let version = {
+            let conn = store.conn().unwrap();
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(version, super::SCHEMA_VERSION);
+        drop(store);
+
+        // Reopening an already-migrated database must be a no-op, not a re-run.
+        let reopened = super::Store::open(&path).unwrap();
+        let version2 = {
+            let conn = reopened.conn().unwrap();
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(version2, super::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn pre_versioning_database_converges_on_open() {
+        // What a build from before `user_version` shipped would have left on
+        // disk: the original conversations table, no lifecycle columns, version 0.
+        let dir = std::env::temp_dir().join(format!("besides-legacy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("legacy.sqlite");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, json TEXT NOT NULL
+                 );
+                 INSERT INTO conversations (id,title,created_at,updated_at,json)
+                 VALUES ('c1','旧对话',1,1,'[{"id":"m1","role":"user","parts":[{"type":"text","text":"旧数据要能被检索"}]}]');"#,
+            )
+            .unwrap();
+        }
+
+        let store = super::Store::open(&path).unwrap();
+        let version = {
+            let conn = store.conn().unwrap();
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(version, super::SCHEMA_VERSION);
+
+        // The lifecycle columns were backfilled onto the legacy table... (the
+        // guard is scoped: `search_fts` below locks the same mutex, and a
+        // std::sync::Mutex deadlocks if the same thread locks it twice.)
+        {
+            let conn = store.conn().unwrap();
+            let archived: Option<i64> = conn
+                .query_row(
+                    "SELECT archived_at FROM conversations WHERE id = 'c1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(archived.is_none());
+        }
+        // ...and the boot backfill made the pre-indexing row searchable.
+        assert!(!store.search_fts("旧数据", 10).unwrap().is_empty());
     }
 }
