@@ -5,7 +5,7 @@ import { openAIChatAdapter } from '../src/core/providers/openai-chat'
 import type { ChatRequest, Message, StreamEvent } from '../src/core/types'
 import type { ProviderConfig } from '../src/core/providers/types'
 
-/** Live checks against the endpoints in .env. Run with BESIDES_LIVE=1. */
+/** Live checks against the endpoints from .env. Run with BESIDES_LIVE=1. */
 function readEnv(): Record<string, string> {
   const out: Record<string, string> = {}
   try {

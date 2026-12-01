@@ -207,7 +207,12 @@ export function KbPage({
                     </button>
                     <button
                       className="btn"
-                      disabled={!pendingName || !selectedBase || importing}
+                      disabled={!pendingName || !selectedBase || importing || !settings.mineruBaseUrl.trim()}
+                      title={
+                        settings.mineruBaseUrl.trim()
+                          ? undefined
+                          : '先在设置中填写 MinerU 服务地址'
+                      }
                       onClick={() => void addDocument(true)}
                     >
                       <Icon name="spark" size={15} /> 用 MinerU 解析

@@ -1265,6 +1265,10 @@ export default function App() {
       setError('请先在“全部知识库”里选择或创建一个知识库')
       return
     }
+    if (mineru && !settings.mineruBaseUrl.trim()) {
+      setError('请先在设置中填写 MinerU 服务地址（PDF 解析需要）')
+      return
+    }
     if (importing) return
     if (!pendingFile && !pendingPath) {
       setError('请先选择文件')

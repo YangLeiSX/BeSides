@@ -161,7 +161,7 @@ await context.addInitScript(() => {
         id: 'mineru-gradio',
         name: 'MinerU Gradio',
         enabled: true,
-        transport: { type: 'http', url: 'http://127.0.0.1:7860/gradio_api/mcp/', headers: { Authorization: 'Bearer demo' } },
+        transport: { type: 'http', url: 'http://127.0.0.1:9/gradio_api/mcp/', headers: { Authorization: 'Bearer demo' } },
       },
       {
         id: 'mineru-upload',
@@ -170,7 +170,7 @@ await context.addInitScript(() => {
         transport: {
           type: 'stdio',
           command: 'uvx',
-          args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', 'http://127.0.0.1:7860/', 'C:\\uploads'],
+          args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', 'http://127.0.0.1:9/', 'C:\\uploads'],
           env: {},
         },
       },
@@ -261,7 +261,7 @@ await context.addInitScript(() => {
       utilityModelId: 'm2',
       systemPrompt: '',
       embedding: { baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'demo', model: 'bge-m3' },
-      mineruBaseUrl: 'http://127.0.0.1:7860/',
+      mineruBaseUrl: 'http://127.0.0.1:9/',
       providerTools: [],
       enableMemory: true,
     }),

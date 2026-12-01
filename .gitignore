@@ -5,3 +5,6 @@ dist
 !.env.example
 src-tauri/target
 *.log
+
+# local-only session ledger (not part of the public repo)
+progress.md

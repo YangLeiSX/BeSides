@@ -39,7 +39,7 @@
 
 - 问：自写 Gradio HTTP 适配器，还是用官方 MCP？
 - 决定：**用官方 MCP**：`gradio`（Streamable HTTP，工具 `convert_handler`）+ `upload_file_to_gradio`（STDIO，`uvx --from gradio[mcp] gradio upload-mcp <url> <dir>`）。
-- 理由：已实测 `http://127.0.0.1:7860/gradio_api/mcp/` 握手成功（Gradio 1.30.0，协议 2025-06-18），工具描述明确要求先上传再转换。省掉自写适配器。
+- 理由：实测自托管 MinerU 的 Gradio MCP 握手成功（Gradio 1.30.0，协议 2025-06-18），工具描述明确要求先上传再转换。省掉自写适配器。
 - 风险：`convert_handler` 返回格式需用真 PDF 实测；解析器放在接口后面以便切换。
 - 2026-11-28 实测：STDIO 上传工具名为 `upload_file_to_gradio`，参数是 `file`（绝对本地路径），返回 `content[0].text` 为 Gradio 文件 URL；应用侧已按此修正。HTTP 端 `convert_handler` 在该部署上对任何输入（PDF/PNG、tier 0–2、带/不带 page_range）都返回 `isError: true` + `pop index out of range`；同一文件的 Gradio 原生 `/gradio_api/call/convert_handler` 能正常完成转换。判断为 Gradio 1.30.0 MCP 多输出映射的服务端缺陷，客户端无法修复，等待服务器升级。详见 `progress.md`。
 

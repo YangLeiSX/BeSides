@@ -5,7 +5,7 @@ import type { ChatRequest } from '../src/core/types'
 import type { ProviderConfig } from '../src/core/providers/types'
 
 /**
- * Live smoke test against the real endpoint in .env.
+ * Live smoke test against the real endpoint in the .env file.
  * Skipped unless BESIDES_LIVE=1 so the normal suite stays offline and secret-free.
  */
 function readEnv(): Record<string, string> {

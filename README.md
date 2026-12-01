@@ -38,7 +38,7 @@ npm run tauri dev        # 桌面开发模式
 
 - `AGENTS.md` — 仓库唯一事实源：布局、硬性规则、不变量，改代码前先读。
 - `docs/decisions.md` — 关键技术决策（grilling 问答格式）。
-- `progress.md` — 跨会话交接台账，含全部验证证据。
+- `progress.md` — 跨会话交接台账（仅本地保留，已加入 `.gitignore`，不随仓库发布）。
 - `src/core/` — 协议无关的核心（统一消息模型、提供方适配器、KB / 记忆 / 历史）。
 - `src/pages/` + `src/ui/` — 页面与叶子组件；状态集中在 `App.tsx`。
 - `src-tauri/src/` — SQLite 存储（版本化迁移）、MCP 客户端、原生 MinerU。

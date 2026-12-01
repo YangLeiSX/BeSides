@@ -52,7 +52,7 @@ tests/                  vitest unit tests; live-*.test.ts are gated by BESIDES_L
 scripts/ui-check.mjs    deterministic Playwright screenshots of the Web UI
 scripts/stream-perf.mjs streaming-render probe (long-frame counts before/after)
 docs/decisions.md       key decisions in grilling Q&A format
-progress.md             cross-session handoff ledger (always update before ending a session)
+progress.md             (local-only, gitignored) cross-session handoff ledger
 refs/                   cloned reference repos (not part of this project's build)
 ```
 

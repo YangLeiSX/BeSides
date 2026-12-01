@@ -457,10 +457,11 @@ export function SettingsPage({
                 </Field>
               </Section>
 
-              <Section title="MinerU" desc="知识库解析服务地址">
-                <Field label="服务地址">
+              <Section title="MinerU" desc="知识库 PDF 解析服务地址（可选）">
+                <Field label="服务地址" hint="自托管的 MinerU / Gradio 服务，例如 http://127.0.0.1:7860/；留空则不启用 PDF 解析。">
                   <input
                     value={settings.mineruBaseUrl}
+                    placeholder="http://127.0.0.1:7860/"
                     onChange={(e) => setSettings({ ...settings, mineruBaseUrl: e.target.value })}
                   />
                 </Field>

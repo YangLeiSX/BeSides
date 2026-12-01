@@ -41,7 +41,7 @@ export const DEFAULT_SETTINGS: Settings = {
   utilityModelId: '',
   systemPrompt: '',
   embedding: { baseUrl: '', apiKey: '', model: 'bge-m3' },
-  mineruBaseUrl: 'http://127.0.0.1:7860/',
+  mineruBaseUrl: '',
   providerTools: [],
   enableMemory: true,
   enableMemoryTools: true,

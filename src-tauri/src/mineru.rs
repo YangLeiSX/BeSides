@@ -279,14 +279,10 @@ mod tests {
             .unwrap();
         let path = std::env::temp_dir().join("besides-mineru-test.pdf");
         std::fs::write(&path, bytes).unwrap();
-        let text = super::convert(
-            path.to_str().unwrap(),
-            "http://127.0.0.1:7860/",
-            2,
-            "",
-            true,
-        )
-        .expect("native MinerU conversion");
+        let base_url =
+            std::env::var("MINERU_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:7860/".into());
+        let text = super::convert(path.to_str().unwrap(), &base_url, 2, "", true)
+            .expect("native MinerU conversion");
         assert!(
             text.contains("Hello BeSides PDF test") || !text.trim().is_empty(),
             "unexpected text: {text}"
