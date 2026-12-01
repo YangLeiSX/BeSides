@@ -1,0 +1,142 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const mocks = vi.hoisted(() => ({
+  put: vi.fn(),
+  get: vi.fn(),
+  del: vi.fn(),
+}))
+
+vi.mock('../src/core/ipc', () => ({
+  api: {
+    secretPut: mocks.put,
+    secretGet: mocks.get,
+    secretDelete: mocks.del,
+  },
+}))
+
+import type { Settings } from '../src/core/settings'
+
+async function fresh() {
+  const mod = await import('../src/core/secrets')
+  return mod
+}
+
+const settings = (over: Partial<Settings> = {}): Settings => ({
+  providers: [
+    {
+      id: 'p1',
+      name: '网关',
+      protocol: 'openai-chat',
+      baseUrl: 'https://gw.test/v1',
+      apiKey: 'sk-plain',
+      models: [],
+    },
+    {
+      id: 'p2',
+      name: '旧',
+      protocol: 'openai-chat',
+      baseUrl: 'https://old.test/v1',
+      apiKey: '',
+      models: [],
+    },
+  ],
+  activeModelId: '',
+  utilityModelId: '',
+  systemPrompt: '',
+  embedding: { baseUrl: 'https://emb.test/v1', apiKey: 'emb-plain', model: 'bge-m3' },
+  mineruBaseUrl: '',
+  providerTools: [],
+  enableMemory: true,
+  enableMemoryTools: true,
+  enableHistoryTool: true,
+  historyImageTurns: 2,
+  ...over,
+})
+
+beforeEach(() => {
+  vi.resetModules()
+  mocks.put.mockReset().mockResolvedValue(undefined)
+  mocks.get.mockReset().mockResolvedValue(null)
+  mocks.del.mockReset().mockResolvedValue(undefined)
+})
+
+describe('secrets', () => {
+  it('migrates plaintext keys into the keychain and replaces them with the sentinel', async () => {
+    const s = await fresh()
+    const next = await s.migrateKeysToKeychain(settings())
+    expect(next).not.toBeNull()
+    expect(mocks.put).toHaveBeenCalledWith('api.provider.p1', 'sk-plain')
+    expect(mocks.put).toHaveBeenCalledWith('api.embedding', 'emb-plain')
+    expect(next?.providers[0].apiKey).toBe(s.KEYCHAIN_SENTINEL)
+    expect(next?.embedding.apiKey).toBe(s.KEYCHAIN_SENTINEL)
+    // Untouched rows stay as they were.
+    expect(next?.providers[1].apiKey).toBe('')
+    // The migrated values are already cached, so hydration works immediately.
+    expect(s.hydrateProvider(next!.providers[0]).apiKey).toBe('sk-plain')
+    expect(s.hydrateEmbedding(next!.embedding).apiKey).toBe('emb-plain')
+  })
+
+  it('returns null when there is nothing to migrate', async () => {
+    const s = await fresh()
+    const already = settings()
+    already.providers[0].apiKey = s.KEYCHAIN_SENTINEL
+    already.embedding.apiKey = s.KEYCHAIN_SENTINEL
+    expect(await s.migrateKeysToKeychain(already)).toBeNull()
+    expect(mocks.put).not.toHaveBeenCalled()
+  })
+
+  it('keeps plain keys working when the credential store is unavailable', async () => {
+    mocks.put.mockRejectedValue(new Error('no store'))
+    const s = await fresh()
+    const next = await s.migrateKeysToKeychain(settings())
+    expect(next).toBeNull()
+    expect(s.hydrateProvider(settings().providers[0]).apiKey).toBe('sk-plain')
+  })
+
+  it('loads the cache for sentinel-held keys exactly once per owner', async () => {
+    const s = await fresh()
+    mocks.get.mockImplementation(async (key: string) =>
+      key === 'api.provider.p2' ? null : 'sk-stored',
+    )
+    const cfg = settings()
+    cfg.providers[0].apiKey = s.KEYCHAIN_SENTINEL
+    cfg.providers[1].apiKey = s.KEYCHAIN_SENTINEL
+    cfg.embedding.apiKey = s.KEYCHAIN_SENTINEL
+    await s.loadKeychainCache(cfg)
+    expect(mocks.get).toHaveBeenCalledTimes(3)
+    await s.loadKeychainCache(cfg)
+    expect(mocks.get).toHaveBeenCalledTimes(3)
+    expect(s.hydrateEmbedding(cfg.embedding).apiKey).toBe('sk-stored')
+    expect(s.hydrateProvider(cfg.providers[0]).apiKey).toBe('sk-stored')
+    // A sentinel whose entry is missing (fresh provider, nothing typed yet)
+    // hydrates to an empty key, never to the sentinel itself.
+    expect(s.hydrateProvider(cfg.providers[1]).apiKey).toBe('')
+  })
+
+  it('forgetOwner makes the next load fetch the key again', async () => {
+    const s = await fresh()
+    mocks.get.mockResolvedValue('sk-again')
+    const cfg = settings()
+    cfg.providers[0].apiKey = s.KEYCHAIN_SENTINEL
+    cfg.embedding.apiKey = ''
+    await s.loadKeychainCache(cfg)
+    expect(mocks.get).toHaveBeenCalledTimes(1)
+    s.forgetOwner('p1')
+    await s.loadKeychainCache(cfg)
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    expect(s.hydrateProvider(cfg.providers[0]).apiKey).toBe('sk-again')
+  })
+
+  it('hydration never mutates and never leaks the sentinel to a request', async () => {
+    const s = await fresh()
+    const cfg = settings()
+    cfg.providers[0].apiKey = s.KEYCHAIN_SENTINEL
+    const snapshot = JSON.stringify(cfg.providers[0])
+    const hydrated = s.hydrateProvider(cfg.providers[0])
+    expect(hydrated.apiKey).toBe('')
+    expect(JSON.stringify(cfg.providers[0])).toBe(snapshot)
+    expect(hydrated).not.toBe(cfg.providers[0])
+    // Non-sentinel rows pass through untouched by identity.
+    expect(s.hydrateProvider(cfg.providers[1])).toBe(cfg.providers[1])
+  })
+})

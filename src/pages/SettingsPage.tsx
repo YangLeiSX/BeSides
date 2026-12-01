@@ -1,8 +1,15 @@
-import type { Dispatch, SetStateAction } from 'react'
+import { useState, type Dispatch, type SetStateAction } from 'react'
 import { clampImageTurns, IMAGE_KEEP_MAX, IMAGE_KEEP_MIN } from '../core/images'
 import { inferModelMeta } from '../core/model-meta'
 import type { ProviderConfig } from '../core/providers'
 import { uid, type ModelSetting, type ProviderSetting, type Settings } from '../core/settings'
+import {
+  EMBEDDING_OWNER,
+  embeddingSecretKey,
+  KEYCHAIN_SENTINEL,
+  providerSecretKey,
+  storeKey,
+} from '../core/secrets'
 import type { ReasoningEffort } from '../core/types'
 import { Field, Section } from '../ui/Form'
 import { Icon } from '../ui/Icon'
@@ -40,6 +47,34 @@ export function SettingsPage({
   fetchModels: (p: ProviderSetting) => Promise<void>
   detectModel: (p: ProviderSetting, m: ModelSetting) => Promise<void>
 }) {
+  // Keys are never written to localStorage: the input is a one-shot draft that
+  // commits to the OS credential store on blur; settings keep only the sentinel.
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({})
+  const [keyStatus, setKeyStatus] = useState<Record<string, string>>({})
+
+  const commitKeyDraft = async (
+    owner: string,
+    secretKey: string,
+    rawStored: string,
+    markSentinel: () => void,
+  ) => {
+    const value = (keyDrafts[owner] ?? '').trim()
+    if (!value) return
+    const stored = await storeKey(secretKey, owner, value)
+    if (!stored) {
+      setKeyStatus((s) => ({ ...s, [owner]: '无法访问系统凭据存储，Key 未保存' }))
+      return
+    }
+    setKeyStatus((s) => ({ ...s, [owner]: '已存入系统凭据管理器' }))
+    setKeyDrafts((d) => {
+      const next = { ...d }
+      delete next[owner]
+      return next
+    })
+    // A legacy plaintext key no longer belongs in localStorage once the store
+    // holds a newer value for the same slot.
+    if (rawStored && rawStored !== KEYCHAIN_SENTINEL) markSentinel()
+  }
   return (
           <div className="page-wrap">
             <div className="page">
@@ -132,9 +167,22 @@ export function SettingsPage({
                       <Field label="API Key">
                         <input
                           type="password"
-                          value={p.apiKey}
-                          onChange={(e) => patchProvider(p.id, { apiKey: e.target.value })}
+                          value={keyDrafts[p.id] ?? ''}
+                          placeholder={
+                            p.apiKey === KEYCHAIN_SENTINEL
+                              ? '已存入系统凭据管理器，输入新值以更换'
+                              : p.apiKey
+                                ? '已保存在设置中，输入新值以移入系统凭据管理器'
+                                : 'sk-…'
+                          }
+                          onChange={(e) => setKeyDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
+                          onBlur={() =>
+                            void commitKeyDraft(p.id, providerSecretKey(p.id), p.apiKey, () =>
+                              patchProvider(p.id, { apiKey: KEYCHAIN_SENTINEL }),
+                            )
+                          }
                         />
+                        {keyStatus[p.id] && <div className="field-hint">{keyStatus[p.id]}</div>}
                       </Field>
                     </div>
                     {modelFetchStatus[p.id] && (
@@ -361,11 +409,33 @@ export function SettingsPage({
                   <Field label="API Key">
                     <input
                       type="password"
-                      value={settings.embedding.apiKey}
+                      value={keyDrafts[EMBEDDING_OWNER] ?? ''}
+                      placeholder={
+                        settings.embedding.apiKey === KEYCHAIN_SENTINEL
+                          ? '已存入系统凭据管理器，输入新值以更换'
+                          : settings.embedding.apiKey
+                            ? '已保存在设置中，输入新值以移入系统凭据管理器'
+                            : '留空表示该嵌入服务不需要 Key'
+                      }
                       onChange={(e) =>
-                        setSettings({ ...settings, embedding: { ...settings.embedding, apiKey: e.target.value } })
+                        setKeyDrafts((d) => ({ ...d, [EMBEDDING_OWNER]: e.target.value }))
+                      }
+                      onBlur={() =>
+                        void commitKeyDraft(
+                          EMBEDDING_OWNER,
+                          embeddingSecretKey(),
+                          settings.embedding.apiKey,
+                          () =>
+                            setSettings({
+                              ...settings,
+                              embedding: { ...settings.embedding, apiKey: KEYCHAIN_SENTINEL },
+                            }),
+                        )
                       }
                     />
+                    {keyStatus[EMBEDDING_OWNER] && (
+                      <div className="field-hint">{keyStatus[EMBEDDING_OWNER]}</div>
+                    )}
                   </Field>
                 </div>
               </Section>

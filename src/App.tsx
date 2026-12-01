@@ -21,6 +21,16 @@ import {
   type MergedHistoryHit,
 } from './core/history'
 import { HISTORY_TOOL_SCHEMAS, isHistoryTool, runHistoryTool } from './core/history-tools'
+import {
+  deleteKey,
+  forgetOwner,
+  hydrateEmbedding,
+  hydrateProvider,
+  KEYCHAIN_SENTINEL,
+  loadKeychainCache,
+  migrateKeysToKeychain,
+  providerSecretKey,
+} from './core/secrets'
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
 import {
   buildMemoryXml,
@@ -176,12 +186,17 @@ export default function App() {
   const historyInputRef = useRef<HTMLInputElement>(null)
   const indexBooted = useRef(false)
   const activeSelection = findModelSelection(settings, settings.activeModelId)
-  const activeProvider = activeSelection?.provider
+  // API keys live in the OS credential store (core/secrets.ts); settings keep
+  // only the sentinel. Requests use hydrated copies, storage stays raw.
+  const activeProvider = activeSelection
+    ? hydrateProvider(activeSelection.provider)
+    : undefined
   const activeModel = activeSelection?.model
   const utilitySelection = settings.utilityModelId
     ? findModelSelection(settings, settings.utilityModelId)
     : null
-  const utilityProvider = utilitySelection?.provider ?? activeProvider
+  const utilityProvider =
+    (utilitySelection ? hydrateProvider(utilitySelection.provider) : undefined) ?? activeProvider
   const utilityModel = utilitySelection?.model ?? activeModel
 
   /** Keep the ref and the rendered "回到底部" hint in sync. */
@@ -213,6 +228,27 @@ export default function App() {
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings))
+  }, [settings])
+
+  // One-time-per-key migration: plaintext keys in settings move into the OS
+  // credential store (Windows Credential Manager / macOS Keychain) and become
+  // the sentinel, then the real values are loaded into the request-time cache.
+  // Re-runs on every settings change so the dev self-test's env bootstrap is
+  // covered too; it is a no-op once no plaintext keys remain. Without a
+  // credential store (browser preview) plain keys keep working untouched.
+  useEffect(() => {
+    const plain =
+      settings.providers.some((p) => p.apiKey && p.apiKey !== KEYCHAIN_SENTINEL) ||
+      (Boolean(settings.embedding.apiKey) && settings.embedding.apiKey !== KEYCHAIN_SENTINEL)
+    if (!plain) {
+      void loadKeychainCache(settings)
+      return
+    }
+    void (async () => {
+      const next = await migrateKeysToKeychain(settings)
+      if (next) setSettings(next)
+      await loadKeychainCache(next ?? settings)
+    })()
   }, [settings])
 
   useEffect(() => {
@@ -343,7 +379,7 @@ export default function App() {
       if (indexing) return
       setIndexing(true)
       try {
-        const result = await indexHistory(settings.embedding, 40)
+        const result = await indexHistory(hydrateEmbedding(settings.embedding), 40)
         setIndexStats(await api.historyIndexStats(model))
         if (!silent && result.processed > 0) {
           setNotice(`已建立 ${result.processed} 条历史消息的语义索引`)
@@ -434,7 +470,7 @@ export default function App() {
         const model = settings.embedding.model.trim()
         if (model && settings.embedding.baseUrl.trim()) {
           try {
-            const [vector] = await embedTexts([query], settings.embedding)
+            const [vector] = await embedTexts([query], hydrateEmbedding(settings.embedding))
             semantic = await api.searchHistoryVectors(model, vector, 60)
           } catch {
             // Keyword results still stand when the embedding endpoint is offline.
@@ -845,7 +881,7 @@ export default function App() {
                 content = await runHistoryTool(
                   call.name,
                   call.args as Record<string, unknown>,
-                  { embedding: settings.embedding, excludeConvId: activeId || undefined },
+                  { embedding: hydrateEmbedding(settings.embedding), excludeConvId: activeId || undefined },
                 )
               } else if (
                 settings.enableMemory &&
@@ -863,7 +899,7 @@ export default function App() {
                 const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
                 if (!embeddingModel) throw new Error('知识库没有可用的嵌入模型')
                 const vector =
-                  (await embedTexts([query], { ...settings.embedding, model: embeddingModel }))[0] ?? []
+                  (await embedTexts([query], { ...hydrateEmbedding(settings.embedding), model: embeddingModel }))[0] ?? []
                 const hits = await api.searchBase(activeBase, vector, 5, embeddingModel)
                 content = JSON.stringify(hits)
               } else {
@@ -1255,7 +1291,7 @@ export default function App() {
       const kb = bases.find((b) => b.id === selectedBase)
       const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
       if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
-      const embeddings = await embedTexts(texts, { ...settings.embedding, model: embeddingModel })
+      const embeddings = await embedTexts(texts, { ...hydrateEmbedding(settings.embedding), model: embeddingModel })
       guard()
       setImportStage('写入知识库')
       const count = await api.addDocument(
@@ -1295,7 +1331,7 @@ export default function App() {
       const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
       if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
       const vector =
-        (await embedTexts([kbSearch], { ...settings.embedding, model: embeddingModel }))[0] ?? []
+        (await embedTexts([kbSearch], { ...hydrateEmbedding(settings.embedding), model: embeddingModel }))[0] ?? []
       setKbHits(await api.searchBase(selectedBase, vector, 5, embeddingModel))
     } catch (e) {
       setError(String(e))
@@ -1308,7 +1344,7 @@ export default function App() {
     if (!settings.embedding.baseUrl || !settings.embedding.model || kbRan.current) return
     kbRan.current = true
     void import('./dev/selftest').then((m) =>
-      m.runKbProbe(settings.embedding, settings.mineruBaseUrl),
+      m.runKbProbe(hydrateEmbedding(settings.embedding), settings.mineruBaseUrl),
     )
   }, [settings.embedding, settings.mineruBaseUrl])
 
@@ -1317,7 +1353,7 @@ export default function App() {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
     if (!settings.embedding.baseUrl || !settings.embedding.model || historyRan.current) return
     historyRan.current = true
-    void import('./dev/selftest').then((m) => m.runHistoryProbe(settings.embedding))
+    void import('./dev/selftest').then((m) => m.runHistoryProbe(hydrateEmbedding(settings.embedding)))
   }, [settings.embedding])
 
   // Dev-only MCP probe: register both MinerU servers, list tools, upload one file.
@@ -1482,6 +1518,10 @@ export default function App() {
   }
 
   const removeProvider = (providerId: string) => {
+    // The provider's keychain entry goes with the provider; plain (preview)
+    // keys simply disappear with the settings row.
+    void deleteKey(providerSecretKey(providerId))
+    forgetOwner(providerId)
     setSettings((s) => {
       const providers = s.providers.filter((p) => p.id !== providerId)
       const remaining = providers.flatMap((p) => p.models)

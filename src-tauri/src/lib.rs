@@ -528,6 +528,79 @@ fn memory_delete(id: String, store: State<'_, Arc<Store>>) -> Result<(), String>
     store.delete_memory(&id).map_err(|e| e.to_string())
 }
 
+/// Credential-store service name; one entry per stored API key.
+#[cfg(any(windows, target_os = "macos"))]
+const SECRET_SERVICE: &str = "com.local.besides";
+
+#[cfg(any(windows, target_os = "macos"))]
+fn secret_entry(key: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SECRET_SERVICE, key).map_err(|e| e.to_string())
+}
+
+/// Store an API key in the OS credential store (Windows Credential Manager /
+/// macOS Keychain). Unavailable platforms and the browser preview return an
+/// error; the frontend then keeps the key in plain settings.
+#[tauri::command]
+async fn secret_put(key: String, value: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            secret_entry(&key)?.set_password(&value).map_err(|e| e.to_string())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (key, value);
+            Err("当前平台没有系统凭据存储".to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Read a stored key; `None` means the entry does not exist yet.
+#[tauri::command]
+async fn secret_get(key: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            match secret_entry(&key)?.get_password() {
+                Ok(value) => Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = key;
+            Err("当前平台没有系统凭据存储".to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Remove a stored key (provider deletion). Missing entries are not an error.
+#[tauri::command]
+async fn secret_delete(key: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            match secret_entry(&key)?.delete_credential() {
+                Ok(()) => Ok(()),
+                Err(keyring::Error::NoEntry) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = key;
+            Err("当前平台没有系统凭据存储".to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -594,7 +667,10 @@ pub fn run() {
             mineru_convert,
             memory_list,
             memory_apply,
-            memory_delete
+            memory_delete,
+            secret_put,
+            secret_get,
+            secret_delete
         ])
         .build(tauri::generate_context!())
         .expect("error while building BeSides")

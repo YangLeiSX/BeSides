@@ -18,3 +18,11 @@ reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls", "mul
 rusqlite = { version = "0.32", features = ["bundled"] }
 anyhow = "1"
 base64 = "0.22"
+
+# API keys live in the OS credential store (Windows Credential Manager /
+# macOS Keychain); localStorage only ever holds the sentinel.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }

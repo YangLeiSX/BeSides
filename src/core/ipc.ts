@@ -354,7 +354,10 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       return db.memories as T
     case 'memory_apply':
     case 'memory_delete':
-      throw new Error('预览模式不支持修改记忆；请用 npm run tauri dev 验证真实行为')
+    case 'secret_put':
+    case 'secret_get':
+    case 'secret_delete':
+      throw new Error('预览模式不支持修改记忆与系统凭据；请用 npm run tauri dev 验证真实行为')
     default:
       throw new Error(`unknown command in browser mode: ${cmd}`)
   }
@@ -452,4 +455,7 @@ export const api = {
   applyMemories: (ops: Array<Record<string, unknown>>) =>
     call<MemoryOpResult[]>('memory_apply', { ops }),
   deleteMemory: (id: string) => call<void>('memory_delete', { id }),
+  secretPut: (key: string, value: string) => call<void>('secret_put', { key, value }),
+  secretGet: (key: string) => call<string | null>('secret_get', { key }),
+  secretDelete: (key: string) => call<void>('secret_delete', { key }),
 }
