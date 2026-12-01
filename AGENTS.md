@@ -129,6 +129,7 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
 - KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.
 - Chat abort is a first-class path: adapters must return silently on `signal.aborted`, and `runChat` finalizes the partial assistant message. Do not turn aborts into error banners.
+- The brand mark is the leaning lowercase b (`LogoMark` in `App.tsx`), using `--logo-ink` / `--logo-clay` so it switches between paper and ink automatically. App icons are generated from `.\design\app-icon.png` (1024px) with `npx tauri icon`; after changing icons, touch `src-tauri/build.rs` before `tauri build`, otherwise Tauri's cached Windows resource keeps the old exe icon even though `icons/icon.ico` is new.
 
 ## Notes
 

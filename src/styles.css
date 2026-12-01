@@ -27,6 +27,10 @@
   --accent-soft: rgba(122, 143, 255, 0.14);
   --accent-line: rgba(138, 156, 255, 0.38);
 
+  /* Brand mark: paper stem on dark surfaces, clay bowl on both. */
+  --logo-ink: #f4eee4;
+  --logo-clay: #d97757;
+
   --danger: #ff8a8a;
   --danger-soft: rgba(255, 110, 110, 0.12);
   --ok: #86cfae;
@@ -65,6 +69,9 @@
   --accent-fill-hover: #3d4eb1;
   --accent-soft: rgba(74, 92, 196, 0.1);
   --accent-line: rgba(74, 92, 196, 0.4);
+
+  --logo-ink: #1a1a1c;
+  --logo-clay: #d97757;
 
   --danger: #c0392b;
   --danger-soft: rgba(192, 57, 43, 0.08);
@@ -173,17 +180,15 @@ button:disabled {
 }
 
 .brand-mark {
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
+  width: 36px;
+  height: 36px;
   display: grid;
   place-items: center;
-  font-family: var(--font-serif);
-  font-size: 18px;
-  color: #fff;
-  background: var(--accent-fill);
-  box-shadow: 0 2px 10px -3px var(--accent-fill);
   flex: 0 0 auto;
+}
+
+.logo-mark {
+  display: block;
 }
 
 .brand-name {

@@ -551,6 +551,31 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   }
 }
 
+function LogoMark({ size = 36 }: { size?: number }) {
+  return (
+    <svg
+      className="logo-mark"
+      width={size}
+      height={size}
+      viewBox="0 0 80 80"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect x="12" y="16" width="23" height="48" rx="6" fill="var(--logo-ink)" />
+      <rect
+        x="41"
+        y="31"
+        width="27"
+        height="33"
+        rx="7"
+        fill="var(--logo-clay)"
+        transform="rotate(-5 54.5 47.5)"
+      />
+    </svg>
+  )
+}
+
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false)
   const copy = async () => {
@@ -2336,7 +2361,9 @@ export default function App() {
     <div className="app">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">B</div>
+          <div className="brand-mark">
+            <LogoMark size={36} />
+          </div>
           <div className="brand-text">
             <div className="brand-name">BeSides</div>
             <div className="brand-sub">personal assistant</div>
