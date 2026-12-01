@@ -196,8 +196,6 @@ export default function App() {
   const utilitySelection = settings.utilityModelId
     ? findModelSelection(settings, settings.utilityModelId)
     : null
-  const utilityProvider =
-    (utilitySelection ? hydrateProvider(utilitySelection.provider) : undefined) ?? activeProvider
   const utilityModel = utilitySelection?.model ?? activeModel
 
   /** Keep the ref and the rendered "回到底部" hint in sync. */
@@ -1025,7 +1023,8 @@ export default function App() {
         setError(`会话保存失败: ${String(e)}`)
       }
       if (!aborted && ok) {
-        const bgProvider = utilityProvider ?? provider
+        const bgProvider =
+          (utilitySelection ? hydrateProvider(utilitySelection.provider) : undefined) ?? provider
         const bgModel = (utilityModel?.model ?? model.model).trim()
         if (settings.enableMemory && bgModel) {
           if (usedMemoryTool) {
