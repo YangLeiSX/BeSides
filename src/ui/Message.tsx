@@ -1,0 +1,281 @@
+import { memo, useEffect, useRef, useState } from 'react'
+import { textOf, type ImagePart, type Message } from '../core/types'
+import { Icon } from './Icon'
+import { RichText } from './RichText'
+import { formatTime } from './format'
+
+export function MessageImage({ part }: { part: ImagePart }) {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (!open) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open])
+  return (
+    <>
+      <button
+        className="msg-image"
+        onClick={() => setOpen(true)}
+        title={part.name ?? '查看大图'}
+        aria-label={part.name ?? '查看大图'}
+      >
+        <img
+          src={part.dataUrl}
+          alt={part.name ?? '图片'}
+          onLoad={() => window.dispatchEvent(new Event('besides:image-loaded'))}
+        />
+      </button>
+      {open && (
+        <div
+          className="image-lightbox"
+          role="dialog"
+          aria-label="图片预览"
+          onClick={() => setOpen(false)}
+        >
+          <img src={part.dataUrl} alt={part.name ?? '图片'} />
+        </div>
+      )}
+    </>
+  )
+}
+
+function MessageRowImpl({
+  message,
+  streaming,
+  focus,
+  copied,
+  isLast,
+  follow,
+  onCopy,
+  onRegenerate,
+  onEdit,
+  onBranch,
+}: {
+  message: Message
+  streaming: boolean
+  focus: boolean
+  copied: boolean
+  isLast: boolean
+  follow: boolean
+  onCopy: () => void
+  onRegenerate: () => void
+  onEdit: (text: string) => void
+  onBranch: () => void
+}) {
+  const isUser = message.role === 'user'
+  const isTool = message.role === 'tool'
+  const label = isUser ? '你' : isTool ? '工具' : 'BeSides'
+  const hasAnswer = message.parts.some((p) => p.type === 'text' && p.text.trim().length > 0)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  return (
+    <article
+      className={`msg ${message.role}${focus ? ' focus' : ''}`}
+      data-msg-id={message.id}
+    >
+      <div className={`avatar${isUser ? ' user' : ''}`}>
+        {isUser ? '你' : isTool ? <Icon name="tool" size={15} /> : 'B'}
+      </div>
+      <div className="msg-main">
+        <div className="msg-meta">
+          <span className="msg-label">{label}</span>
+          {message.createdAt > 0 && <time>{formatTime(message.createdAt)}</time>}
+          {!streaming && !isTool && (
+            <>
+              <button className="msg-copy" onClick={onCopy} aria-label="复制">
+                <Icon name={copied ? 'check' : 'copy'} size={13} />
+                {copied ? '已复制' : '复制'}
+              </button>
+              {isUser && (
+                <button
+                  className="msg-copy"
+                  onClick={() => {
+                    setDraft(textOf(message))
+                    setEditing(true)
+                  }}
+                >
+                  <Icon name="edit" size={13} />
+                  编辑
+                </button>
+              )}
+              {isUser && (
+                <button className="msg-copy" onClick={onBranch}>
+                  <Icon name="branch" size={13} />
+                  分支
+                </button>
+              )}
+              {!isUser && isLast && (
+                <button className="msg-copy" onClick={onRegenerate}>
+                  <Icon name="refresh" size={13} />
+                  重新生成
+                </button>
+              )}
+              {isUser && isLast && (
+                <button className="msg-copy" onClick={onRegenerate}>
+                  <Icon name="refresh" size={13} />
+                  重新生成
+                </button>
+              )}
+            </>
+          )}
+          {streaming && <span className="typing" />}
+        </div>
+        {isUser && editing ? (
+          <div className="msg-edit">
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              rows={Math.min(10, Math.max(2, draft.split('\n').length))}
+              autoFocus
+            />
+            <div className="msg-edit-actions">
+              <button
+                className="btn small primary"
+                onClick={() => {
+                  const next = draft.trim()
+                  if (!next) return
+                  setEditing(false)
+                  onEdit(next)
+                }}
+              >
+                保存并重新生成
+              </button>
+              <button className="btn small" onClick={() => setEditing(false)}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="msg-body">
+            {message.parts.map((p, i) => {
+              if (p.type === 'text') {
+                if (!p.text) return null
+                return <RichText key={i} text={p.text} />
+              }
+              if (p.type === 'image') {
+                return <MessageImage key={i} part={p} />
+              }
+              if (p.type === 'reasoning') {
+                return (
+                  <ReasoningBlock
+                    key={i}
+                    text={p.text}
+                    streaming={streaming}
+                    hasAnswer={hasAnswer}
+                    follow={follow}
+                  />
+                )
+              }
+              if (p.type === 'tool_call') {
+                return (
+                  <details className="tool-block" key={i}>
+                    <summary>
+                      <Icon name="plug" size={13} />
+                      <span>
+                        调用 <b>{p.name}</b>
+                      </span>
+                      <Icon name="chevron" size={13} />
+                    </summary>
+                    <pre>{JSON.stringify(p.args ?? {}, null, 2)}</pre>
+                  </details>
+                )
+              }
+              if (p.type === 'tool_result') {
+                if (p.status === 'running') {
+                  return (
+                    <div className="tool-running" key={i}>
+                      <span className="spinner" />
+                      <span>
+                        正在调用 <b>{p.name}</b>…
+                      </span>
+                    </div>
+                  )
+                }
+                return (
+                  <details className="tool-block" key={i}>
+                    <summary>
+                      <Icon name="tool" size={13} />
+                      <span>
+                        工具结果 <b>{p.name}</b>
+                      </span>
+                      {p.isError && <span className="badge danger-badge">错误</span>}
+                      <Icon name="chevron" size={13} />
+                    </summary>
+                    <pre>{p.content}</pre>
+                  </details>
+                )
+              }
+            })}
+          </div>
+        )}
+      </div>
+    </article>
+  )
+}
+
+/**
+ * Committed rows keep their object identity between streaming flushes, so memo
+ * skips re-rendering (and re-parsing the markdown of) every older message while
+ * the last row streams. The comparator ignores the handler props on purpose:
+ * they are fresh closures each render, but they always dispatch on the same
+ * message id, so skipping them cannot change behaviour.
+ */
+export const MessageRow = memo(
+  MessageRowImpl,
+  (a, b) =>
+    a.message === b.message &&
+    a.streaming === b.streaming &&
+    a.focus === b.focus &&
+    a.copied === b.copied &&
+    a.isLast === b.isLast &&
+    a.follow === b.follow,
+)
+
+export function ReasoningBlock({
+  text,
+  streaming,
+  hasAnswer,
+  follow,
+}: {
+  text: string
+  streaming: boolean
+  hasAnswer: boolean
+  follow: boolean
+}) {
+  const [open, setOpen] = useState(streaming && !hasAnswer)
+  const collapsed = useRef(false)
+  useEffect(() => {
+    if (streaming && !hasAnswer) {
+      setOpen(true)
+      collapsed.current = false
+      return
+    }
+    // The answer started. Collapse as usual, but hold off while the reader has
+    // scrolled up into the reasoning text; closing then would move the page
+    // under them. Once they return to the bottom, fold it.
+    if (follow && !collapsed.current) {
+      setOpen(false)
+      collapsed.current = true
+    }
+  }, [streaming, hasAnswer, follow])
+  return (
+    <details
+      className={`reasoning${streaming && !hasAnswer ? ' live' : ''}`}
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary>
+        <Icon name="spark" size={13} />
+        <span>{streaming && !hasAnswer ? '正在思考' : '思考过程'}</span>
+        <em>{text.length} 字</em>
+        <Icon name="chevron" size={13} />
+      </summary>
+      <div className="reasoning-body">
+        <RichText text={text} />
+      </div>
+    </details>
+  )
+}
