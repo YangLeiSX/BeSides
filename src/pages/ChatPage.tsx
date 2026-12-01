@@ -1,0 +1,321 @@
+import type { Dispatch, RefObject, SetStateAction } from 'react'
+import type { KnowledgeBase } from '../core/ipc'
+import type { ModelSetting, ProviderSetting, Settings } from '../core/settings'
+import type { ImageAttachment } from '../core/images'
+import type { Message } from '../core/types'
+import { ChatMap } from '../ui/ChatMap'
+import { Icon } from '../ui/Icon'
+import { MessageRow } from '../ui/Message'
+
+export function ChatPage({
+  title,
+  messages,
+  settings,
+  setSettings,
+  activeBase,
+  setActiveBase,
+  bases,
+  refreshAll,
+  mapOpen,
+  setMapOpen,
+  toolErrorCount,
+  toolCount,
+  toolNames,
+  onOpenMcp,
+  messagesRef,
+  onMessagesScroll,
+  input,
+  setInput,
+  inputRef,
+  focusMessageId,
+  copiedId,
+  following,
+  copyMessage,
+  regenerate,
+  editAndRerun,
+  branchFrom,
+  scrollToBottom,
+  dragging,
+  setDragging,
+  addImages,
+  pendingImages,
+  setPendingImages,
+  fileInputRef,
+  busy,
+  send,
+  stop,
+  loadingConversation,
+  activeModel,
+  activeProvider,
+}: {
+  title: string
+  messages: Message[]
+  settings: Settings
+  setSettings: Dispatch<SetStateAction<Settings>>
+  activeBase: number
+  setActiveBase: Dispatch<SetStateAction<number>>
+  bases: KnowledgeBase[]
+  refreshAll: () => Promise<void>
+  mapOpen: boolean
+  setMapOpen: Dispatch<SetStateAction<boolean>>
+  toolErrorCount: number
+  toolCount: number
+  toolNames: string[]
+  onOpenMcp: () => void
+  messagesRef: RefObject<HTMLDivElement | null>
+  onMessagesScroll: () => void
+  input: string
+  setInput: Dispatch<SetStateAction<string>>
+  inputRef: RefObject<HTMLTextAreaElement | null>
+  focusMessageId: string
+  copiedId: string
+  following: boolean
+  copyMessage: (m: Message) => Promise<void>
+  regenerate: () => Promise<void>
+  editAndRerun: (id: string, text: string) => Promise<void>
+  branchFrom: (id: string) => Promise<void>
+  scrollToBottom: () => void
+  dragging: boolean
+  setDragging: Dispatch<SetStateAction<boolean>>
+  addImages: (files: File[]) => Promise<void>
+  pendingImages: ImageAttachment[]
+  setPendingImages: Dispatch<SetStateAction<ImageAttachment[]>>
+  fileInputRef: RefObject<HTMLInputElement | null>
+  busy: boolean
+  send: () => Promise<void>
+  stop: () => void
+  loadingConversation: boolean
+  activeModel: ModelSetting | undefined
+  activeProvider: ProviderSetting | undefined
+}) {
+  return (
+          <div className="chat">
+            <header className="chat-header">
+              <div className="chat-heading">
+                <div className="chat-title">{title}</div>
+                <div className="chat-sub">
+                  {messages.length > 0 ? `${messages.length} 条消息` : '开始一段新对话'}
+                </div>
+              </div>
+              <div className="chat-controls">
+                <label className="control">
+                  <Icon name="cpu" size={15} />
+                  <select
+                    value={settings.activeModelId}
+                    onChange={(e) => setSettings({ ...settings, activeModelId: e.target.value })}
+                  >
+                    {settings.providers.every((p) => p.models.length === 0) && (
+                      <option value="">未配置模型</option>
+                    )}
+                    {settings.providers.map((p) => (
+                      <optgroup key={p.id} label={p.name}>
+                        {p.models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.model || '未命名模型'}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                </label>
+                <label className="control">
+                  <Icon name="library" size={15} />
+                  <select value={activeBase} onChange={(e) => setActiveBase(Number(e.target.value))}>
+                    <option value={0}>不绑定知识库</option>
+                    {bases.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button className="icon-btn" title="刷新工具" onClick={() => void refreshAll()}>
+                  <Icon name="refresh" size={16} />
+                </button>
+                <button
+                  className={`icon-btn${mapOpen ? ' active' : ''}`}
+                  title="对话大纲"
+                  aria-label="对话大纲"
+                  onClick={() => setMapOpen((v) => !v)}
+                >
+                  <Icon name="list" size={16} />
+                </button>
+                <button
+                  className={`control static${toolErrorCount > 0 ? ' warn' : ''}`}
+                  onClick={onOpenMcp}
+                  title={
+                    toolCount > 0
+                      ? toolNames.join('\n')
+                      : toolErrorCount > 0
+                        ? 'MCP 连接失败，点开查看原因'
+                        : '没有可用工具'
+                  }
+                >
+                  <Icon name="plug" size={15} />
+                  <span>工具 {toolCount}</span>
+                </button>
+              </div>
+            </header>
+
+            <div className="thread-wrap">
+              <ChatMap
+                messages={messages}
+                containerRef={messagesRef}
+                open={mapOpen}
+                onClose={() => setMapOpen(false)}
+              />
+              <div className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
+              {messages.length === 0 ? (
+                <div className="empty">
+                  <div className="empty-mark">B</div>
+                  <h1>今天想聊点什么？</h1>
+                  <p>模型、MCP 工具、知识库和长期记忆都已就位。</p>
+                  <div className="suggestions">
+                    {[
+                      '帮我把这个需求拆成任务清单',
+                      '解释一下 MCP 和普通 API 的区别',
+                      '用三句话总结今天的会议记录',
+                    ].map((s) => (
+                      <button
+                        key={s}
+                        onClick={() => {
+                          setInput(s)
+                          inputRef.current?.focus()
+                        }}
+                      >
+                        <Icon name="spark" size={14} />
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="thread">
+                  {messages.map((m, index) => (
+                    <MessageRow
+                      key={m.id}
+                      message={m}
+                      streaming={m.id === 'streaming'}
+                      focus={m.id === focusMessageId}
+                      copied={copiedId === m.id}
+                      isLast={index === messages.length - 1}
+                      follow={following}
+                      onCopy={() => void copyMessage(m)}
+                      onRegenerate={() => void regenerate()}
+                      onEdit={(text) => void editAndRerun(m.id, text)}
+                      onBranch={() => void branchFrom(m.id)}
+                    />
+                  ))}
+                </div>
+              )}
+              </div>
+              {!following && messages.length > 0 && (
+                <button className="to-bottom" onClick={scrollToBottom} aria-label="回到底部">
+                  <Icon name="chevron" size={14} />
+                  回到底部
+                </button>
+              )}
+            </div>
+
+            <div
+              className="composer-wrap"
+              onDragOver={(e) => {
+                if (Array.from(e.dataTransfer.types).includes('Files')) {
+                  e.preventDefault()
+                  setDragging(true)
+                }
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault()
+                setDragging(false)
+                if (e.dataTransfer.files.length > 0) void addImages(Array.from(e.dataTransfer.files))
+              }}
+            >
+              {pendingImages.length > 0 && (
+                <div className="attach-strip">
+                  {pendingImages.map((image) => (
+                    <div className="attach-thumb" key={image.id}>
+                      <img src={image.dataUrl} alt={image.name ?? '图片'} />
+                      <button
+                        className="attach-remove"
+                        aria-label="移除图片"
+                        onClick={() =>
+                          setPendingImages((prev) => prev.filter((item) => item.id !== image.id))
+                        }
+                      >
+                        <Icon name="x" size={11} />
+                      </button>
+                      <span className="attach-size">
+                        {Math.max(1, Math.round(image.bytes / 1024))} KB
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className={`composer${dragging ? ' dragging' : ''}`}>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    if (e.target.files?.length) void addImages(Array.from(e.target.files))
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  className="icon-btn attach-btn"
+                  title="添加图片"
+                  aria-label="添加图片"
+                  disabled={busy}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Icon name="image" size={17} />
+                </button>
+                <textarea
+                  ref={inputRef}
+                  value={input}
+                  rows={1}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault()
+                      void send()
+                    }
+                  }}
+                  onPaste={(e) => {
+                    const files = Array.from(e.clipboardData.files)
+                    if (files.length > 0) {
+                      e.preventDefault()
+                      void addImages(files)
+                    }
+                  }}
+                  placeholder={
+                    pendingImages.length > 0 ? '给这些图片补充说明（可留空）' : '输入消息，Enter 发送'
+                  }
+                />
+                {busy ? (
+                  <button className="send-btn stop" onClick={stop} aria-label="停止生成">
+                    <Icon name="stop" size={18} />
+                  </button>
+                ) : (
+                  <button
+                    className="send-btn"
+                    disabled={(!input.trim() && pendingImages.length === 0) || loadingConversation}
+                    onClick={() => void send()}
+                    aria-label="发送"
+                  >
+                    <Icon name="send" size={18} />
+                  </button>
+                )}
+              </div>
+              <div className="composer-hint">
+                <span>Enter 发送 · Shift+Enter 换行 · 可粘贴或拖入图片</span>
+                <span>{activeModel ? activeModel.model || activeProvider?.name : '未选择模型'}</span>
+              </div>
+            </div>
+          </div>
+  )
+}
