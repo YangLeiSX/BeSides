@@ -69,3 +69,11 @@ export const MEMORY_RULES_ZH = `你会收到 <user_profile> 中的 <user_memory>
 - 只有在用户明确说“记住”“以后都这样”“不对，是……”“忘掉……”时才写，不要根据推测修改记忆。
 - 不要记录临时上下文、未确认的推测，或可以从历史消息查到的事实。
 - 工具返回 conflict 时先重新读取记忆再试一次；仍然冲突就放弃，并告知用户需要手动处理。`
+
+/** Chinese display labels for the memory types. */
+export const MEMORY_LABEL: Record<string, string> = {
+  identity: '身份',
+  workflow: '习惯',
+  voice: '语气',
+  instruction: '指令',
+}
