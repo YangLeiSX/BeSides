@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { chunkText, embedTexts } from './core/kb'
 import {
   filesToImages,
@@ -44,7 +44,14 @@ import { enqueueMemoryPipeline, runMemoryGatekeeper } from './core/memory-pipeli
 import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
 import { adapters } from './core/providers'
 import { generateTitle } from './core/title'
-import { detectModelMeta, fetchModelList } from './core/model-meta'
+import { detectModelMeta, fetchModelList, inferModelMeta } from './core/model-meta'
+import {
+  estimateTokens,
+  formatTokenCount,
+  formatTtft,
+  messageTokens,
+  type GenerationMetrics,
+} from './core/metrics'
 import type {
   ChatRequest,
   ImagePart,
@@ -87,6 +94,12 @@ import { KbPage } from './pages/KbPage'
 import { MemoryPage } from './pages/MemoryPage'
 import { IN_TAURI } from './core/env'
 
+
+/** A conversation that is currently generating; kept while the user browses elsewhere. */
+interface ActiveRun {
+  controller: AbortController
+  messages: Message[]
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = ''
@@ -136,8 +149,12 @@ export default function App() {
   const [input, setInput] = useState('')
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
   const [dragging, setDragging] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [runningIds, setRunningIds] = useState<Set<string>>(new Set())
+  const [genMetrics, setGenMetrics] = useState<Record<string, GenerationMetrics>>({})
   const [appVersion, setAppVersion] = useState('')
+  // The composer is busy only for the conversation on screen; other runs
+  // continue in the background and keep their own transcript.
+  const busy = activeId ? runningIds.has(activeId) : false
   const [loadingConversation, setLoadingConversation] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -173,12 +190,12 @@ export default function App() {
   const kbRan = useRef(false)
   const mcpRan = useRef(false)
   const historyRan = useRef(false)
-  /** Increments whenever the visible conversation changes; stale runs stop publishing. */
-  const viewTokenRef = useRef(0)
   /** Ignores results from conversation loads that were superseded by another click. */
   const loadTokenRef = useRef(0)
-  /** Aborts the one active generation; null when idle. */
-  const abortRef = useRef<AbortController | null>(null)
+  /** The conversation currently rendered in the chat page (synchronous copy). */
+  const activeIdRef = useRef('')
+  /** Live runs keyed by conversation id; each keeps its own transcript. */
+  const runsRef = useRef(new Map<string, ActiveRun>())
   /** A just-created KB id that must survive the stale `bases` state. */
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -537,16 +554,39 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [importing, importStarted])
 
-  /** Abort the active generation (a no-op when idle). */
+  const markRunning = (id: string, running: boolean) => {
+    setRunningIds((prev) => {
+      const next = new Set(prev)
+      if (running) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
+  const abortRun = (id: string) => {
+    runsRef.current.get(id)?.controller.abort()
+  }
+
+  /** Abort the run for the conversation on screen (no-op when idle). */
   const stop = () => {
-    abortRef.current?.abort()
+    if (activeIdRef.current) abortRun(activeIdRef.current)
   }
 
   const openConversation = async (id: string, focusMsgId = '') => {
-    // Leaving the transcript ends the in-flight generation; runChat finalizes
-    // and saves the partial reply through its abort path.
-    stop()
+    // A live run has the newest transcript; show it instead of hitting SQLite.
     const token = ++loadTokenRef.current
+    const live = runsRef.current.get(id)
+    if (live) {
+      activeIdRef.current = id
+      setLoadingConversation(false)
+      setActiveId(id)
+      markFollowing(!focusMsgId)
+      setMessages(live.messages)
+      setFocusMessageId(focusMsgId)
+      setError('')
+      setNotice('')
+      return
+    }
     setLoadingConversation(true)
     setError('')
     setNotice('')
@@ -555,7 +595,7 @@ export default function App() {
       if (token !== loadTokenRef.current) return
       const parsed = raw ? (JSON.parse(raw) as Message[]) : []
       if (!Array.isArray(parsed)) throw new Error('会话数据格式无效')
-      viewTokenRef.current += 1
+      activeIdRef.current = id
       // A history jump reads from the middle; following would fight the jump.
       markFollowing(!focusMsgId)
       setActiveId(id)
@@ -569,9 +609,8 @@ export default function App() {
   }
 
   const newConversation = () => {
-    stop()
     loadTokenRef.current += 1
-    viewTokenRef.current += 1
+    activeIdRef.current = ''
     setLoadingConversation(false)
     setActiveId('')
     markFollowing(true)
@@ -583,9 +622,9 @@ export default function App() {
   }
 
   const resetActiveConversation = () => {
-    stop()
+    if (activeIdRef.current) abortRun(activeIdRef.current)
     loadTokenRef.current += 1
-    viewTokenRef.current += 1
+    activeIdRef.current = ''
     setLoadingConversation(false)
     setActiveId('')
     markFollowing(true)
@@ -594,12 +633,14 @@ export default function App() {
 
   /** Deletion is soft: the conversation waits in 回收站 for 30 days. */
   const trashConversation = async (id: string) => {
+    abortRun(id)
     await api.setConversationState([id], 'trash')
     if (id === activeId) resetActiveConversation()
     await reloadConversations()
   }
 
   const archiveConversation = async (id: string) => {
+    abortRun(id)
     await api.setConversationState([id], 'archive')
     await reloadConversations()
     setNotice('已归档，可在「历史与归档」中找回')
@@ -610,6 +651,9 @@ export default function App() {
     ids: string[],
   ) => {
     if (ids.length === 0) return
+    if (action === 'archive' || action === 'trash' || action === 'purge') {
+      for (const id of ids) abortRun(id)
+    }
     if (action === 'purge') await api.purgeConversations(ids)
     else await api.setConversationState(ids, action)
     setHistorySelection(new Set())
@@ -679,24 +723,34 @@ export default function App() {
       setError('未找到该供应商的 API Key，请在设置中重新填写')
       return
     }
+    // Bind the view to this conversation right away; a brand-new chat gets its
+    // id before the first token, so switching away and back can find it.
+    if (runsRef.current.has(targetId)) return
+    activeIdRef.current = targetId
+    setActiveId(targetId)
     // Sending is an explicit request to watch the new output.
     markFollowing(true)
     let convo: Message[] = base
     let ok = true
     let aborted = false
     let usedMemoryTool = false
-    const runToken = ++viewTokenRef.current
     // Token deltas arrive faster than the display refreshes, so coalesce them
     // into one paint per frame instead of one setState per delta. The pending
     // array is captured at flush time, so a frame always paints the newest
     // tokens, and every deterministic exit path goes through `paintNow`.
     let pendingRender: Message[] | null = null
     let renderHandle = 0
+    /** Keep the run's own transcript current; paint only the visible chat. */
+    const publish = (next: Message[]) => {
+      const run = runsRef.current.get(targetId)
+      if (run) run.messages = next
+      if (activeIdRef.current === targetId) setMessages(next)
+    }
     const flushRender = () => {
       renderHandle = 0
       const next = pendingRender
       pendingRender = null
-      if (next && viewTokenRef.current === runToken) setMessages(next)
+      if (next) publish(next)
     }
     const render = (next: Message[]) => {
       pendingRender = next
@@ -709,17 +763,36 @@ export default function App() {
         cancelAnimationFrame(renderHandle)
         renderHandle = 0
       }
-      if (viewTokenRef.current === runToken) setMessages(next)
+      publish(next)
     }
     const commit = (next: Message[]) => {
       convo = next
       paintNow(next)
     }
     const controller = new AbortController()
-    abortRef.current = controller
-    setBusy(true)
+    runsRef.current.set(targetId, { controller, messages: convo })
+    markRunning(targetId, true)
+    setGenMetrics((prev) => {
+      if (!(targetId in prev)) return prev
+      const next = { ...prev }
+      delete next[targetId]
+      return next
+    })
     setError('')
     setNotice('')
+    // Persist the user turn before streaming so a new conversation appears in
+    // the sidebar and can be reopened (with its live transcript) mid-run.
+    const existingTitle = conversations.find((c) => c.id === targetId)?.title?.trim()
+    const firstUser = [...convo].reverse().find((m) => m.role === 'user')
+    const initialTitle = (firstUser ? messageText(firstUser) : '').slice(0, 30) || '新对话'
+    // Keep a generated title on later turns; only a new row takes the user text.
+    const saveTitle = existingTitle || initialTitle
+    try {
+      await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
+      await reloadConversations()
+    } catch {
+      // The final save reports failures; keep streaming meanwhile.
+    }
     try {
       const toolSchemas: ToolSchema[] = [
         ...localToolSchemas(),
@@ -785,6 +858,34 @@ export default function App() {
           tools: toolSchemas.length ? toolSchemas : undefined,
         }
         const generator = adapters[provider.protocol].stream(request, provider, controller.signal)
+        const stepStartedAt = performance.now()
+        let firstDeltaAt = 0
+        let lastDeltaAt = 0
+        let generatedText = ''
+        const noteDelta = (text: string) => {
+          const now = performance.now()
+          if (!firstDeltaAt) {
+            firstDeltaAt = now
+            const ttftMs = Math.round(now - stepStartedAt)
+            setGenMetrics((prev) => ({ ...prev, [targetId]: { ...prev[targetId], ttftMs } }))
+          }
+          lastDeltaAt = now
+          generatedText += text
+        }
+        const finishStepMetrics = () => {
+          if (!firstDeltaAt) return
+          const outputTokens = estimateTokens(generatedText)
+          const streamingMs = lastDeltaAt - firstDeltaAt
+          setGenMetrics((prev) => ({
+            ...prev,
+            [targetId]: {
+              ttftMs: Math.round(firstDeltaAt - stepStartedAt),
+              // Too short a window makes the rate meaningless (and huge).
+              tps: streamingMs >= 100 ? outputTokens / (streamingMs / 1000) : undefined,
+              outputTokens,
+            },
+          }))
+        }
         let answer = ''
         let reasoning = ''
         let streamError = ''
@@ -798,6 +899,7 @@ export default function App() {
         try {
           for await (const event of generator as AsyncGenerator<StreamEvent>) {
             if (event.type === 'reasoning_delta') {
+              noteDelta(event.text)
               reasoning += event.text
               render([
                 ...convo,
@@ -809,6 +911,7 @@ export default function App() {
                 },
               ])
             } else if (event.type === 'text_delta') {
+              noteDelta(event.text)
               answer += event.text
               render([
                 ...convo,
@@ -828,12 +931,13 @@ export default function App() {
               })
             } else if (event.type === 'error') {
               streamError = event.message
-              setError(event.message)
+              if (activeIdRef.current === targetId) setError(event.message)
             }
           }
         } catch (e) {
           if (controller.signal.aborted) {
             aborted = true
+            finishStepMetrics()
             const partial = streamingParts()
             if (partial.length > 0) {
               commit([
@@ -845,6 +949,7 @@ export default function App() {
           }
           throw e
         }
+        finishStepMetrics()
         if (controller.signal.aborted) {
           aborted = true
           const partial = streamingParts()
@@ -1037,42 +1142,42 @@ export default function App() {
         aborted = true
       } else {
         ok = false
-        setError(String(e))
+        if (activeIdRef.current === targetId) setError(String(e))
       }
     } finally {
-      abortRef.current = null
-      if (viewTokenRef.current === runToken && !activeId) setActiveId(targetId)
-      const lastUser = [...convo].reverse().find((m) => m.role === 'user')
-      const title = (lastUser ? messageText(lastUser) : '').slice(0, 30) || '新对话'
       try {
-        await api.saveConversation(targetId, title, JSON.stringify(convo))
+        await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
         await reloadConversations()
         void runIndexing(true)
       } catch (e) {
-        setError(`会话保存失败: ${String(e)}`)
+        if (activeIdRef.current === targetId) setError(`会话保存失败: ${String(e)}`)
       }
-      if (!aborted && ok) {
-        const bgProvider =
-          (utilitySelection ? hydrateProvider(utilitySelection.provider) : undefined) ?? provider
-        const bgModel = (utilityModel?.model ?? model.model).trim()
-        if (settings.enableMemory && bgModel) {
-          if (usedMemoryTool) {
-            // The agent already wrote memory this turn. Keep the cheap gate as a
-            // signal, but do not run a second extraction that can race the tools.
-            void runMemoryGatekeeper(convo, bgProvider, bgModel).catch(() => undefined)
-          } else {
-            // Serialized: two quick turns must not run two pipelines against the
-            // same memory snapshot. Failures are best-effort, never a chat banner.
-            void enqueueMemoryPipeline(convo, bgProvider, bgModel)
-              .then(() => refreshAll())
-              .catch(() => undefined)
+      try {
+        if (!aborted && ok) {
+          const bgProvider =
+            (utilitySelection ? hydrateProvider(utilitySelection.provider) : undefined) ?? provider
+          const bgModel = (utilityModel?.model ?? model.model).trim()
+          if (settings.enableMemory && bgModel) {
+            if (usedMemoryTool) {
+              // The agent already wrote memory this turn. Keep the cheap gate as a
+              // signal, but do not run a second extraction that can race the tools.
+              void runMemoryGatekeeper(convo, bgProvider, bgModel).catch(() => undefined)
+            } else {
+              // Serialized: two quick turns must not run two pipelines against the
+              // same memory snapshot. Failures are best-effort, never a chat banner.
+              void enqueueMemoryPipeline(convo, bgProvider, bgModel)
+                .then(() => refreshAll())
+                .catch(() => undefined)
+            }
+          }
+          if (bgModel) {
+            void maybeGenerateTitle(convo, targetId, bgProvider, bgModel)
           }
         }
-        if (bgModel) {
-          void maybeGenerateTitle(convo, targetId, bgProvider, bgModel)
-        }
+      } finally {
+        runsRef.current.delete(targetId)
+        markRunning(targetId, false)
       }
-      setBusy(false)
     }
   }
 
@@ -1096,7 +1201,9 @@ export default function App() {
 
   const send = async () => {
     const text = input.trim()
-    if ((!text && pendingImages.length === 0) || busy || loadingConversation) return
+    if ((!text && pendingImages.length === 0) || loadingConversation) return
+    const targetId = activeIdRef.current || uid()
+    if (runsRef.current.has(targetId)) return
     if (!activeProvider || !activeModel) {
       setError('请先在设置中添加供应商和模型')
       return
@@ -1118,23 +1225,31 @@ export default function App() {
       createdAt: Date.now(),
     }
     const next = [...messages, userMessage]
+    activeIdRef.current = targetId
+    setActiveId(targetId)
     setMessages(next)
     setInput('')
     setPendingImages([])
-    await runChat(next, activeId || uid())
+    await runChat(next, targetId)
   }
 
   const regenerate = async () => {
-    if (busy || loadingConversation) return
+    if (loadingConversation) return
+    const targetId = activeIdRef.current || uid()
+    if (runsRef.current.has(targetId)) return
     const idx = messages.map((m) => m.role).lastIndexOf('user')
     if (idx < 0) return
     const base = messages.slice(0, idx + 1)
+    activeIdRef.current = targetId
+    setActiveId(targetId)
     setMessages(base)
-    await runChat(base, activeId || uid())
+    await runChat(base, targetId)
   }
 
   const editAndRerun = async (id: string, text: string) => {
-    if (busy || loadingConversation || !text.trim()) return
+    if (loadingConversation || !text.trim()) return
+    const targetId = activeIdRef.current || uid()
+    if (runsRef.current.has(targetId)) return
     const idx = messages.findIndex((m) => m.id === id)
     if (idx < 0) return
     const original = messages[idx]
@@ -1147,12 +1262,15 @@ export default function App() {
           }
         : m,
     )
+    activeIdRef.current = targetId
+    setActiveId(targetId)
     setMessages(edited)
-    await runChat(edited, activeId || uid())
+    await runChat(edited, targetId)
   }
 
   const branchFrom = async (id: string) => {
     if (loadingConversation) return
+    if (activeIdRef.current && runsRef.current.has(activeIdRef.current)) return
     const idx = messages.findIndex((m) => m.id === id)
     if (idx < 0) return
     const slice = messages.slice(0, idx + 1)
@@ -1160,7 +1278,7 @@ export default function App() {
     const title = messageText(slice[idx]).slice(0, 30) || '分支对话'
     await api.saveConversation(newId, title, JSON.stringify(slice))
     loadTokenRef.current += 1
-    viewTokenRef.current += 1
+    activeIdRef.current = newId
     setLoadingConversation(false)
     setActiveId(newId)
     markFollowing(true)
@@ -1444,6 +1562,39 @@ export default function App() {
   const historyRows = historyTab === 'archived' ? archivedConversations : trashedConversations
   const activeMemories = memories.filter((m) => String(m.status ?? 'active') === 'active')
   const archivedMemories = memories.filter((m) => String(m.status) === 'archived')
+  const contextWindow = activeModel
+    ? activeModel.contextWindow ??
+      inferModelMeta(activeModel.model, activeProvider?.protocol ?? 'openai-chat').contextWindow
+    : 0
+  const contextUsed = useMemo(() => {
+    if (!activeModel) return 0
+    let total = estimateTokens(settings.systemPrompt)
+    if (settings.enableMemory && settings.enableMemoryTools) total += estimateTokens(MEMORY_RULES_ZH)
+    total += estimateTokens(buildMemoryXml(memories as unknown as MemoryEntry[]))
+    for (const message of messages) total += messageTokens(message)
+    return total
+  }, [
+    activeModel,
+    messages,
+    settings.systemPrompt,
+    settings.enableMemory,
+    settings.enableMemoryTools,
+    memories,
+  ])
+  const contextLabel =
+    contextWindow > 0
+      ? `上下文 ≈ ${formatTokenCount(contextUsed)} / ${formatTokenCount(contextWindow)}（${Math.min(
+          100,
+          Math.round((contextUsed / contextWindow) * 100),
+        )}%）`
+      : ''
+  const activeMetrics = activeId ? genMetrics[activeId] : undefined
+  const genLabel = [
+    activeMetrics?.ttftMs !== undefined ? `TTFT ${formatTtft(activeMetrics.ttftMs)}` : '',
+    activeMetrics?.tps !== undefined ? `${Math.round(activeMetrics.tps)} tok/s` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
   const allHistorySelected =
     historyRows.length > 0 && historyRows.every((c) => historySelection.has(c.id))
 
@@ -1695,11 +1846,14 @@ export default function App() {
                   if (c.id !== activeId) void openConversation(c.id)
                 }}
               >
+                {runningIds.has(c.id) && (
+                  <span className="conv-running" aria-label="正在生成" title="正在生成" />
+                )}
                 <span className="conv-title">{c.title || '未命名'}</span>
                 <span className="conv-actions">
                   <button
                     className="icon-btn conv-del"
-                    disabled={busy}
+                    disabled={runningIds.has(c.id)}
                     aria-label="归档对话"
                     title="归档"
                     onClick={(e) => {
@@ -1711,7 +1865,7 @@ export default function App() {
                   </button>
                   <button
                     className="icon-btn conv-del"
-                    disabled={busy}
+                    disabled={runningIds.has(c.id)}
                     aria-label="移入回收站"
                     title="移入回收站"
                     onClick={(e) => {
@@ -1813,6 +1967,8 @@ export default function App() {
             loadingConversation={loadingConversation}
             activeModel={activeModel}
             activeProvider={activeProvider}
+            contextLabel={contextLabel}
+            genLabel={genLabel}
           />
         )}
 

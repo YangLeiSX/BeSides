@@ -47,6 +47,8 @@ export function ChatPage({
   loadingConversation,
   activeModel,
   activeProvider,
+  contextLabel,
+  genLabel,
 }: {
   title: string
   messages: Message[]
@@ -87,6 +89,8 @@ export function ChatPage({
   loadingConversation: boolean
   activeModel: ModelSetting | undefined
   activeProvider: ProviderSetting | undefined
+  contextLabel: string
+  genLabel: string
 }) {
   return (
           <div className="chat">
@@ -95,6 +99,12 @@ export function ChatPage({
                 <div className="chat-title">{title}</div>
                 <div className="chat-sub">
                   {messages.length > 0 ? `${messages.length} 条消息` : '开始一段新对话'}
+                  {contextLabel && (
+                    <span className="chat-context" title="按字符粗略估算，不含工具定义和图片">
+                      {' · '}
+                      {contextLabel}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="chat-controls">
@@ -313,7 +323,16 @@ export function ChatPage({
               </div>
               <div className="composer-hint">
                 <span>Enter 发送 · Shift+Enter 换行 · 可粘贴或拖入图片</span>
-                <span>{activeModel ? activeModel.model || activeProvider?.name : '未选择模型'}</span>
+                <span
+                  title={
+                    genLabel
+                      ? 'TTFT：发出请求到首个输出 token；tok/s：首个到最后一个 token 的估算速度'
+                      : undefined
+                  }
+                >
+                  {activeModel ? activeModel.model || activeProvider?.name : '未选择模型'}
+                  {genLabel ? ` · ${genLabel}` : ''}
+                </span>
               </div>
             </div>
           </div>

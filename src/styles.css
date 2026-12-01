@@ -340,6 +340,15 @@ button:disabled {
   white-space: nowrap;
 }
 
+.conv-running {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
 .conv-del {
   opacity: 0;
 }
@@ -675,6 +684,7 @@ select {
 
 .chat-heading {
   min-width: 0;
+  flex: 1;
 }
 
 .chat-title {
@@ -689,6 +699,10 @@ select {
   margin-top: 1px;
   font-size: 11px;
   color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 }
 
 .chat-controls {
@@ -1409,6 +1423,20 @@ select {
   gap: 12px;
   font-size: 10.5px;
   color: var(--text-3);
+}
+
+.composer-hint span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-context {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* ---------------- pages ---------------- */
