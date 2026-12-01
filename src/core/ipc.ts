@@ -1,5 +1,4 @@
 import { invoke } from '@tauri-apps/api/core'
-import { cosineSimilarity } from './kb'
 
 export interface McpServerConfig {
   id: string
@@ -142,7 +141,17 @@ function writeDb(db: LocalDb) {
   localStorage.setItem(DB_KEY, JSON.stringify(db))
 }
 
-/** Browser fallback so the web UI is testable before packaging with Tauri. */
+/**
+ * Browser fallback so the Web UI is previewable before packaging with Tauri.
+ *
+ * The contract is deliberately minimal: the conversation lifecycle (the
+ * `npm run perf:stream` probe needs save/rename/list) plus read-only listings
+ * for `npm run ui:check` and the seeded demo transcript. Everything that would
+ * have to mimic backend semantics — memory versioning and source priority, KB
+ * embedding rules, MCP sessions — throws instead of simulating, so a preview
+ * can never silently pass while the real behaviour differs. Verify writes in
+ * `npm run tauri dev`.
+ */
 async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   const db = readDb()
   switch (cmd) {
@@ -297,16 +306,9 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       return { messages: 0, indexed: 0 } as T
     case 'mcp_list_servers':
       return db.servers as T
-    case 'mcp_save_server': {
-      const server = args.server as McpServerConfig
-      db.servers = [server, ...db.servers.filter((s) => s.id !== server.id)]
-      writeDb(db)
-      return undefined as T
-    }
+    case 'mcp_save_server':
     case 'mcp_remove_server':
-      db.servers = db.servers.filter((s) => s.id !== String(args.id))
-      writeDb(db)
-      return undefined as T
+      throw new Error('预览模式不支持修改 MCP 服务；请用 npm run tauri dev 验证真实行为')
     case 'mcp_list_tools':
       return { tools: [], errors: {} } as T
     case 'mcp_call_tool':
@@ -320,17 +322,12 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
           chunkCount: chunks.length,
         }
       }) as T
-    case 'kb_create_base': {
-      const base: KnowledgeBase = {
-        id: Math.max(0, ...db.bases.map((b) => b.id)) + 1,
-        name: String(args.name),
-        embeddingModel: String(args.embeddingModel),
-        createdAt: Date.now(),
-      }
-      db.bases.push(base)
-      writeDb(db)
-      return base.id as T
-    }
+    case 'kb_create_base':
+    case 'kb_delete_base':
+    case 'kb_update_embedding_model':
+    case 'kb_add_document':
+    case 'kb_search':
+      throw new Error('预览模式不支持知识库写入与检索；请用 npm run tauri dev 验证真实行为')
     case 'kb_list_files': {
       const counts = new Map<string, number>()
       for (const c of db.chunks) {
@@ -338,70 +335,6 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
         counts.set(c.filename, (counts.get(c.filename) ?? 0) + 1)
       }
       return [...counts.entries()].map(([filename, chunks]) => ({ filename, chunks })) as T
-    }
-    case 'kb_delete_base': {
-      const id = Number(args.baseId)
-      db.bases = db.bases.filter((b) => b.id !== id)
-      db.chunks = db.chunks.filter((c) => c.baseId !== id)
-      writeDb(db)
-      return undefined as T
-    }
-    case 'kb_update_embedding_model': {
-      const id = Number(args.baseId)
-      const base = db.bases.find((b) => b.id === id)
-      if (base) base.embeddingModel = String(args.model)
-      const before = db.chunks.length
-      db.chunks = db.chunks.filter((c) => c.baseId !== id)
-      writeDb(db)
-      return (before - db.chunks.length) as T
-    }
-    case 'kb_add_document': {
-      const baseId = Number(args.baseId)
-      const base = db.bases.find((b) => b.id === baseId)
-      if (!base) throw new Error(`知识库不存在：${baseId}`)
-      const embeddingModel = String(args.embeddingModel ?? '')
-      if (embeddingModel !== base.embeddingModel) {
-        throw new Error(
-          `嵌入模型不一致：知识库使用 ${base.embeddingModel}，本次使用 ${embeddingModel}`,
-        )
-      }
-      const texts = args.texts as string[]
-      const embeddings = args.embeddings as number[][]
-      texts.forEach((text, i) => {
-        db.chunks.push({
-          baseId,
-          filename: String(args.filename),
-          chunkIndex: i,
-          text,
-          embedding: embeddings[i] ?? [],
-        })
-      })
-      writeDb(db)
-      return texts.length as T
-    }
-    case 'kb_search': {
-      const baseId = Number(args.baseId)
-      const base = db.bases.find((b) => b.id === baseId)
-      if (!base) throw new Error(`知识库不存在：${baseId}`)
-      const embeddingModel = String(args.embeddingModel ?? '')
-      if (embeddingModel !== base.embeddingModel) {
-        throw new Error(
-          `嵌入模型不一致：知识库使用 ${base.embeddingModel}，本次使用 ${embeddingModel}`,
-        )
-      }
-      const vector = args.embedding as number[]
-      const topK = Number(args.topK)
-      const hits = db.chunks
-        .filter((c) => c.baseId === baseId)
-        .map((c) => ({
-          text: c.text,
-          filename: c.filename,
-          chunkIndex: c.chunkIndex,
-          score: cosineSimilarity(vector, c.embedding),
-        }))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, topK)
-      return hits as T
     }
     case 'upload_dir':
       return '/tmp/besides-uploads' as T
@@ -419,90 +352,9 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       throw new Error('浏览器模式下无法调用 MinerU；请用 npm run tauri dev 测试')
     case 'memory_list':
       return db.memories as T
-    case 'memory_apply': {
-      const normalize = (text: string) =>
-        text
-          .toLowerCase()
-          .replace(/[\s，。、；：！？,.;:!?（）()【】「」"'“”‘’\[\]]/g, '')
-      const ops = (args.ops as Array<Record<string, unknown>>) ?? []
-      const results: MemoryOpResult[] = []
-      let seq = 0
-      for (const op of ops) {
-        const action = String(op.action ?? '')
-        const now = Date.now()
-        const source = String(op.source ?? 'tool')
-        if (action === 'add') {
-          const content = String(op.content ?? '').trim()
-          if (!content) {
-            results.push({ action, status: 'invalid' })
-            continue
-          }
-          const duplicate = db.memories.find(
-            (m) => m.status === 'active' && normalize(String(m.content ?? '')) === normalize(content),
-          )
-          if (duplicate) {
-            results.push({
-              action,
-              status: 'duplicate',
-              id: String(duplicate.id),
-              entry: duplicate,
-            })
-            continue
-          }
-          const id = String(op.id ?? `mem_${now}_${seq++}`)
-          const entry: Record<string, unknown> = {
-            id,
-            type: String(op.type ?? 'identity'),
-            content,
-            source,
-            scope: String(op.scope ?? 'global'),
-            status: String(op.status ?? 'active'),
-            relatedIds: Array.isArray(op.relatedIds) ? op.relatedIds : [],
-            createdAt: now,
-            updatedAt: now,
-          }
-          db.memories = [entry, ...db.memories]
-          results.push({ action, status: 'applied', id, entry })
-          continue
-        }
-        const id = String(op.id ?? '')
-        const current = db.memories.find((m) => String(m.id) === id)
-        if (!current) {
-          results.push({ action, status: 'missing', id })
-          continue
-        }
-        const expected = op.expectedUpdatedAt
-        if (typeof expected === 'number' && Number(current.updatedAt ?? 0) !== expected) {
-          results.push({ action, status: 'conflict', id, entry: current })
-          continue
-        }
-        if (source === 'extracted' && current.source !== 'extracted') {
-          results.push({ action, status: 'forbidden', id, entry: current })
-          continue
-        }
-        if (action === 'update') {
-          current.content = String(op.content ?? current.content)
-          current.type = String(op.type ?? current.type)
-          current.source = source
-        } else if (action === 'archive') {
-          current.status = 'archived'
-        } else if (action === 'restore') {
-          current.status = 'active'
-        } else {
-          results.push({ action, status: 'invalid', id })
-          continue
-        }
-        current.updatedAt = now
-        results.push({ action, status: 'applied', id, entry: current })
-      }
-      writeDb(db)
-      return results as T
-    }
-    case 'memory_delete': {
-      db.memories = db.memories.filter((m) => String(m.id) !== String(args.id))
-      writeDb(db)
-      return undefined as T
-    }
+    case 'memory_apply':
+    case 'memory_delete':
+      throw new Error('预览模式不支持修改记忆；请用 npm run tauri dev 验证真实行为')
     default:
       throw new Error(`unknown command in browser mode: ${cmd}`)
   }
