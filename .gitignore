@@ -5,6 +5,11 @@ dist
 !.env.example
 src-tauri/target
 *.log
+.DS_Store
+
+# Tauri writes a platform-named copy of the (identical) capability schema on
+# each OS; the desktop and windows copies are already tracked.
+src-tauri/gen/schemas/macOS-schema.json
 
 # local-only session ledger (not part of the public repo)
 progress.md
