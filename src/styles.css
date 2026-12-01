@@ -703,7 +703,6 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-}
 
 .chat-controls {
   margin-left: auto;

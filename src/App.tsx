@@ -899,7 +899,7 @@ export default function App() {
         try {
           for await (const event of generator as AsyncGenerator<StreamEvent>) {
             if (event.type === 'reasoning_delta') {
-              noteDelta(event.text)
+              // Reasoning is display-only: do not count it toward TTFT/TPS.
               reasoning += event.text
               render([
                 ...convo,
@@ -1032,7 +1032,7 @@ export default function App() {
                 content = await runHistoryTool(
                   call.name,
                   call.args as Record<string, unknown>,
-                  { embedding: hydrateEmbedding(settings.embedding), excludeConvId: activeId || undefined },
+                  { embedding: hydrateEmbedding(settings.embedding), excludeConvId: targetId },
                 )
               } else if (
                 settings.enableMemory &&
