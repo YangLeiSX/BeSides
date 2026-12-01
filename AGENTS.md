@@ -21,6 +21,7 @@ src/                    React UI + TypeScript core
     settings.ts         Settings model + localStorage load/migrate/findModelSelection
     nav.ts              Page / HistoryTab route types shared by App and pages
     env.ts              IN_TAURI webview detection
+    secrets.ts           OS-credential-store API keys: sentinel, cache, migration, hydration
     http.ts             Tauri plugin-http fetch wrapper (CORS bypass)
     sse.ts              SSE frame parsing
     providers/          openai-chat / openai-responses / anthropic adapters
@@ -58,12 +59,12 @@ refs/                   cloned reference repos (not part of this project's build
 ## Hard rules
 
 1. **Never add a provider-specific branch outside `src/core/providers/`.** The unified `Message` / `ToolSchema` / `StreamEvent` model in `src/core/types.ts` is the only contract. Tool execution, memory, and KB must not know which protocol is in use.
-2. **`.env` is gitignored.** Never commit keys. Never print key values in logs, tests, or agent replies. The product UI has no `.env` import: providers are configured manually. `.env` is only used by live tests and the dev-only app self-test.
+2. **`.env` is gitignored.** Never commit keys. Never print key values in logs, tests, or agent replies. The product UI has no `.env` import: providers are configured manually. `.env` is only used by live tests and the dev-only app self-test. **API keys live in the OS credential store** (`secret_put`/`secret_get`/`secret_delete`, Windows Credential Manager / macOS Keychain); localStorage settings only ever hold `KEYCHAIN_SENTINEL`. New request paths must hydrate via `src/core/secrets.ts` (`hydrateProvider` / `hydrateEmbedding`) — never send the sentinel to an endpoint, and never write a key into settings.
 3. **MCP tool names are namespaced** as `<serverId>__<toolName>`. Routing uses the structured `serverId` / `remoteName` fields on `McpToolInfo` (not string splitting). Never expose raw MCP tool names to the model.
 4. **KB chunking parameters are fixed** at 1200 chars / 150 overlap for a given embedding model. Changing the embedding model requires rebuilding that library's index.
 5. **MinerU parsing goes through the native Gradio API** (`/gradio_api/upload` + `/call/convert_handler`) in `src-tauri/src/mineru.rs`. The official Gradio MCP `convert_handler` returns `pop index out of range` on the current deployment, so KB import no longer depends on MCP. Keep it behind this one Rust command so it can be swapped.
 6. **Skills, workspace binding, and standalone web search are out of scope** for this version.
-7. **Every change to Rust must pass `cargo test`; every change to TS must pass `npm test`.** Update `progress.md` after verification.
+7. **Every change to Rust must pass `cargo test` (plus `cargo fmt` and `cargo clippy`); every change to TS must pass `npm test` and `npm run lint`.** Update `progress.md` after verification.
 
 ## Commands
 
@@ -71,6 +72,7 @@ refs/                   cloned reference repos (not part of this project's build
 |---|---|
 | `npm install` | install JS deps |
 | `npm test` | vitest unit tests |
+| `npm run lint` | ESLint (typescript-eslint + react-hooks) |
 | `npm run build` | typecheck + vite bundle |
 | `npm run tauri dev` | desktop dev mode |
 | `cd src-tauri && cargo test` | Rust unit tests |

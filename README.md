@@ -26,6 +26,7 @@ npm run tauri dev        # 桌面开发模式
 | 命令 | 用途 |
 |---|---|
 | `npm test` | vitest 单测 |
+| `npm run lint` | ESLint（typescript-eslint + react-hooks） |
 | `npm run build` | 类型检查 + 打包前端 |
 | `cd src-tauri && cargo test` | Rust 单测 |
 | `npm run ui:check` | Playwright 全页面截图检查（需 dev server） |
