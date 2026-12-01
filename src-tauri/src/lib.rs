@@ -30,8 +30,10 @@ fn resolve_env_path(requested: &str, app: &tauri::AppHandle) -> Option<std::path
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(".env") && p.is_file())
 }
 
-#[tauri::command]
-fn load_env(path: String, app: tauri::AppHandle) -> Result<HashMap<String, String>, String> {
+fn load_env_blocking(
+    path: String,
+    app: tauri::AppHandle,
+) -> Result<HashMap<String, String>, String> {
     if std::path::Path::new(&path).file_name().and_then(|n| n.to_str()) != Some(".env") {
         return Err("只能加载名为 .env 的文件".to_string());
     }
@@ -56,22 +58,40 @@ fn load_env(path: String, app: tauri::AppHandle) -> Result<HashMap<String, Strin
 }
 
 #[tauri::command]
-fn list_conversations(view: String, store: State<'_, Store>) -> Result<Vec<store::Conversation>, String> {
+async fn load_env(path: String, app: tauri::AppHandle) -> Result<HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || load_env_blocking(path, app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_conversations(view: String, store: State<'_, Arc<Store>>) -> Result<Vec<store::Conversation>, String> {
     store.list_conversations(&view).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_conversation(id: String, include_trash: bool, store: State<'_, Store>) -> Result<Option<String>, String> {
+fn get_conversation(id: String, include_trash: bool, store: State<'_, Arc<Store>>) -> Result<Option<String>, String> {
     store.conversation_json(&id, include_trash).map_err(|e| e.to_string())
 }
 
+/// Save-and-index is O(conversation size): JSON parse plus a full FTS rebuild.
 #[tauri::command]
-fn save_conversation(id: String, title: String, json: String, store: State<'_, Store>) -> Result<(), String> {
-    store.save_conversation(&id, &title, &json).map_err(|e| e.to_string())
+async fn save_conversation(
+    id: String,
+    title: String,
+    json: String,
+    store: State<'_, Arc<Store>>,
+) -> Result<(), String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.save_conversation(&id, &title, &json).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rename_conversation(id: String, title: String, store: State<'_, Store>) -> Result<(), String> {
+fn rename_conversation(id: String, title: String, store: State<'_, Arc<Store>>) -> Result<(), String> {
     store.rename_conversation(&id, &title).map_err(|e| e.to_string())
 }
 
@@ -79,52 +99,68 @@ fn rename_conversation(id: String, title: String, store: State<'_, Store>) -> Re
 fn conversations_set_state(
     ids: Vec<String>,
     action: String,
-    store: State<'_, Store>,
+    store: State<'_, Arc<Store>>,
 ) -> Result<usize, String> {
     store.set_state(&ids, &action).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn conversations_purge(ids: Vec<String>, store: State<'_, Store>) -> Result<usize, String> {
-    store.purge(&ids).map_err(|e| e.to_string())
+async fn conversations_purge(ids: Vec<String>, store: State<'_, Arc<Store>>) -> Result<usize, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.purge(&ids).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn conversations_purge_expired(
+async fn conversations_purge_expired(
     days: Option<i64>,
-    store: State<'_, Store>,
+    store: State<'_, Arc<Store>>,
 ) -> Result<usize, String> {
-    store
-        .purge_expired(days.unwrap_or(store::TRASH_RETENTION_DAYS))
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .purge_expired(days.unwrap_or(store::TRASH_RETENTION_DAYS))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 fn history_search_fts(
     query: String,
     limit: i64,
-    store: State<'_, Store>,
+    store: State<'_, Arc<Store>>,
 ) -> Result<Vec<store::HistoryHit>, String> {
     store.search_fts(&query, limit).map_err(|e| e.to_string())
 }
 
+/// The vector scan reads every `conv_chunks` row, so keep it off the main thread.
 #[tauri::command]
-fn history_search_vectors(
+async fn history_search_vectors(
     model: String,
     embedding: Vec<f32>,
     limit: i64,
-    store: State<'_, Store>,
+    store: State<'_, Arc<Store>>,
 ) -> Result<Vec<store::HistoryHit>, String> {
-    store
-        .search_vectors(&model, &embedding, limit)
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .search_vectors(&model, &embedding, limit)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 fn history_index_pending(
     model: String,
     limit: i64,
-    store: State<'_, Store>,
+    store: State<'_, Arc<Store>>,
 ) -> Result<Vec<store::PendingMessage>, String> {
     store
         .pending_index(&model, limit)
@@ -139,7 +175,7 @@ fn history_put_embeddings(
     hash: String,
     texts: Vec<String>,
     embeddings: Vec<Vec<f32>>,
-    store: State<'_, Store>,
+    store: State<'_, Arc<Store>>,
 ) -> Result<usize, String> {
     store
         .put_embeddings(&conv_id, &msg_id, &model, &hash, &texts, &embeddings)
@@ -147,12 +183,12 @@ fn history_put_embeddings(
 }
 
 #[tauri::command]
-fn history_index_stats(model: String, store: State<'_, Store>) -> Result<store::IndexStats, String> {
+fn history_index_stats(model: String, store: State<'_, Arc<Store>>) -> Result<store::IndexStats, String> {
     store.index_stats(&model).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn mcp_list_servers(store: State<'_, Store>) -> Result<Vec<ServerConfig>, String> {
+fn mcp_list_servers(store: State<'_, Arc<Store>>) -> Result<Vec<ServerConfig>, String> {
     let mut out = Vec::new();
     for raw in store.all_server_configs().map_err(|e| e.to_string())? {
         if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
@@ -163,7 +199,7 @@ fn mcp_list_servers(store: State<'_, Store>) -> Result<Vec<ServerConfig>, String
 }
 
 #[tauri::command]
-fn mcp_save_server(server: ServerConfig, state: State<'_, Arc<McpState>>, store: State<'_, Store>) -> Result<(), String> {
+fn mcp_save_server(server: ServerConfig, state: State<'_, Arc<McpState>>, store: State<'_, Arc<Store>>) -> Result<(), String> {
     let raw = serde_json::to_string(&server).map_err(|e| e.to_string())?;
     store
         .save_server(&server.id, &server.name, server.enabled, &raw)
@@ -180,7 +216,7 @@ fn mcp_save_server(server: ServerConfig, state: State<'_, Arc<McpState>>, store:
 }
 
 #[tauri::command]
-fn mcp_remove_server(id: String, state: State<'_, Arc<McpState>>, store: State<'_, Store>) -> Result<(), String> {
+fn mcp_remove_server(id: String, state: State<'_, Arc<McpState>>, store: State<'_, Arc<Store>>) -> Result<(), String> {
     store.remove_server(&id).map_err(|e| e.to_string())?;
     mcp::evict(state.inner().as_ref(), &id);
     Ok(())
@@ -210,73 +246,103 @@ async fn mcp_call_tool(
 }
 
 #[tauri::command]
-fn kb_list_bases(store: State<'_, Store>) -> Result<Vec<store::KnowledgeBase>, String> {
+fn kb_list_bases(store: State<'_, Arc<Store>>) -> Result<Vec<store::KnowledgeBase>, String> {
     store.list_bases().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn kb_list_files(base_id: i64, store: State<'_, Store>) -> Result<Vec<store::KbFile>, String> {
+fn kb_list_files(base_id: i64, store: State<'_, Arc<Store>>) -> Result<Vec<store::KbFile>, String> {
     store.list_files(base_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn kb_create_base(name: String, embedding_model: String, store: State<'_, Store>) -> Result<i64, String> {
+fn kb_create_base(name: String, embedding_model: String, store: State<'_, Arc<Store>>) -> Result<i64, String> {
     store.create_base(&name, &embedding_model).map_err(|e| e.to_string())
 }
 
+/// One import can be thousands of chunks; the transaction must not block the UI.
 #[tauri::command]
-fn kb_add_document(
+async fn kb_add_document(
     base_id: i64,
     embedding_model: String,
     filename: String,
     texts: Vec<String>,
     embeddings: Vec<Vec<f32>>,
-    store: State<'_, Store>,
+    store: State<'_, Arc<Store>>,
 ) -> Result<usize, String> {
-    store
-        .add_document(base_id, &embedding_model, &filename, &texts, &embeddings)
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .add_document(base_id, &embedding_model, &filename, &texts, &embeddings)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn kb_delete_base(base_id: i64, store: State<'_, Store>) -> Result<(), String> {
-    store.delete_base(base_id).map_err(|e| e.to_string())
+async fn kb_delete_base(base_id: i64, store: State<'_, Arc<Store>>) -> Result<(), String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.delete_base(base_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn kb_update_embedding_model(base_id: i64, model: String, store: State<'_, Store>) -> Result<i64, String> {
-    store
-        .update_base_embedding_model(base_id, &model)
-        .map_err(|e| e.to_string())
+async fn kb_update_embedding_model(
+    base_id: i64,
+    model: String,
+    store: State<'_, Arc<Store>>,
+) -> Result<i64, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .update_base_embedding_model(base_id, &model)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
+/// Brute-force cosine over every chunk of a base; same scan-shape as history vectors.
 #[tauri::command]
-fn kb_search(
+async fn kb_search(
     base_id: i64,
     embedding_model: String,
     embedding: Vec<f32>,
     top_k: i64,
-    store: State<'_, Store>,
+    store: State<'_, Arc<Store>>,
 ) -> Result<Vec<store::SearchHit>, String> {
-    store
-        .search(base_id, &embedding_model, &embedding, top_k)
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .search(base_id, &embedding_model, &embedding, top_k)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn write_debug_log(name: String, text: String, app: tauri::AppHandle) -> Result<String, String> {
-    let safe: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    if safe.is_empty() {
-        return Err("invalid log name".to_string());
-    }
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(safe);
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().to_string())
+async fn write_debug_log(name: String, text: String, app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let safe: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        if safe.is_empty() {
+            return Err("invalid log name".to_string());
+        }
+        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(safe);
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -396,17 +462,17 @@ async fn mineru_convert(
 }
 
 #[tauri::command]
-fn memory_list(store: State<'_, Store>) -> Result<Vec<Value>, String> {
+fn memory_list(store: State<'_, Arc<Store>>) -> Result<Vec<Value>, String> {
     store.list_memories().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn memory_apply(ops: Vec<Value>, store: State<'_, Store>) -> Result<Vec<Value>, String> {
+fn memory_apply(ops: Vec<Value>, store: State<'_, Arc<Store>>) -> Result<Vec<Value>, String> {
     store.apply_memories(&ops).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn memory_delete(id: String, store: State<'_, Store>) -> Result<(), String> {
+fn memory_delete(id: String, store: State<'_, Arc<Store>>) -> Result<(), String> {
     store.delete_memory(&id).map_err(|e| e.to_string())
 }
 
@@ -431,7 +497,7 @@ pub fn run() {
                 servers: Mutex::new(servers),
                 ..Default::default()
             }));
-            app.manage(store);
+            app.manage(Arc::new(store));
             // Windows caches the exe icon by path; set the window icon explicitly
             // so the taskbar picks up a regenerated brand mark on launch.
             #[cfg(windows)]
