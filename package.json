@@ -11,7 +11,8 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "ui:check": "node scripts/ui-check.mjs"
+    "ui:check": "node scripts/ui-check.mjs",
+    "perf:stream": "node scripts/stream-perf.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.0",

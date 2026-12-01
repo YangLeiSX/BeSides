@@ -64,6 +64,7 @@ refs/                   cloned reference repos (not part of this project's build
 | `cd src-tauri && cargo test -- --ignored` | live MCP tests (needs MinerU + uvx) |
 | `BESIDES_LIVE=1 npx vitest run tests/live-*.test.ts` | live chat / tools / embeddings / memory against `.env` |
 | `npm run ui:check` | screenshot the Web UI (needs `npm run dev` + Edge/Chrome) |
+| `npm run perf:stream` | streaming-render probe (starts its own dev server + fake SSE provider; needs Edge/Chrome) |
 | `npm run tauri:build` | release bundles |
 
 On Windows PowerShell use `$env:BESIDES_LIVE='1'; npx vitest run tests/live-*.test.ts`.
@@ -85,6 +86,7 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Rust live (`--ignored`): Gradio HTTP `tools/list` and uvx STDIO `tools/list` (proves no notification deadlock).
 - App self-test: send + SQLite save, KB create/embed/add/search/delete, MCP register/list/upload, history save → keyword + semantic search → archive/trash/restore/purge → the same `search_conversations` / `read_conversation` code path the model uses.
 - Visual: `npm run ui:check` seeds a demo transcript and screenshots chat/history/settings/MCP/KB/memory in dark, light, 760px and 420px. Screenshots land in `%TEMP%\besides-ui-shots`.
+- Streaming perf: `npm run perf:stream` streams a fake provider into a seeded 30-message transcript and reports long frames (>50ms) over the streaming window. Run it before and after any change to the render path; the numbers only compare within one machine.
 - Known server-side blocker: MinerU `convert_handler` over Gradio MCP returns `pop index out of range` on this deployment; the native Gradio call works. See `progress.md`.
 
 ## UI direction
