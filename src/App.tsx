@@ -1103,7 +1103,6 @@ export default function App() {
     if (bootstrapped.current) return
     bootstrapped.current = true
     void import('./dev/selftest').then((m) => m.bootstrapEnvSettings(setSettings, setError))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // Dev-only end-to-end probe that drives the real send() path.
@@ -1311,7 +1310,7 @@ export default function App() {
     void import('./dev/selftest').then((m) =>
       m.runKbProbe(settings.embedding, settings.mineruBaseUrl),
     )
-  }, [settings.embedding])
+  }, [settings.embedding, settings.mineruBaseUrl])
 
   // Dev-only history probe: keyword + semantic search, archive, trash, restore, purge.
   useEffect(() => {

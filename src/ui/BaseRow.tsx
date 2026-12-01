@@ -31,9 +31,13 @@ export function BaseRow({
     base.embeddingModel && currentModel && base.embeddingModel !== currentModel,
   )
 
+  // The file list is local cache keyed to the base's identity+counts; when the
+  // row is recycled for another base (or re-imported) the cache must reset.
+  /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     setFiles(null)
   }, [base.id, base.chunkCount])
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   const saveModel = async () => {
     const next = model.trim()

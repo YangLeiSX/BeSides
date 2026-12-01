@@ -247,6 +247,10 @@ export function ReasoningBlock({
 }) {
   const [open, setOpen] = useState(streaming && !hasAnswer)
   const collapsed = useRef(false)
+  // Streaming reasoning auto-expands and the fold is deferred while the reader
+  // is scrolled up (see the comment below) — both are deliberate state moves
+  // driven by the stream, not cascading renders.
+  /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     if (streaming && !hasAnswer) {
       setOpen(true)
@@ -261,6 +265,7 @@ export function ReasoningBlock({
       collapsed.current = true
     }
   }, [streaming, hasAnswer, follow])
+  /* eslint-enable react-hooks/set-state-in-effect */
   return (
     <details
       className={`reasoning${streaming && !hasAnswer ? ' live' : ''}`}

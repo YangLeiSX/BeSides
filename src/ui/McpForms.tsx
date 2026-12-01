@@ -82,10 +82,14 @@ export function HeaderEditor({ server, onSaved }: { server: McpServerConfig; onS
   )
   const [saved, setSaved] = useState(false)
 
+  // Re-sync the editor when the saved headers change out from under it (the
+  // parent refreshes after every save elsewhere); `headersKey` is the identity.
+  /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     setText(server.transport.type === 'http' ? formatHeaderLines(server.transport.headers) : '')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [headersKey])
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   if (server.transport.type !== 'http') return null
 
