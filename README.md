@@ -21,6 +21,14 @@ npm run tauri dev        # 桌面开发模式
 
 在设置页手动填写供应商（Base URL / API Key / 模型）即可开始使用。
 
+## 下载
+
+预编译安装包见 [Releases](https://github.com/YangLeiSX/BeSides/releases)：Windows 提供 NSIS（推荐）与 MSI，macOS 提供 Universal DMG（Apple Silicon 与 Intel 通用）。安装包未签名，首次运行的放行步骤见 Release 说明。
+
+## 许可
+
+[MIT](LICENSE)
+
 ## 验证命令
 
 | 命令 | 用途 |

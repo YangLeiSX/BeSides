@@ -2,7 +2,8 @@
 name = "besides"
 version = "0.1.0"
 description = "BeSides - personal AI assistant"
-authors = ["Local"]
+authors = ["yanglei <yangleisx@sjtu.edu.cn>"]
+license = "MIT"
 edition = "2021"
 
 [build-dependencies]

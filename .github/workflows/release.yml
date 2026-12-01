@@ -1,0 +1,99 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish (e.g. v0.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: windows
+          - os: macos-latest
+            artifact: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS universal targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: release-${{ matrix.artifact }}
+
+      - run: npm ci
+
+      - name: Build bundles (Windows)
+        if: runner.os == 'Windows'
+        run: npm run tauri:build
+
+      - name: Build bundles (macOS universal)
+        if: runner.os == 'macOS'
+        run: npm run tauri:build -- --target universal-apple-darwin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/dmg/*.dmg
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: BeSides ${{ inputs.tag || github.ref_name }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: dist/**
+          body: |
+            ## BeSides ${{ inputs.tag || github.ref_name }}
+
+            本地优先的个人桌面 AI 助手：多模型对话、MCP 工具、知识库（MinerU + bge-m3）、长期记忆、历史混合检索。
+
+            ### 安装
+
+            - **Windows**：`BeSides_*_x64-setup.exe`（NSIS，推荐）或 `BeSides_*_x64_en-US.msi`
+            - **macOS**：`BeSides_*_universal.dmg`（Apple Silicon 与 Intel 通用）
+
+            ### 注意
+
+            - 安装包**未签名**。Windows 上 SmartScreen 会提示「已保护你的电脑」，点「更多信息 → 仍要运行」；macOS 首次打开请右键 →「打开」，或执行 `xattr -cr /Applications/BeSides.app`。
+            - Windows 需要 WebView2（Win10/11 通常已内置），macOS 需要 11+。
+            - 首次使用请在「设置」中填写模型供应商（Base URL / API Key / 模型）；API Key 存入系统凭据管理器。知识库 PDF 解析需要自托管 MinerU 服务地址。
