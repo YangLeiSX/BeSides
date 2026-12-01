@@ -1,6 +1,7 @@
 import {
   Children,
   isValidElement,
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -1197,12 +1198,34 @@ export default function App() {
     let aborted = false
     let usedMemoryTool = false
     const runToken = ++viewTokenRef.current
+    // Token deltas arrive faster than the display refreshes, so coalesce them
+    // into one paint per frame instead of one setState per delta. The pending
+    // array is captured at flush time, so a frame always paints the newest
+    // tokens, and every deterministic exit path goes through `paintNow`.
+    let pendingRender: Message[] | null = null
+    let renderHandle = 0
+    const flushRender = () => {
+      renderHandle = 0
+      const next = pendingRender
+      pendingRender = null
+      if (next && viewTokenRef.current === runToken) setMessages(next)
+    }
     const render = (next: Message[]) => {
+      pendingRender = next
+      if (!renderHandle) renderHandle = requestAnimationFrame(flushRender)
+    }
+    /** Deterministic states (tool rounds, final or aborted messages) paint now. */
+    const paintNow = (next: Message[]) => {
+      pendingRender = null
+      if (renderHandle) {
+        cancelAnimationFrame(renderHandle)
+        renderHandle = 0
+      }
       if (viewTokenRef.current === runToken) setMessages(next)
     }
     const commit = (next: Message[]) => {
       convo = next
-      render(next)
+      paintNow(next)
     }
     const controller = new AbortController()
     abortRef.current = controller
@@ -3974,7 +3997,7 @@ function MessageImage({ part }: { part: ImagePart }) {
   )
 }
 
-function MessageRow({
+function MessageRowImpl({
   message,
   streaming,
   focus,
@@ -4147,6 +4170,24 @@ function MessageRow({
     </article>
   )
 }
+
+/**
+ * Committed rows keep their object identity between streaming flushes, so memo
+ * skips re-rendering (and re-parsing the markdown of) every older message while
+ * the last row streams. The comparator ignores the handler props on purpose:
+ * they are fresh closures each render, but they always dispatch on the same
+ * message id, so skipping them cannot change behaviour.
+ */
+const MessageRow = memo(
+  MessageRowImpl,
+  (a, b) =>
+    a.message === b.message &&
+    a.streaming === b.streaming &&
+    a.focus === b.focus &&
+    a.copied === b.copied &&
+    a.isLast === b.isLast &&
+    a.follow === b.follow,
+)
 
 function ReasoningBlock({
   text,
