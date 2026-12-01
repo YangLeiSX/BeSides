@@ -1,7 +1,22 @@
+import type { Message } from './types'
+
 export const MAX_IMAGES = 6
 export const MAX_INPUT_BYTES = 20 * 1024 * 1024
 export const MAX_TOTAL_BYTES = 6 * 1024 * 1024
 const MAX_EDGE = 1568
+
+/** How many recent user messages keep their images in a request (setting range). */
+export const IMAGE_KEEP_MIN = 1
+export const IMAGE_KEEP_MAX = 5
+export const IMAGE_KEEP_DEFAULT = 2
+
+/** Setting guard: 1–5; anything non-finite falls back to the default. */
+export function clampImageTurns(value: number): number {
+  const n = Math.trunc(value)
+  return Number.isFinite(n)
+    ? Math.min(IMAGE_KEEP_MAX, Math.max(IMAGE_KEEP_MIN, n))
+    : IMAGE_KEEP_DEFAULT
+}
 
 export interface ImageAttachment {
   id: string
@@ -85,4 +100,26 @@ export async function filesToImages(files: File[], existingBytes = 0): Promise<I
     images.push(image)
   }
   return images
+}
+
+/**
+ * Request view of a transcript where only the most recent `keepTurns`
+ * image-bearing user messages still carry their image parts. Without this every
+ * historical image is re-sent (and billed) on every turn. The transcript itself
+ * is never modified: this only trims what goes into the ChatRequest, so
+ * display, storage, FTS and memory — which read text only — are unaffected.
+ */
+export function trimHistoryImages(messages: Message[], keepTurns: number): Message[] {
+  let budget = clampImageTurns(keepTurns)
+  const out = messages.slice()
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    const m = out[i]
+    if (m.role !== 'user' || !m.parts.some((p) => p.type === 'image')) continue
+    if (budget > 0) {
+      budget -= 1
+      continue
+    }
+    out[i] = { ...m, parts: m.parts.filter((p) => p.type !== 'image') }
+  }
+  return out
 }

@@ -14,7 +14,15 @@ import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { chunkText, embedTexts } from './core/kb'
 import { buildChatMapItems, type ChatMapItem } from './core/chat-map'
-import { filesToImages, MAX_IMAGES, type ImageAttachment } from './core/images'
+import {
+  clampImageTurns,
+  filesToImages,
+  IMAGE_KEEP_MAX,
+  IMAGE_KEEP_MIN,
+  MAX_IMAGES,
+  trimHistoryImages,
+  type ImageAttachment,
+} from './core/images'
 import {
   api,
   type Conversation,
@@ -94,6 +102,8 @@ interface Settings {
   enableMemoryTools: boolean
   /** Let the model call search_conversations / read_conversation. */
   enableHistoryTool: boolean
+  /** How many recent image-bearing user messages keep their images per request. */
+  historyImageTurns: number
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -107,6 +117,7 @@ const DEFAULT_SETTINGS: Settings = {
   enableMemory: true,
   enableMemoryTools: true,
   enableHistoryTool: true,
+  historyImageTurns: 2,
 }
 
 const STORAGE_KEY = 'besides.settings.v1'
@@ -239,6 +250,9 @@ function migrateSettings(raw: Record<string, unknown>): Settings {
       typeof raw.enableMemoryTools === 'boolean' ? raw.enableMemoryTools : true,
     enableHistoryTool:
       typeof raw.enableHistoryTool === 'boolean' ? raw.enableHistoryTool : true,
+    historyImageTurns: clampImageTurns(
+      typeof raw.historyImageTurns === 'number' ? raw.historyImageTurns : 2,
+    ),
   }
 }
 
@@ -1274,6 +1288,10 @@ export default function App() {
           aborted = true
           break
         }
+        // Only the most recent image-bearing user turns keep their images:
+        // re-sending every historical image each turn bloats the request and
+        // the bill. The transcript itself stays untouched.
+        const requestConvo = trimHistoryImages(convo, settings.historyImageTurns)
         const requestMessages: Message[] = systemText
           ? [
               {
@@ -1282,9 +1300,9 @@ export default function App() {
                 parts: [{ type: 'text', text: systemText }],
                 createdAt: 0,
               },
-              ...convo,
+              ...requestConvo,
             ]
-          : convo
+          : requestConvo
         const request: ChatRequest = {
           model: model.model,
           messages: requestMessages,
@@ -3013,6 +3031,26 @@ export default function App() {
                     <span />
                   </button>
                 </div>
+                <Field
+                  label="历史图片携带轮数"
+                  hint="仅最近几条带图的用户消息会随请求携带图片，更早的只在本地保留、不重发给模型。"
+                >
+                  <select
+                    value={String(clampImageTurns(settings.historyImageTurns))}
+                    onChange={(e) =>
+                      setSettings({ ...settings, historyImageTurns: Number(e.target.value) })
+                    }
+                  >
+                    {Array.from(
+                      { length: IMAGE_KEEP_MAX - IMAGE_KEEP_MIN + 1 },
+                      (_, i) => IMAGE_KEEP_MIN + i,
+                    ).map((n) => (
+                      <option key={n} value={String(n)}>
+                        最近 {n} 条
+                      </option>
+                    ))}
+                  </select>
+                </Field>
               </Section>
 
               <Section title="嵌入" desc="bge-m3，OpenAI 兼容 /embeddings">
