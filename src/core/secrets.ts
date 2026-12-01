@@ -16,6 +16,8 @@ const EMBEDDING_CACHE_KEY = '__embedding'
 const cache = new Map<string, string>()
 /** Owners whose keychain entry has been read successfully this session. */
 const attempted = new Set<string>()
+/** Empty settings rows already checked against the store this session. */
+const probedEmpty = new Set<string>()
 /** Resolves when the most recent cache load settles; send paths await it. */
 let inflight: Promise<void> = Promise.resolve()
 
@@ -32,7 +34,12 @@ export function setCachedKey(owner: string, value: string): void {
 }
 
 function hydrateValue(owner: string, raw: string): string {
-  if (raw !== KEYCHAIN_SENTINEL) return raw
+  if (raw === KEYCHAIN_SENTINEL) return cache.get(owner) ?? ''
+  if (raw) return raw
+  // An empty row can still be keychain-backed: the settings write that marks
+  // it may not have landed yet (blur and click race), or the install predates
+  // that fix. The cache only holds a value when a key was actually stored for
+  // this owner, so this cannot invent one.
   return cache.get(owner) ?? ''
 }
 
@@ -88,6 +95,51 @@ export async function migrateKeysToKeychain(settings: Settings): Promise<Setting
   return { ...settings, providers, embedding }
 }
 
+/**
+ * Re-attach keys that live in the credential store to settings rows that were
+ * never marked with the sentinel. Storing a key used to skip that mark when the
+ * row started empty, which left the key invisible to hydration forever. An
+ * empty row with a stored value can only come from such a write (a missing
+ * entry reads as `null`), so adopting it is safe. Runs at most once per owner
+ * per session and returns updated settings, or `null` when nothing changed.
+ */
+export async function adoptStoredKeys(settings: Settings): Promise<Settings | null> {
+  let changed = false
+  const providers = await Promise.all(
+    settings.providers.map(async (p) => {
+      if (p.apiKey !== '' || probedEmpty.has(p.id)) return p
+      probedEmpty.add(p.id)
+      try {
+        const value = await api.secretGet(providerSecretKey(p.id))
+        if (!value) return p
+        setCachedKey(p.id, value)
+        attempted.add(p.id)
+        changed = true
+        return { ...p, apiKey: KEYCHAIN_SENTINEL }
+      } catch {
+        // Locked or unavailable store: leave the row untouched.
+        return p
+      }
+    }),
+  )
+  let embedding = settings.embedding
+  if (embedding.apiKey === '' && !probedEmpty.has(EMBEDDING_CACHE_KEY)) {
+    probedEmpty.add(EMBEDDING_CACHE_KEY)
+    try {
+      const value = await api.secretGet(embeddingSecretKey())
+      if (value) {
+        setCachedKey(EMBEDDING_CACHE_KEY, value)
+        attempted.add(EMBEDDING_CACHE_KEY)
+        changed = true
+        embedding = { ...embedding, apiKey: KEYCHAIN_SENTINEL }
+      }
+    } catch {
+      // keep as-is
+    }
+  }
+  return changed ? { ...settings, providers, embedding } : null
+}
+
 /** Fill the in-memory cache for every sentinel-held key. Best-effort and
  * idempotent per owner: owners whose entry was read successfully are skipped
  * on later calls. A failed or empty read is NOT marked, so the next settings
@@ -131,10 +183,27 @@ export async function keychainReady(): Promise<void> {
   await inflight.catch(() => undefined)
 }
 
+/**
+ * Resolve a key on demand for a request path: the cache first, then one store
+ * read (a missing entry is `null`). Store errors propagate so the caller can
+ * explain a locked/denied keychain instead of sending an empty key.
+ */
+export async function readStoredKey(owner: string, secretKey: string): Promise<string | null> {
+  const cached = cache.get(owner)
+  if (cached) return cached
+  const value = await api.secretGet(secretKey)
+  if (value) {
+    setCachedKey(owner, value)
+    attempted.add(owner)
+  }
+  return value
+}
+
 /** Forget a cached owner so a re-added provider reloads its key. */
 export function forgetOwner(owner: string): void {
   cache.delete(owner)
   attempted.delete(owner)
+  probedEmpty.delete(owner)
 }
 
 /**

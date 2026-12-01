@@ -130,6 +130,59 @@ describe('secrets', () => {
     expect(s.hydrateProvider(cfg.providers[0]).apiKey).toBe('sk-again')
   })
 
+  it('adopts a stored key for an empty row and marks it as keychain-held', async () => {
+    const s = await fresh()
+    mocks.get.mockImplementation(async (key: string) =>
+      key === 'api.provider.p2' ? 'sk-adopted' : null,
+    )
+    const next = await s.adoptStoredKeys(settings())
+    expect(next).not.toBeNull()
+    // Only the empty row is probed; plaintext rows are left for the migration.
+    expect(mocks.get).toHaveBeenCalledTimes(1)
+    expect(mocks.get).toHaveBeenCalledWith('api.provider.p2')
+    expect(next?.providers[0].apiKey).toBe('sk-plain')
+    expect(next?.providers[1].apiKey).toBe(s.KEYCHAIN_SENTINEL)
+    expect(next?.embedding.apiKey).toBe('emb-plain')
+    expect(s.hydrateProvider(next!.providers[1]).apiKey).toBe('sk-adopted')
+    // One probe per owner per session: the second boot pass is a no-op.
+    expect(await s.adoptStoredKeys(settings())).toBeNull()
+    expect(mocks.get).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not invent a key for an empty row with no stored entry', async () => {
+    const s = await fresh()
+    mocks.get.mockResolvedValue(null)
+    expect(await s.adoptStoredKeys(settings())).toBeNull()
+    expect(s.hydrateProvider(settings().providers[1]).apiKey).toBe('')
+  })
+
+  it('survives an unavailable credential store during adoption', async () => {
+    const s = await fresh()
+    mocks.get.mockRejectedValue(new Error('locked'))
+    expect(await s.adoptStoredKeys(settings())).toBeNull()
+  })
+
+  it('hydrates an empty row from the cache after a successful store', async () => {
+    const s = await fresh()
+    await s.storeKey('api.provider.p2', 'p2', 'sk-fresh')
+    // The settings write that marks the row can still be in flight when the
+    // request is built; the cache already holds the value.
+    expect(s.hydrateProvider(settings().providers[1]).apiKey).toBe('sk-fresh')
+  })
+
+  it('readStoredKey reads once, caches, and lets store errors surface', async () => {
+    const s = await fresh()
+    mocks.get.mockResolvedValue('sk-lazy')
+    expect(await s.readStoredKey('p2', 'api.provider.p2')).toBe('sk-lazy')
+    expect(mocks.get).toHaveBeenCalledTimes(1)
+    expect(await s.readStoredKey('p2', 'api.provider.p2')).toBe('sk-lazy')
+    expect(mocks.get).toHaveBeenCalledTimes(1)
+
+    mocks.get.mockRejectedValue(new Error('denied'))
+    const other = await fresh()
+    await expect(other.readStoredKey('p3', 'api.provider.p3')).rejects.toThrow('denied')
+  })
+
   it('keychainReady waits for the in-flight cache load', async () => {
     const s = await fresh()
     let release: (value: string) => void = () => undefined

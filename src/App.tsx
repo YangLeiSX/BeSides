@@ -22,6 +22,7 @@ import {
 } from './core/history'
 import { HISTORY_TOOL_SCHEMAS, isHistoryTool, runHistoryTool } from './core/history-tools'
 import {
+  adoptStoredKeys,
   deleteKey,
   forgetOwner,
   hydrateEmbedding,
@@ -31,6 +32,7 @@ import {
   loadKeychainCache,
   migrateKeysToKeychain,
   providerSecretKey,
+  readStoredKey,
 } from './core/secrets'
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
 import {
@@ -242,14 +244,24 @@ export default function App() {
     const plain =
       settings.providers.some((p) => p.apiKey && p.apiKey !== KEYCHAIN_SENTINEL) ||
       (Boolean(settings.embedding.apiKey) && settings.embedding.apiKey !== KEYCHAIN_SENTINEL)
-    if (!plain) {
-      void loadKeychainCache(settings).then(() => setKeysReady(true))
-      return
-    }
     void (async () => {
-      const next = await migrateKeysToKeychain(settings)
-      if (next) setSettings(next)
-      await loadKeychainCache(next ?? settings)
+      let current = settings
+      if (plain) {
+        const migrated = await migrateKeysToKeychain(settings)
+        if (migrated) {
+          current = migrated
+          setSettings(migrated)
+        }
+      }
+      // Rows written by the old first-entry path kept an empty key in settings
+      // even though the value reached the store; adopt it so the sentinel (and
+      // hydration) comes back without asking the user to paste the key again.
+      const adopted = await adoptStoredKeys(current)
+      if (adopted) {
+        current = adopted
+        setSettings(adopted)
+      }
+      await loadKeychainCache(current)
       setKeysReady(true)
     })()
   }, [settings])
@@ -470,6 +482,7 @@ export default function App() {
     setHistorySearching(true)
     const timer = window.setTimeout(async () => {
       try {
+        await keychainReady()
         const keyword = await api.searchHistoryFts(query, 60)
         let semantic: typeof keyword = []
         const model = settings.embedding.model.trim()
@@ -1197,6 +1210,10 @@ export default function App() {
       setError('请先选择一个模型')
       return
     }
+    if (!provider.apiKey && activeSelection?.provider.apiKey === KEYCHAIN_SENTINEL) {
+      setTestResult('未找到该供应商的 API Key，请在设置中重新填写')
+      return
+    }
     setTesting(true)
     setTestResult('测试中…')
     setError('')
@@ -1314,6 +1331,7 @@ export default function App() {
       const kb = bases.find((b) => b.id === selectedBase)
       const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
       if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
+      await keychainReady()
       const embeddings = await embedTexts(texts, { ...hydrateEmbedding(settings.embedding), model: embeddingModel })
       guard()
       setImportStage('写入知识库')
@@ -1353,6 +1371,7 @@ export default function App() {
       const kb = bases.find((b) => b.id === selectedBase)
       const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
       if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
+      await keychainReady()
       const vector =
         (await embedTexts([kbSearch], { ...hydrateEmbedding(settings.embedding), model: embeddingModel }))[0] ?? []
       setKbHits(await api.searchBase(selectedBase, vector, 5, embeddingModel))
@@ -1467,10 +1486,33 @@ export default function App() {
   }
 
   const fetchModels = async (rawProvider: ProviderSetting) => {
-    // The settings object holds the keychain sentinel; hydrate before the call.
-    const p = hydrateProvider(rawProvider)
+    // The settings object holds the keychain sentinel (or an empty row whose
+    // key was just stored); wait for the boot cache before building headers.
+    await keychainReady()
+    let p = hydrateProvider(rawProvider)
     if (!p.baseUrl.trim()) {
       setModelFetchStatus((s) => ({ ...s, [p.id]: '先填写 Base URL' }))
+      return
+    }
+    // A row can be empty while its key already sits in the store (adoption not
+    // finished, or a key just written). Read it on demand so the pull works.
+    if (!p.apiKey) {
+      try {
+        const stored = await readStoredKey(p.id, providerSecretKey(p.id))
+        if (stored) p = { ...p, apiKey: stored }
+      } catch (e) {
+        // A locked/denied keychain must not masquerade as a 401.
+        setModelFetchStatus((s) => ({ ...s, [p.id]: `无法读取系统凭据：${String(e)}` }))
+        return
+      }
+    }
+    // A sentinel row with no cached value means the entry is missing (or the
+    // store is unavailable): say so instead of sending an empty Bearer.
+    if (!p.apiKey && rawProvider.apiKey === KEYCHAIN_SENTINEL) {
+      setModelFetchStatus((s) => ({
+        ...s,
+        [p.id]: '未找到该供应商的 API Key，请在设置中重新填写',
+      }))
       return
     }
     setModelFetchStatus((s) => ({ ...s, [p.id]: '拉取中…' }))
@@ -1487,7 +1529,12 @@ export default function App() {
         joinUrl(p.baseUrl, p.protocol === 'anthropic' ? 'v1/models' : 'models'),
         { method: 'GET', headers },
       )
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok) {
+        // An empty key and a 401 usually mean the credential never made it
+        // into the request; name that instead of a bare HTTP code.
+        const hint = res.status === 401 && !p.apiKey ? '（本次请求没有携带 API Key）' : ''
+        throw new Error(`HTTP ${res.status}${hint}`)
+      }
       const json = (await res.json()) as { data?: Array<{ id?: string }> }
       const ids = [
         ...new Set((json.data ?? []).map((m) => String(m.id ?? '')).filter(Boolean)),
@@ -1503,6 +1550,7 @@ export default function App() {
   }
 
   const detectModel = async (rawProvider: ProviderSetting, m: ModelSetting) => {
+    await keychainReady()
     const p = hydrateProvider(rawProvider)
     if (!m.model.trim()) {
       setMetaStatus((s) => ({ ...s, [m.id]: '先填写模型 ID' }))

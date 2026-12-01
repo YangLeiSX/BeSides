@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type SetStateAction } from 'react'
+import { useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { clampImageTurns, IMAGE_KEEP_MAX, IMAGE_KEEP_MIN } from '../core/images'
 import { inferModelMeta } from '../core/model-meta'
 import type { ProviderConfig } from '../core/providers'
@@ -51,29 +51,43 @@ export function SettingsPage({
   // commits to the OS credential store on blur; settings keep only the sentinel.
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({})
   const [keyStatus, setKeyStatus] = useState<Record<string, string>>({})
+  /** In-flight key writes, so blur and a button click share one store call. */
+  const pendingCommits = useRef(new Map<string, Promise<string | null>>())
 
-  const commitKeyDraft = async (
+  const commitKeyDraft = (
     owner: string,
     secretKey: string,
     rawStored: string,
     markSentinel: () => void,
-  ) => {
+  ): Promise<string | null> => {
+    const pending = pendingCommits.current.get(owner)
+    if (pending) return pending
     const value = (keyDrafts[owner] ?? '').trim()
-    if (!value) return
-    const stored = await storeKey(secretKey, owner, value)
-    if (!stored) {
-      setKeyStatus((s) => ({ ...s, [owner]: '无法访问系统凭据存储，Key 未保存' }))
-      return
+    if (!value) return Promise.resolve(null)
+    const job = (async () => {
+      const stored = await storeKey(secretKey, owner, value)
+      if (!stored) {
+        setKeyStatus((s) => ({ ...s, [owner]: '无法访问系统凭据存储，Key 未保存' }))
+        return null
+      }
+      setKeyStatus((s) => ({ ...s, [owner]: '已存入系统凭据管理器' }))
+      setKeyDrafts((d) => {
+        const next = { ...d }
+        delete next[owner]
+        return next
+      })
+      // Hydration and the boot cache only follow rows marked with the sentinel,
+      // so every successful store must mark the row — including the first-ever
+      // key, where there was no plaintext value to scrub.
+      if (rawStored !== KEYCHAIN_SENTINEL) markSentinel()
+      return value
+    })()
+    const clear = () => {
+      if (pendingCommits.current.get(owner) === job) pendingCommits.current.delete(owner)
     }
-    setKeyStatus((s) => ({ ...s, [owner]: '已存入系统凭据管理器' }))
-    setKeyDrafts((d) => {
-      const next = { ...d }
-      delete next[owner]
-      return next
-    })
-    // A legacy plaintext key no longer belongs in localStorage once the store
-    // holds a newer value for the same slot.
-    if (rawStored && rawStored !== KEYCHAIN_SENTINEL) markSentinel()
+    void job.then(clear, clear)
+    pendingCommits.current.set(owner, job)
+    return job
   }
   return (
           <div className="page-wrap">
@@ -149,7 +163,23 @@ export function SettingsPage({
                         <option value="openai-responses">Responses</option>
                         <option value="anthropic">Anthropic</option>
                       </select>
-                      <button className="btn small" onClick={() => void fetchModels(p)}>
+                      <button
+                        className="btn small"
+                        onClick={() =>
+                          void (async () => {
+                            // Clicking the button blurs the key input first;
+                            // await that same write (or the one started here)
+                            // so the first fetch cannot send an empty key.
+                            const stored = await commitKeyDraft(
+                              p.id,
+                              providerSecretKey(p.id),
+                              p.apiKey,
+                              () => patchProvider(p.id, { apiKey: KEYCHAIN_SENTINEL }),
+                            )
+                            await fetchModels(stored ? { ...p, apiKey: stored } : p)
+                          })()
+                        }
+                      >
                         <Icon name="refresh" size={14} /> 拉取模型
                       </button>
                       <button
