@@ -129,7 +129,8 @@ It drives the real send path, KB add/search (real embeddings), and MCP registrat
 - Local tools live in `src/core/local-tools.ts`; they run in the webview and never need the network. Add new ones there, not in the chat loop.
 - KB import must stay cancellable and observable: keep the stage labels and the cancel flag. Never send file bytes as `number[]` over IPC; use `writeUploadFileBase64`.
 - Chat abort is a first-class path: adapters must return silently on `signal.aborted`, and `runChat` finalizes the partial assistant message. Do not turn aborts into error banners.
-- The brand mark is the leaning lowercase b (`LogoMark` in `App.tsx`), using `--logo-ink` / `--logo-clay` so it switches between paper and ink automatically. App icons are generated from `.\design\app-icon.png` (1024px) with `npx tauri icon`; after changing icons, touch `src-tauri/build.rs` before `tauri build`, otherwise Tauri's cached Windows resource keeps the old exe icon even though `icons/icon.ico` is new.
+- The brand mark is the leaning lowercase b (`LogoMark` in `App.tsx`), using `--logo-ink` / `--logo-clay` so it switches between paper and ink automatically. App icons are generated from `design/app-icon.png` (1024px) with `npx tauri icon design/app-icon.png`; after changing icons, touch `src-tauri/build.rs` before `tauri build`, otherwise Tauri's cached Windows resource keeps the old exe icon even though `icons/icon.ico` is new.
+- On Windows, `run()` also sets the main window icon from the embedded app icon resource. Without it the declarative window has no `WM_GETICON`, and Explorer can keep showing a cached old exe icon in the taskbar even after the binary is replaced. If the taskbar still shows the old mark after a rebuild, run `ie4uinit.exe -show` or restart Explorer.
 
 ## Notes
 

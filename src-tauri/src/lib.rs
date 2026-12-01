@@ -447,6 +447,14 @@ pub fn run() {
                 ..Default::default()
             }));
             app.manage(store);
+            // Windows caches the exe icon by path; set the window icon explicitly
+            // so the taskbar picks up a regenerated brand mark on launch.
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(icon) = tauri::image::Image::from_app_icon_resource(256) {
+                    let _ = window.set_icon(icon);
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
