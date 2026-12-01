@@ -34,7 +34,11 @@ fn load_env_blocking(
     path: String,
     app: tauri::AppHandle,
 ) -> Result<HashMap<String, String>, String> {
-    if std::path::Path::new(&path).file_name().and_then(|n| n.to_str()) != Some(".env") {
+    if std::path::Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        != Some(".env")
+    {
         return Err("只能加载名为 .env 的文件".to_string());
     }
     let path = resolve_env_path(&path, &app).ok_or_else(|| {
@@ -50,7 +54,11 @@ fn load_env_blocking(
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
-            let value = value.trim().trim_matches('"').trim_matches('\'').to_string();
+            let value = value
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
             map.insert(key.trim().to_string(), value);
         }
     }
@@ -65,13 +73,22 @@ async fn load_env(path: String, app: tauri::AppHandle) -> Result<HashMap<String,
 }
 
 #[tauri::command]
-fn list_conversations(view: String, store: State<'_, Arc<Store>>) -> Result<Vec<store::Conversation>, String> {
+fn list_conversations(
+    view: String,
+    store: State<'_, Arc<Store>>,
+) -> Result<Vec<store::Conversation>, String> {
     store.list_conversations(&view).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_conversation(id: String, include_trash: bool, store: State<'_, Arc<Store>>) -> Result<Option<String>, String> {
-    store.conversation_json(&id, include_trash).map_err(|e| e.to_string())
+fn get_conversation(
+    id: String,
+    include_trash: bool,
+    store: State<'_, Arc<Store>>,
+) -> Result<Option<String>, String> {
+    store
+        .conversation_json(&id, include_trash)
+        .map_err(|e| e.to_string())
 }
 
 /// Save-and-index is O(conversation size): JSON parse plus a full FTS rebuild.
@@ -84,15 +101,23 @@ async fn save_conversation(
 ) -> Result<(), String> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        store.save_conversation(&id, &title, &json).map_err(|e| e.to_string())
+        store
+            .save_conversation(&id, &title, &json)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rename_conversation(id: String, title: String, store: State<'_, Arc<Store>>) -> Result<(), String> {
-    store.rename_conversation(&id, &title).map_err(|e| e.to_string())
+fn rename_conversation(
+    id: String,
+    title: String,
+    store: State<'_, Arc<Store>>,
+) -> Result<(), String> {
+    store
+        .rename_conversation(&id, &title)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -105,13 +130,14 @@ fn conversations_set_state(
 }
 
 #[tauri::command]
-async fn conversations_purge(ids: Vec<String>, store: State<'_, Arc<Store>>) -> Result<usize, String> {
+async fn conversations_purge(
+    ids: Vec<String>,
+    store: State<'_, Arc<Store>>,
+) -> Result<usize, String> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store.purge(&ids).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || store.purge(&ids).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -183,7 +209,10 @@ fn history_put_embeddings(
 }
 
 #[tauri::command]
-fn history_index_stats(model: String, store: State<'_, Arc<Store>>) -> Result<store::IndexStats, String> {
+fn history_index_stats(
+    model: String,
+    store: State<'_, Arc<Store>>,
+) -> Result<store::IndexStats, String> {
     store.index_stats(&model).map_err(|e| e.to_string())
 }
 
@@ -199,7 +228,11 @@ fn mcp_list_servers(store: State<'_, Arc<Store>>) -> Result<Vec<ServerConfig>, S
 }
 
 #[tauri::command]
-fn mcp_save_server(server: ServerConfig, state: State<'_, Arc<McpState>>, store: State<'_, Arc<Store>>) -> Result<(), String> {
+fn mcp_save_server(
+    server: ServerConfig,
+    state: State<'_, Arc<McpState>>,
+    store: State<'_, Arc<Store>>,
+) -> Result<(), String> {
     let raw = serde_json::to_string(&server).map_err(|e| e.to_string())?;
     store
         .save_server(&server.id, &server.name, server.enabled, &raw)
@@ -216,7 +249,11 @@ fn mcp_save_server(server: ServerConfig, state: State<'_, Arc<McpState>>, store:
 }
 
 #[tauri::command]
-fn mcp_remove_server(id: String, state: State<'_, Arc<McpState>>, store: State<'_, Arc<Store>>) -> Result<(), String> {
+fn mcp_remove_server(
+    id: String,
+    state: State<'_, Arc<McpState>>,
+    store: State<'_, Arc<Store>>,
+) -> Result<(), String> {
     store.remove_server(&id).map_err(|e| e.to_string())?;
     mcp::evict(state.inner().as_ref(), &id);
     Ok(())
@@ -256,8 +293,14 @@ fn kb_list_files(base_id: i64, store: State<'_, Arc<Store>>) -> Result<Vec<store
 }
 
 #[tauri::command]
-fn kb_create_base(name: String, embedding_model: String, store: State<'_, Arc<Store>>) -> Result<i64, String> {
-    store.create_base(&name, &embedding_model).map_err(|e| e.to_string())
+fn kb_create_base(
+    name: String,
+    embedding_model: String,
+    store: State<'_, Arc<Store>>,
+) -> Result<i64, String> {
+    store
+        .create_base(&name, &embedding_model)
+        .map_err(|e| e.to_string())
 }
 
 /// One import can be thousands of chunks; the transaction must not block the UI.
@@ -326,7 +369,11 @@ async fn kb_search(
 }
 
 #[tauri::command]
-async fn write_debug_log(name: String, text: String, app: tauri::AppHandle) -> Result<String, String> {
+async fn write_debug_log(
+    name: String,
+    text: String,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let safe: String = name
             .chars()
@@ -346,7 +393,8 @@ async fn write_debug_log(name: String, text: String, app: tauri::AppHandle) -> R
 }
 
 #[tauri::command]
-fn upload_dir(app: tauri::AppHandle) -> Result<String, String> {    let dir = app
+fn upload_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
         .path()
         .app_data_dir()
         .map_err(|e| e.to_string())?
@@ -379,7 +427,11 @@ fn write_upload(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<St
 }
 
 #[tauri::command]
-async fn write_upload_file_base64(name: String, data: String, app: tauri::AppHandle) -> Result<String, String> {
+async fn write_upload_file_base64(
+    name: String,
+    data: String,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD

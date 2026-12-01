@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdout, Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -209,7 +209,9 @@ fn send(
                     .children
                     .lock()
                     .map_err(|_| anyhow!("children lock poisoned"))?;
-                let child = children.get_mut(&cfg.id).ok_or_else(|| anyhow!("no child"))?;
+                let child = children
+                    .get_mut(&cfg.id)
+                    .ok_or_else(|| anyhow!("no child"))?;
                 let stdin = child.stdin.as_mut().ok_or_else(|| anyhow!("no stdin"))?;
                 writeln!(stdin, "{}", body)?;
                 stdin.flush()?;
@@ -373,13 +375,20 @@ pub fn list_tools(state: &McpState) -> Result<ToolsResult> {
             .cloned()
             .unwrap_or_default();
         for tool in tools {
-            let name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let name = tool
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
             if name.is_empty() {
                 continue;
             }
             out.push(ToolInfo {
                 name: format!("{}__{}", cfg.id, name),
-                description: tool.get("description").and_then(|d| d.as_str()).map(str::to_string),
+                description: tool
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .map(str::to_string),
                 input_schema: tool
                     .get("inputSchema")
                     .cloned()
@@ -412,7 +421,9 @@ pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> 
         std::time::Duration::from_secs(600),
     )?;
     if let Some(error) = response.get("error") {
-        return Ok(json!({ "isError": true, "content": [{ "type": "text", "text": error.to_string() }] }));
+        return Ok(
+            json!({ "isError": true, "content": [{ "type": "text", "text": error.to_string() }] }),
+        );
     }
     Ok(response.get("result").cloned().unwrap_or(response))
 }
@@ -469,7 +480,10 @@ mod tests {
         );
         let listed = list_tools(&state).expect("stdio tools/list should not hang");
         assert!(listed.errors.is_empty(), "errors: {:?}", listed.errors);
-        assert!(listed.tools.iter().any(|t| t.remote_name == "upload_file_to_gradio"));
+        assert!(listed
+            .tools
+            .iter()
+            .any(|t| t.remote_name == "upload_file_to_gradio"));
         let mut children = state.children.lock().unwrap();
         if let Some(mut child) = children.remove("upload") {
             let _ = child.kill();
@@ -492,15 +506,25 @@ mod tests {
                 id: "mineru".to_string(),
                 name: "MinerU".to_string(),
                 enabled: true,
-                transport: Transport::Http { url, headers: HashMap::new() },
+                transport: Transport::Http {
+                    url,
+                    headers: HashMap::new(),
+                },
             },
         );
         let listed = list_tools(&state).expect("tools/list should succeed");
         assert!(listed.errors.is_empty(), "errors: {:?}", listed.errors);
         assert!(
-            listed.tools.iter().any(|t| t.remote_name == "convert_handler"),
+            listed
+                .tools
+                .iter()
+                .any(|t| t.remote_name == "convert_handler"),
             "expected convert_handler, got {:?}",
-            listed.tools.iter().map(|t| t.remote_name.clone()).collect::<Vec<_>>()
+            listed
+                .tools
+                .iter()
+                .map(|t| t.remote_name.clone())
+                .collect::<Vec<_>>()
         );
         assert!(listed.tools.iter().all(|t| t.name.starts_with("mineru__")));
     }

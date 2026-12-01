@@ -157,7 +157,9 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         migrate(&conn)?;
-        let store = Self { conn: Mutex::new(conn) };
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
         store.backfill_index()?;
         Ok(store)
     }
@@ -170,9 +172,7 @@ impl Store {
                 let mut stmt = conn.prepare(
                     "SELECT id,title,json FROM conversations WHERE indexed_at IS NULL LIMIT 200",
                 )?;
-                let rows = stmt.query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             };
             if rows.is_empty() {
@@ -211,9 +211,15 @@ impl Store {
 
     pub fn list_conversations(&self, view: &str) -> Result<Vec<Conversation>> {
         let (filter, order) = match view {
-            "archived" => ("c.archived_at IS NOT NULL AND c.deleted_at IS NULL", "c.updated_at DESC"),
+            "archived" => (
+                "c.archived_at IS NOT NULL AND c.deleted_at IS NULL",
+                "c.updated_at DESC",
+            ),
             "trash" => ("c.deleted_at IS NOT NULL", "c.deleted_at DESC"),
-            _ => ("c.archived_at IS NULL AND c.deleted_at IS NULL", "c.updated_at DESC"),
+            _ => (
+                "c.archived_at IS NULL AND c.deleted_at IS NULL",
+                "c.updated_at DESC",
+            ),
         };
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
@@ -313,7 +319,9 @@ impl Store {
                 }
                 "unarchive" => "UPDATE conversations SET archived_at = NULL WHERE id = ?1",
                 "trash" => "UPDATE conversations SET deleted_at = ?1 WHERE id = ?2",
-                "restore" => "UPDATE conversations SET deleted_at = NULL, archived_at = NULL WHERE id = ?1",
+                "restore" => {
+                    "UPDATE conversations SET deleted_at = NULL, archived_at = NULL WHERE id = ?1"
+                }
                 _ => return Err(anyhow!("unknown conversation action: {action}")),
             };
             changed += match action {
@@ -704,7 +712,10 @@ impl Store {
              GROUP BY filename ORDER BY filename",
         )?;
         let rows = stmt.query_map(params![base_id], |row| {
-            Ok(KbFile { filename: row.get(0)?, chunks: row.get(1)? })
+            Ok(KbFile {
+                filename: row.get(0)?,
+                chunks: row.get(1)?,
+            })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
@@ -799,7 +810,11 @@ impl Store {
                 score: cosine(embedding, &vec) as f64,
             });
         }
-        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         hits.truncate(top_k.max(0) as usize);
         Ok(hits)
     }
@@ -880,7 +895,8 @@ fn load_memory(tx: &Connection, id: &str) -> Result<Option<Value>> {
 fn normalize_memory_text(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
-        if ch.is_whitespace() || "，。、；：！？,.;:!?（）()【】[]「」\"'“”‘’".contains(ch) {
+        if ch.is_whitespace() || "，。、；：！？,.;:!?（）()【】[]「」\"'“”‘’".contains(ch)
+        {
             continue;
         }
         out.extend(ch.to_lowercase());
@@ -957,16 +973,27 @@ fn apply_memory_op(tx: &Connection, op: &Value) -> Result<Value> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                return Ok(memory_op_result(action, "duplicate", Some(&id), Some(existing)));
+                return Ok(memory_op_result(
+                    action,
+                    "duplicate",
+                    Some(&id),
+                    Some(existing),
+                ));
             }
             let id = if requested_id.is_empty() {
                 format!("mem_{}_{}", now, SEQ.fetch_add(1, Ordering::Relaxed))
             } else {
                 requested_id
             };
-            let kind = op.get("type").and_then(|v| v.as_str()).unwrap_or("identity");
+            let kind = op
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("identity");
             let scope = op.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
-            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+            let status = op
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("active");
             let related = related_json(op.get("relatedIds"));
             tx.execute(
                 "INSERT INTO memories (id,type,content,source,scope,assistant_id,status,related,created_at,updated_at)
@@ -981,9 +1008,17 @@ fn apply_memory_op(tx: &Connection, op: &Value) -> Result<Value> {
                 return Ok(memory_op_result(action, "invalid", None, None));
             }
             let Some(current) = load_memory(tx, &requested_id)? else {
-                return Ok(memory_op_result(action, "missing", Some(&requested_id), None));
+                return Ok(memory_op_result(
+                    action,
+                    "missing",
+                    Some(&requested_id),
+                    None,
+                ));
             };
-            let actual = current.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            let actual = current
+                .get("updatedAt")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             if let Some(expected) = expected {
                 if expected != actual {
                     return Ok(memory_op_result(
@@ -1004,7 +1039,11 @@ fn apply_memory_op(tx: &Connection, op: &Value) -> Result<Value> {
                 ));
             }
             if action == "update" {
-                let content = op.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let content = op
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
                 let content = if content.is_empty() {
                     current
                         .get("content")
@@ -1014,25 +1053,34 @@ fn apply_memory_op(tx: &Connection, op: &Value) -> Result<Value> {
                 } else {
                     content.to_string()
                 };
-                let kind = op
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_else(|| {
-                        current.get("type").and_then(|v| v.as_str()).unwrap_or("identity")
-                    });
+                let kind = op.get("type").and_then(|v| v.as_str()).unwrap_or_else(|| {
+                    current
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("identity")
+                });
                 tx.execute(
                     "UPDATE memories SET content=?1,type=?2,source=?3,updated_at=?4 WHERE id=?5",
                     params![content, kind, source, now, requested_id.as_str()],
                 )?;
             } else {
-                let status = if action == "archive" { "archived" } else { "active" };
+                let status = if action == "archive" {
+                    "archived"
+                } else {
+                    "active"
+                };
                 tx.execute(
                     "UPDATE memories SET status=?1,updated_at=?2 WHERE id=?3",
                     params![status, now, requested_id.as_str()],
                 )?;
             }
             let entry = load_memory(tx, &requested_id)?;
-            Ok(memory_op_result(action, "applied", Some(&requested_id), entry))
+            Ok(memory_op_result(
+                action,
+                "applied",
+                Some(&requested_id),
+                entry,
+            ))
         }
         _ => Ok(memory_op_result(action, "invalid", None, None)),
     }
@@ -1095,7 +1143,10 @@ fn blob_to_vec(bytes: &[u8]) -> Vec<f32> {
 /// Rebuild the searchable rows for one conversation. Embeddings are deliberately
 /// untouched here: they are keyed by the text hash and refreshed asynchronously.
 fn index_conversation(tx: &Connection, conv_id: &str, title: &str, json: &str) -> Result<()> {
-    tx.execute("DELETE FROM conv_search WHERE conv_id = ?1", params![conv_id])?;
+    tx.execute(
+        "DELETE FROM conv_search WHERE conv_id = ?1",
+        params![conv_id],
+    )?;
     tx.execute(
         "INSERT INTO conv_search (conv_id,msg_id,role,hash,body) VALUES (?1,'','title',?2,?3)",
         params![conv_id, hash_text(title), title],
@@ -1202,13 +1253,18 @@ mod tests {
         assert_eq!(store.list_conversations("active").unwrap().len(), 1);
         assert!(store.conversation_json("c1", true).unwrap().is_some());
         store.rename_conversation("c1", "新标题").unwrap();
-        assert_eq!(store.list_conversations("active").unwrap()[0].title, "新标题");
+        assert_eq!(
+            store.list_conversations("active").unwrap()[0].title,
+            "新标题"
+        );
         assert_eq!(store.conversation_json("c1", true).unwrap().unwrap(), "[]");
         let base = store.create_base("kb", "bge-m3").unwrap();
         let texts = vec!["hello".to_string(), "world".to_string()];
         let embeddings = vec![vec![1.0f32, 0.0], vec![0.0, 1.0]];
         assert_eq!(
-            store.add_document(base, "bge-m3", "a.txt", &texts, &embeddings).unwrap(),
+            store
+                .add_document(base, "bge-m3", "a.txt", &texts, &embeddings)
+                .unwrap(),
             2
         );
         // A mismatched embedding model must be rejected without writing a partial index.
@@ -1220,14 +1276,25 @@ mod tests {
         assert_eq!(hits[0].text, "hello");
         assert!(hits[0].score > 0.9);
         assert!(store.search(base, "other-model", &[1.0, 0.0], 2).is_err());
-        let removed = store.update_base_embedding_model(base, "other-model").unwrap();
+        let removed = store
+            .update_base_embedding_model(base, "other-model")
+            .unwrap();
         assert_eq!(removed, 2);
-        assert!(store.search(base, "other-model", &[1.0, 0.0], 2).unwrap().is_empty());
-        assert_eq!(store.list_bases().unwrap()[0].embedding_model, "other-model");
+        assert!(store
+            .search(base, "other-model", &[1.0, 0.0], 2)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.list_bases().unwrap()[0].embedding_model,
+            "other-model"
+        );
 
         // A later message save must not revert a title set by the background job.
         store.save_conversation("c1", "新对话", "[1]").unwrap();
-        assert_eq!(store.list_conversations("active").unwrap()[0].title, "新标题");
+        assert_eq!(
+            store.list_conversations("active").unwrap()[0].title,
+            "新标题"
+        );
 
         let added = store
             .apply_memories(&[serde_json::json!({
@@ -1346,7 +1413,9 @@ mod tests {
 
         // 2-char CJK queries cannot hit the trigram index, so this proves the LIKE fallback.
         let hits = store.search_fts("部署", 10).unwrap();
-        assert!(hits.iter().any(|h| h.msg_id == "m1" && h.text.contains("部署")));
+        assert!(hits
+            .iter()
+            .any(|h| h.msg_id == "m1" && h.text.contains("部署")));
         assert!(!store.search_fts("besides", 10).unwrap().is_empty());
         assert!(store
             .search_fts("部署记录", 10)
@@ -1393,13 +1462,23 @@ mod tests {
         // A write racing with an edit carries a stale hash and must be dropped.
         assert_eq!(
             store
-                .put_embeddings("c1", "m1", "bge-m3", "stale", &["x".into()], &[vec![1.0, 0.0]])
+                .put_embeddings(
+                    "c1",
+                    "m1",
+                    "bge-m3",
+                    "stale",
+                    &["x".into()],
+                    &[vec![1.0, 0.0]]
+                )
                 .unwrap(),
             0
         );
         let hits = store.search_vectors("bge-m3", &[1.0, 0.0], 5).unwrap();
         assert_eq!(hits[0].msg_id, "m1");
-        assert!(store.search_vectors("other-model", &[1.0, 0.0], 5).unwrap().is_empty());
+        assert!(store
+            .search_vectors("other-model", &[1.0, 0.0], 5)
+            .unwrap()
+            .is_empty());
         // Changing the embedding model makes every message pending again.
         assert_eq!(store.pending_index("other-model", 10).unwrap().len(), 2);
         let stats = store.index_stats("bge-m3").unwrap();
@@ -1408,8 +1487,11 @@ mod tests {
         store.set_state(&["c1".into()], "trash").unwrap();
         {
             let conn = store.conn().unwrap();
-            conn.execute("UPDATE conversations SET deleted_at = 0 WHERE id = 'c1'", [])
-                .unwrap();
+            conn.execute(
+                "UPDATE conversations SET deleted_at = 0 WHERE id = 'c1'",
+                [],
+            )
+            .unwrap();
         }
         assert_eq!(store.purge_expired(super::TRASH_RETENTION_DAYS).unwrap(), 1);
         assert!(store.conversation_json("c1", true).unwrap().is_none());

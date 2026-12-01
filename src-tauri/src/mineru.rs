@@ -37,12 +37,24 @@ fn strip_html(input: &str) -> String {
 /// MinerU returns a structured JSON document in one of the Gradio outputs.
 fn format_document(doc: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
-    let pages = doc.get("pages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let pages = doc
+        .get("pages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     for page in pages {
-        let blocks = page.get("blocks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let blocks = page
+            .get("blocks")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         for block in blocks {
             let kind = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let content = block.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let content = block
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if content.is_empty() {
                 continue;
             }
@@ -106,9 +118,12 @@ fn parse_sse_result(text: &str) -> Result<String> {
         return Err(anyhow!("MinerU 解析失败：{error}"));
     }
     let value = last.ok_or_else(|| anyhow!("MinerU 没有返回结果"))?;
-    let items = value
-        .as_array()
-        .ok_or_else(|| anyhow!("MinerU 返回格式异常：{}", value.to_string().chars().take(300).collect::<String>()))?;
+    let items = value.as_array().ok_or_else(|| {
+        anyhow!(
+            "MinerU 返回格式异常：{}",
+            value.to_string().chars().take(300).collect::<String>()
+        )
+    })?;
 
     // Prefer the structured document JSON (pages[].blocks[].content).
     for item in items.iter().rev() {
@@ -171,7 +186,11 @@ pub fn convert(
         return Err(anyhow!(
             "MinerU 上传失败 HTTP {}: {}",
             res.status(),
-            res.text().unwrap_or_default().chars().take(300).collect::<String>()
+            res.text()
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect::<String>()
         ));
     }
     let uploaded: Value = res.json()?;
@@ -244,7 +263,10 @@ mod tests {
     #[test]
     fn reports_gradio_error_events() {
         let sse = "event: error\ndata: \"boom\"\n\n";
-        assert!(parse_sse_result(sse).unwrap_err().to_string().contains("boom"));
+        assert!(parse_sse_result(sse)
+            .unwrap_err()
+            .to_string()
+            .contains("boom"));
     }
 
     #[test]
@@ -252,11 +274,19 @@ mod tests {
     fn live_converts_a_pdf() {
         use base64::Engine;
         const PDF: &str = "JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAzMDAgMjAwXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA1MyA+PgpzdHJlYW0KQlQgL0YxIDE4IFRmIDMwIDEyMCBUZCAoSGVsbG8gQmVTaWRlcyBQREYgdGVzdCkgVGogRVQKZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZvbnQgL0hlbHZldGljYSA+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAwMDAwIG4gCjAwMDAwMDAzNDQgMDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+CnN0YXJ0eHJlZgo0MTQKJSVFT0YK";
-        let bytes = base64::engine::general_purpose::STANDARD.decode(PDF).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(PDF)
+            .unwrap();
         let path = std::env::temp_dir().join("besides-mineru-test.pdf");
         std::fs::write(&path, bytes).unwrap();
-        let text = super::convert(path.to_str().unwrap(), "http://127.0.0.1:7860/", 2, "", true)
-            .expect("native MinerU conversion");
+        let text = super::convert(
+            path.to_str().unwrap(),
+            "http://127.0.0.1:7860/",
+            2,
+            "",
+            true,
+        )
+        .expect("native MinerU conversion");
         assert!(
             text.contains("Hello BeSides PDF test") || !text.trim().is_empty(),
             "unexpected text: {text}"
