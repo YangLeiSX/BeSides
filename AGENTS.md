@@ -10,33 +10,46 @@ BeSides is a personal desktop AI assistant built with **Tauri v2 + React + TypeS
 
 ```
 src/                    React UI + TypeScript core
-  App.tsx               app shell, chat loop, settings/MCP/KB/memory pages
+  App.tsx               app shell: routing, theme, shared state and the chat loop (runChat)
   styles.css            design tokens + components (dark default, warm light theme)
+  ui/                   leaf presentational components: Icon, RichText (markdown/KaTeX),
+                        ChatMap, MessageRow (memoized), MCP forms, BaseRow, format helpers
+  pages/                one component per nav page (chat/settings/history/mcp/kb/memory);
+                        state lives in App, pages receive it as props
   core/
     types.ts            unified message/tool model (the contract between all providers and tools)
+    settings.ts         Settings model + localStorage load/migrate/findModelSelection
+    nav.ts              Page / HistoryTab route types shared by App and pages
+    env.ts              IN_TAURI webview detection
     http.ts             Tauri plugin-http fetch wrapper (CORS bypass)
     sse.ts              SSE frame parsing
     providers/          openai-chat / openai-responses / anthropic adapters
     kb.ts               chunking, embeddings, cosine search helpers
     chat-map.ts         minimap/outline model (user/assistant/tool rows)
-    images.ts           image downscale/re-encode and data-URL helpers
-    memory.ts           memory types, XML injection, pipeline prompts
+    images.ts           image downscale/re-encode, data-URL helpers, trimHistoryImages
+    memory.ts           memory types, XML injection, pipeline prompts, MEMORY_LABEL
     memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration (serialized queue)
     memory-tools.ts     model-facing memory_save / memory_archive tools
-    model-meta.ts      local model catalog + /models metadata detection
-    title.ts           background conversation title generation
-    history.ts         hybrid conversation search: RRF merge + embedding backfill
-    history-tools.ts   model-facing search_conversations / read_conversation tools
+    model-meta.ts       local model catalog + /models metadata detection
+    title.ts            background conversation title generation
+    history.ts          hybrid conversation search: RRF merge + embedding backfill
+    history-tools.ts    model-facing search_conversations / read_conversation tools
     providers/complete.ts  non-streaming completion for background jobs
-    ipc.ts              typed wrappers over Tauri invoke (+ browser dev shim)
+    ipc.ts              typed wrappers over Tauri invoke + resultText
+                        (browser shim is preview-only: reads plus conversation lifecycle,
+                        everything that would mimic backend semantics throws)
+  dev/selftest.ts       VITE_BESIDES_SELFTEST probes behind a dynamic import
 src-tauri/
   src/mcp.rs            MCP client: Streamable HTTP + STDIO, JSON-RPC, tool registry
   src/mineru.rs         native Gradio upload + convert, document -> Markdown
-  src/store.rs          SQLite: conversations (states), FTS5 search index, vectors, servers, KB, memories
-  src/lib.rs            command handlers + app bootstrap
+  src/store.rs          SQLite: schema migrations (PRAGMA user_version), conversations
+                        (states), FTS5 search index, vectors, servers, KB, memories
+  src/lib.rs            command handlers + app bootstrap (Store is Arc-managed; heavy
+                        commands run in spawn_blocking)
   capabilities/         Tauri ACL (http scope is required or every fetch is denied)
 tests/                  vitest unit tests; live-*.test.ts are gated by BESIDES_LIVE=1
 scripts/ui-check.mjs    deterministic Playwright screenshots of the Web UI
+scripts/stream-perf.mjs streaming-render probe (long-frame counts before/after)
 docs/decisions.md       key decisions in grilling Q&A format
 progress.md             cross-session handoff ledger (always update before ending a session)
 refs/                   cloned reference repos (not part of this project's build)
@@ -76,7 +89,8 @@ $env:VITE_BESIDES_SELFTEST='1'; npm run tauri dev
 ```
 
 It drives the real send path, KB add/search (real embeddings), and MCP registration/upload, then writes
-`%APPDATA%\com.local.besides\selftest*.log`. Omit the variable for normal runs; the code is dead otherwise.
+`%APPDATA%\com.local.besides\selftest*.log`. The probes live in `src/dev/selftest.ts` behind a dynamic
+import inside the flag, so a normal build never even bundles them. Omit the variable for normal runs.
 
 ## Verification surface
 
