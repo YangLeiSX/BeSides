@@ -1,8 +1,27 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { buildChatMapItems, type ChatMapItem } from '../core/chat-map'
 import type { Message } from '../core/types'
 import { Icon } from './Icon'
 import { formatTime } from './format'
+
+type Mark = ChatMapItem & { top: number; height: number }
+
+/** Geometry compare so a token delta does not re-render the rail. */
+function sameMarks(a: Mark[], b: Mark[]): boolean {
+  if (a.length !== b.length) return false
+  return a.every((m, i) => {
+    const n = b[i]
+    return (
+      m.id === n.id &&
+      m.kind === n.kind &&
+      m.summary === n.summary &&
+      m.top === n.top &&
+      m.height === n.height &&
+      Boolean(m.error) === Boolean(n.error) &&
+      Boolean(m.running) === Boolean(n.running)
+    )
+  })
+}
 
 export function ChatMap({
   messages,
@@ -16,21 +35,26 @@ export function ChatMap({
   onClose: () => void
 }) {
   const [active, setActive] = useState('')
-  const [marks, setMarks] = useState<
-    Array<ChatMapItem & { top: number; height: number }>
-  >([])
+  const [marks, setMarks] = useState<Mark[]>([])
   const items = buildChatMapItems(messages)
+  // Deltas replace `messages` on every token while the item ids stay stable.
+  // Effects read the latest items from this ref so they don't tear down and
+  // recompute synchronously on each token.
+  const itemsRef = useRef(items)
+  useEffect(() => {
+    itemsRef.current = items
+  }, [items])
   const itemKey = items.map((item) => item.id).join('|')
 
   useEffect(() => {
     const el = containerRef.current
-    if (!el || items.length === 0) return
+    if (!el || itemsRef.current.length === 0) return
     let frame = 0
     const update = () => {
       frame = 0
       const threshold = el.getBoundingClientRect().top + 90
-      let current = items[0]?.id ?? ''
-      for (const item of items) {
+      let current = itemsRef.current[0]?.id ?? ''
+      for (const item of itemsRef.current) {
         const node = el.querySelector<HTMLElement>(`[data-msg-id="${item.id}"]`)
         if (!node) continue
         if (node.getBoundingClientRect().top <= threshold) current = item.id
@@ -48,19 +72,22 @@ export function ChatMap({
       el.removeEventListener('scroll', onScroll)
       if (frame) window.cancelAnimationFrame(frame)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [containerRef, itemKey])
 
   // Map each message onto the rail proportionally to its rendered position, so
-  // the rail is a compressed picture of the whole transcript.
+  // the rail is a compressed picture of the whole transcript. One rAF at most
+  // per burst of layout changes, and no state update when geometry is unchanged.
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
+    let frame = 0
     const compute = () => {
+      frame = 0
       const rect = el.getBoundingClientRect()
       const total = el.scrollHeight || 1
       const track = Math.max(40, rect.height - 24)
-      const next = items.flatMap((item) => {
+      const round = (n: number) => Math.round(n * 10) / 10
+      const next: Mark[] = itemsRef.current.flatMap((item) => {
         const node = el.querySelector<HTMLElement>(`[data-msg-id="${item.id}"]`)
         if (!node) return []
         const nodeRect = node.getBoundingClientRect()
@@ -68,19 +95,30 @@ export function ChatMap({
         return [
           {
             ...item,
-            top: Math.max(0, (rawTop / total) * track),
-            height: Math.max(item.kind === 'tool' ? 2 : 3, (nodeRect.height / total) * track - 2),
+            top: round(Math.max(0, (rawTop / total) * track)),
+            height: round(
+              Math.max(item.kind === 'tool' ? 2 : 3, (nodeRect.height / total) * track - 2),
+            ),
           },
         ]
       })
-      setMarks(next)
+      setMarks((prev) => (sameMarks(prev, next) ? prev : next))
     }
-    compute()
-    const observer = new ResizeObserver(compute)
+    const schedule = () => {
+      if (!frame) frame = window.requestAnimationFrame(compute)
+    }
+    schedule()
+    const observer = new ResizeObserver(schedule)
     observer.observe(el)
-    return () => observer.disconnect()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [containerRef, itemKey, messages])
+    for (const item of itemsRef.current) {
+      const node = el.querySelector<HTMLElement>(`[data-msg-id="${item.id}"]`)
+      if (node) observer.observe(node)
+    }
+    return () => {
+      observer.disconnect()
+      if (frame) window.cancelAnimationFrame(frame)
+    }
+  }, [containerRef, itemKey])
 
   if (items.length < 2) return null
 
@@ -127,7 +165,13 @@ export function ChatMap({
                 onClick={() => jump(item.id)}
               >
                 <span className="map-role">
-                  {item.kind === 'user' ? '你' : item.kind === 'assistant' ? 'AI' : '工具'}
+                  {item.kind === 'user'
+                    ? '你'
+                    : item.kind === 'assistant'
+                      ? 'AI'
+                      : item.kind === 'reasoning'
+                        ? '思考'
+                        : '工具'}
                 </span>
                 <span className="map-summary">{item.summary}</span>
                 {item.error && <span className="map-flag">错误</span>}

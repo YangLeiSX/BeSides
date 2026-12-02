@@ -1130,6 +1130,7 @@ select {
 }
 
 .reasoning {
+  --reasoning-cap: min(38vh, 320px);
   margin: 0 0 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -1137,51 +1138,78 @@ select {
   overflow: hidden;
 }
 
-.reasoning summary {
+.reasoning-head {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
   padding: 8px 12px;
-  list-style: none;
+  border: 0;
+  background: transparent;
   cursor: pointer;
   font-size: 12px;
   color: var(--text-3);
+  text-align: left;
 }
 
-.reasoning summary::-webkit-details-marker,
 .tool-block summary::-webkit-details-marker {
   display: none;
 }
 
-.reasoning summary em {
+.reasoning-head em {
   font-style: normal;
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--text-3);
 }
 
-.reasoning summary svg:last-child,
+.reasoning-head svg:last-child,
 .tool-block summary svg:last-child {
   margin-left: auto;
   transition: transform 0.16s ease;
 }
 
-.reasoning[open] summary svg:last-child,
+.reasoning.open .reasoning-head svg:last-child,
 .tool-block[open] summary svg:last-child {
   transform: rotate(180deg);
 }
 
-.reasoning.live summary svg:first-child {
+.reasoning.live .reasoning-head svg:first-child {
   color: var(--accent);
   animation: pulse 1.1s ease-in-out infinite;
 }
 
+/* Animated reveal: the body is height-capped, so a long thinking trace scrolls
+   inside the box instead of pushing the whole transcript (and the rail) up. */
+.reasoning-reveal {
+  max-height: 0;
+  overflow: hidden;
+  transition: max-height 180ms ease;
+}
+
+.reasoning.open .reasoning-reveal {
+  max-height: var(--reasoning-cap);
+}
+
 .reasoning-body {
+  max-height: var(--reasoning-cap);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
   padding: 10px 14px 12px;
   border-top: 1px solid var(--line);
   color: var(--text-2);
   font-size: 13px;
   line-height: 1.7;
+}
+
+.reasoning-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.reasoning-body::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: var(--line-strong);
 }
 
 .reasoning-body p {
@@ -2779,12 +2807,24 @@ select {
   opacity: 0.55;
   cursor: pointer;
   transform: translateX(-50%);
-  transition: width 0.12s ease, opacity 0.12s ease;
+  transition:
+    width 0.12s ease,
+    opacity 0.12s ease,
+    top 0.18s ease,
+    height 0.18s ease;
 }
 
 .map-block.user {
   background: var(--accent);
   opacity: 0.8;
+}
+
+/* Thinking occupies rail space too; a thinner periwinkle tick marks it. */
+.map-block.reasoning {
+  width: 5px;
+  min-height: 2px;
+  background: var(--accent);
+  opacity: 0.5;
 }
 
 /* Tool calls have no text of their own; their own hue fills the rail gap. */
@@ -2883,6 +2923,10 @@ select {
 .map-row.active {
   background: var(--accent-soft);
   color: var(--text);
+}
+
+.map-row.reasoning .map-role {
+  color: var(--accent);
 }
 
 .map-row.tool .map-role {

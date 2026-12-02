@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { textOf, type ImagePart, type Message } from '../core/types'
 import { Icon } from './Icon'
 import { RichText } from './RichText'
@@ -261,40 +261,64 @@ export function ReasoningBlock({
 }) {
   const [open, setOpen] = useState(streaming && !hasAnswer)
   const collapsed = useRef(false)
+  const body = useRef<HTMLDivElement | null>(null)
+  // Whether the inner scrollbar sits at the bottom. State (not a ref) so the
+  // deferred fold below re-runs when the reader returns; the setter bails out
+  // on unchanged values, so the programmatic pinning never re-renders.
+  const [pinned, setPinned] = useState(true)
+  const bodyId = useId()
+  const live = streaming && !hasAnswer
   // Streaming reasoning auto-expands and the fold is deferred while the reader
-  // is scrolled up (see the comment below) — both are deliberate state moves
-  // driven by the stream, not cascading renders.
+  // is scrolled away — the outer page (follow=false) or into the box (pinned
+  // below) — both are deliberate state moves driven by the stream, not
+  // cascading renders.
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
-    if (streaming && !hasAnswer) {
+    if (live) {
       setOpen(true)
       collapsed.current = false
       return
     }
     // The answer started. Collapse as usual, but hold off while the reader has
-    // scrolled up into the reasoning text; closing then would move the page
-    // under them. Once they return to the bottom, fold it.
-    if (follow && !collapsed.current) {
+    // scrolled up; closing then would move the page under them. Once they
+    // return to the bottom — outer page or inside the box — fold it.
+    if (follow && pinned && !collapsed.current) {
       setOpen(false)
       collapsed.current = true
     }
-  }, [streaming, hasAnswer, follow])
+  }, [live, follow, pinned])
   /* eslint-enable react-hooks/set-state-in-effect */
+  // The box is height-capped, so pin its inner scrollbar to the newest thinking
+  // until the reader deliberately scrolls up inside it.
+  useLayoutEffect(() => {
+    if (!live || !open || !pinned || !body.current) return
+    body.current.scrollTop = body.current.scrollHeight
+  }, [text, live, open, pinned])
+  const onBodyScroll = () => {
+    const el = body.current
+    if (!el) return
+    const next = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+    setPinned((prev) => (prev === next ? prev : next))
+  }
   return (
-    <details
-      className={`reasoning${streaming && !hasAnswer ? ' live' : ''}`}
-      open={open}
-      onToggle={(e) => setOpen(e.currentTarget.open)}
-    >
-      <summary>
+    <div className={`reasoning${live ? ' live' : ''}${open ? ' open' : ''}`}>
+      <button
+        type="button"
+        className="reasoning-head"
+        aria-expanded={open}
+        aria-controls={bodyId}
+        onClick={() => setOpen((prev) => !prev)}
+      >
         <Icon name="spark" size={13} />
-        <span>{streaming && !hasAnswer ? '正在思考' : '思考过程'}</span>
+        <span>{live ? '正在思考' : '思考过程'}</span>
         <em>{text.length} 字</em>
         <Icon name="chevron" size={13} />
-      </summary>
-      <div className="reasoning-body">
-        <RichText text={text} />
+      </button>
+      <div className="reasoning-reveal" id={bodyId} inert={!open}>
+        <div className="reasoning-body" ref={body} onScroll={onBodyScroll}>
+          <RichText text={text} />
+        </div>
       </div>
-    </details>
+    </div>
   )
 }

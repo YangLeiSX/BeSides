@@ -1,6 +1,12 @@
-import { textOf, type Message, type ToolCallPart, type ToolResultPart } from './types'
+import {
+  textOf,
+  type Message,
+  type ReasoningPart,
+  type ToolCallPart,
+  type ToolResultPart,
+} from './types'
 
-export type ChatMapKind = 'user' | 'assistant' | 'tool'
+export type ChatMapKind = 'user' | 'assistant' | 'tool' | 'reasoning'
 
 export interface ChatMapItem {
   id: string
@@ -24,13 +30,23 @@ function toOneLine(text: string, max = SUMMARY_MAX): string {
     .slice(0, max)
 }
 
+/** Reasoning is display-only text, but it still occupies vertical rail space. */
+function reasoningOf(message: Message): string {
+  return message.parts
+    .filter((part): part is ReasoningPart => part.type === 'reasoning')
+    .map((part) => part.text)
+    .join('')
+}
+
 /**
  * Build the minimap/outline model from a transcript.
  *
  * Tool calls occupy real vertical space but carry no text, so they need their
  * own `tool` kind; otherwise the rail shows a gap where the call happened.
- * A tool-only assistant message (the call announcement) and the following
- * `tool` message (the result) are both included and rendered in tool color.
+ * A thinking-only assistant message gets a `reasoning` row for the same reason
+ * (notably while reasoning streams before any answer text exists). A tool-only
+ * assistant message (the call announcement) and the following `tool` message
+ * (the result) are both included and rendered in tool color.
  */
 export function buildChatMapItems(messages: Message[]): ChatMapItem[] {
   const items: ChatMapItem[] = []
@@ -51,6 +67,18 @@ export function buildChatMapItems(messages: Message[]): ChatMapItem[] {
             summary: `调用 ${names}`,
             at: message.createdAt,
           })
+        } else {
+          const thinking = toOneLine(reasoningOf(message), RESULT_MAX)
+          if (thinking) {
+            // The panel row already labels this kind 思考; keep the summary as
+            // the raw snippet so the row does not read 思考 思考 · …
+            items.push({
+              id: message.id,
+              kind: 'reasoning',
+              summary: thinking,
+              at: message.createdAt,
+            })
+          }
         }
       }
       continue

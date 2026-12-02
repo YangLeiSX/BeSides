@@ -99,11 +99,36 @@ describe('buildChatMapItems', () => {
     expect(items[0].summary).toBe(`read_file · ${'x'.repeat(60)}`)
   })
 
-  it('skips reasoning-only, system and malformed tool messages', () => {
+  it('keeps a thinking-only assistant message as a reasoning row', () => {
+    expect(
+      buildChatMapItems([
+        message('a1', 'assistant', [{ type: 'reasoning', text: '  thinking\n  about it ' }]),
+      ]),
+    ).toEqual([{ id: 'a1', kind: 'reasoning', summary: 'thinking about it', at: 1 }])
+  })
+
+  it('prefers answer text over reasoning and tool calls over reasoning', () => {
+    expect(
+      buildChatMapItems([
+        message('a1', 'assistant', [
+          { type: 'reasoning', text: 'thinking' },
+          { type: 'text', text: '回答' },
+        ]),
+        message('a2', 'assistant', [
+          { type: 'reasoning', text: 'thinking' },
+          { type: 'tool_call', id: 'c1', name: 'search', args: {} },
+        ]),
+      ]),
+    ).toMatchObject([
+      { id: 'a1', kind: 'assistant', summary: '回答' },
+      { id: 'a2', kind: 'tool', summary: '调用 search' },
+    ])
+  })
+
+  it('skips system and malformed tool messages', () => {
     expect(
       buildChatMapItems([
         message('s1', 'system', [{ type: 'text', text: 'system' }]),
-        message('a1', 'assistant', [{ type: 'reasoning', text: 'thinking' }]),
         message('t1', 'tool', []),
       ]),
     ).toEqual([])
