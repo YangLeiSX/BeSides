@@ -1,6 +1,9 @@
 /** Cheap, tokenizer-free estimates for the context and speed readouts. */
 import type { Message } from './types'
 
+/** Provider-independent reserve for a single downscaled image input. */
+export const ESTIMATED_IMAGE_TOKENS = 1024
+
 /**
  * Rough token estimate: CJK/kana/hangul characters are about 1.5 per token,
  * everything else about 4 characters per token. Good enough for a status
@@ -39,6 +42,15 @@ export function messageTokens(message: Message): number {
     }
   }
   return total
+}
+
+/** Images have model-specific costs; reserve a conservative fixed amount each. */
+export function estimateImageTokens(messages: Message[]): number {
+  return messages.reduce(
+    (total, message) =>
+      total + message.parts.filter((part) => part.type === 'image').length * ESTIMATED_IMAGE_TOKENS,
+    0,
+  )
 }
 
 export function formatTokenCount(count: number): string {

@@ -3,7 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const { completeMock } = vi.hoisted(() => ({ completeMock: vi.fn() }))
 vi.mock('../src/core/providers/complete', () => ({ complete: completeMock }))
 
-import { compactMessages, compactSplitIndex } from '../src/core/compact'
+import {
+  cancelCompactionTask,
+  compactMessages,
+  compactSplitIndex,
+  createCompactionTask,
+} from '../src/core/compact'
 import type { Message } from '../src/core/types'
 
 const msg = (i: number, text: string): Message => ({
@@ -22,11 +27,29 @@ const cfg = {
 }
 
 describe('context compaction', () => {
-  beforeEach(() => completeMock.mockReset())
+  beforeEach(() => {
+    completeMock.mockReset()
+  })
 
   it('keeps short transcripts untouched', () => {
     const short = [0, 1, 2].map((i) => msg(i, 'abcd'))
     expect(compactSplitIndex(short, 10)).toBe(short.length)
+  })
+
+  it('compacts a two-message transcript when the old user turn is large', async () => {
+    completeMock.mockResolvedValue('保留了首条长消息的关键信息。')
+    const messages = [msg(0, 'a'.repeat(20_000)), msg(1, '简短回答')]
+
+    const next = await compactMessages(messages, cfg, 'fake-model', { keepTokens: 4000 })
+
+    expect(next).not.toBeNull()
+    expect(next).toHaveLength(2)
+    expect(next?.[1]).toEqual(messages[1])
+  })
+
+  it('allows manual compaction of a two-message transcript with a large prefix', () => {
+    const messages = [msg(0, 'a'.repeat(20_000)), msg(1, '简短回答')]
+    expect(compactSplitIndex(messages, 1200, 4)).toBe(1)
   })
 
   it('leaves a verbatim tail inside the token budget', () => {
@@ -34,6 +57,44 @@ describe('context compaction', () => {
     const split = compactSplitIndex(messages, 300)
     expect(split).toBeGreaterThanOrEqual(2)
     expect(split).toBeLessThan(messages.length - 1)
+  })
+
+  it('never leaves a tool result at the start of the verbatim tail', () => {
+    const messages: Message[] = [
+      msg(0, 'x'.repeat(400)),
+      {
+        id: 'tool-call',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'tool_call',
+            id: 'call-1',
+            name: 'search',
+            args: { query: 'q'.repeat(400) },
+          },
+        ],
+        createdAt: 1,
+      },
+      {
+        id: 'tool-result',
+        role: 'tool',
+        parts: [
+          {
+            type: 'tool_result',
+            id: 'call-1',
+            name: 'search',
+            content: 'ok',
+          },
+        ],
+        createdAt: 2,
+      },
+      msg(3, 'y'.repeat(260)),
+      msg(4, 'z'.repeat(260)),
+    ]
+
+    const split = compactSplitIndex(messages, 200)
+
+    expect(split === messages.length || messages[split].role !== 'tool').toBe(true)
   })
 
   it('replaces the prefix with a summary message and preserves the tail', async () => {
@@ -112,6 +173,37 @@ describe('context compaction', () => {
     expect(next).not.toBeNull()
     expect(next?.[0]).toMatchObject({ kind: 'summary' })
     expect(next?.slice(1)).toEqual([messages[3]])
+  })
+
+  it('rejects with the caller abort reason, not the timeout message', async () => {
+    completeMock.mockImplementation(
+      (_prompt: string, _cfg: unknown, _model: string, _max: number, opts: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => reject(new Error('aborted by caller')))
+        }),
+    )
+    const caller = new AbortController()
+    const messages = Array.from({ length: 12 }, (_, i) => msg(i, 'y'.repeat(400)))
+    const pending = compactMessages(messages, cfg, 'fake-model', {
+      keepTokens: 300,
+      signal: caller.signal,
+    })
+    caller.abort()
+    await expect(pending).rejects.toThrow('aborted by caller')
+  })
+
+  it('waits for a cancelled compaction task to settle before destructive actions continue', async () => {
+    const task = createCompactionTask()
+    let settled = false
+    const waiting = cancelCompactionTask(task).then(() => {
+      settled = true
+    })
+
+    expect(task.controller.signal.aborted).toBe(true)
+    expect(settled).toBe(false)
+    task.finish()
+    await waiting
+    expect(settled).toBe(true)
   })
 
   it('does nothing when the model returns no summary', async () => {

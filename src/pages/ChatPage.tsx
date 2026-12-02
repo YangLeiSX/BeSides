@@ -3,6 +3,7 @@ import { useImeGuard } from '../core/ime'
 import type { KnowledgeBase } from '../core/ipc'
 import type { ModelSetting, ProviderSetting, Settings } from '../core/settings'
 import type { ImageAttachment } from '../core/images'
+import type { OutboxItem } from '../core/outbox'
 import type { Message } from '../core/types'
 import { ChatMap } from '../ui/ChatMap'
 import { Icon } from '../ui/Icon'
@@ -44,6 +45,10 @@ export function ChatPage({
   fileInputRef,
   busy,
   send,
+  interrupt,
+  queued,
+  onRemoveQueued,
+  onEditQueued,
   stop,
   loadingConversation,
   activeModel,
@@ -89,6 +94,10 @@ export function ChatPage({
   fileInputRef: RefObject<HTMLInputElement | null>
   busy: boolean
   send: () => Promise<void>
+  interrupt: () => Promise<void>
+  queued: OutboxItem[]
+  onRemoveQueued: (id: string) => void
+  onEditQueued: (id: string) => void
   stop: () => void
   loadingConversation: boolean
   activeModel: ModelSetting | undefined
@@ -108,7 +117,7 @@ export function ChatPage({
                 <div className="chat-sub">
                   {messages.length > 0 ? `${messages.length} 条消息` : '开始一段新对话'}
                   {contextLabel && (
-                    <span className="chat-context" title="按字符粗略估算，不含工具定义和图片">
+                    <span className="chat-context" title="按字符粗估；图片按每张约 1k token 预留，工具定义按字符估算">
                       {' · '}
                       {contextLabel}
                     </span>
@@ -170,8 +179,8 @@ export function ChatPage({
                       ? '正在压缩…'
                       : busy
                         ? '生成中，稍后再试'
-                        : messages.length < 4
-                          ? '对话太短（至少 4 条消息）'
+                        : messages.length < 2
+                          ? '对话太短（至少 2 条消息）'
                           : '压缩较早的对话历史'
                   }
                   aria-label={compacting ? '正在压缩上下文' : '压缩上下文'}
@@ -293,6 +302,40 @@ export function ChatPage({
                   ))}
                 </div>
               )}
+              {queued.length > 0 && (
+                <div className="queue-strip">
+                  <div className="queue-head">
+                    {busy ? '排队中' : '待发送'} · {queued.length}
+                  </div>
+                  {queued.map((item, index) => (
+                    <div className="queue-item" key={item.id}>
+                      <span className="queue-index">{index + 1}</span>
+                      <span
+                        className="queue-text"
+                        title={item.text || '图片'}
+                      >
+                        {item.text || `[${item.images.length} 张图片]`}
+                      </span>
+                      <button
+                        className="icon-btn queue-action"
+                        title="取回编辑"
+                        aria-label="取回编辑排队消息"
+                        onClick={() => onEditQueued(item.id)}
+                      >
+                        <Icon name="refresh" size={13} />
+                      </button>
+                      <button
+                        className="icon-btn queue-action danger"
+                        title="删除"
+                        aria-label="删除排队消息"
+                        onClick={() => onRemoveQueued(item.id)}
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className={`composer${dragging ? ' dragging' : ''}`}>
                 <input
                   ref={fileInputRef}
@@ -309,7 +352,7 @@ export function ChatPage({
                   className="icon-btn attach-btn"
                   title="添加图片"
                   aria-label="添加图片"
-                  disabled={busy}
+                  disabled={compacting}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Icon name="image" size={17} />
@@ -322,11 +365,16 @@ export function ChatPage({
                   onCompositionStart={ime.onCompositionStart}
                   onCompositionEnd={ime.onCompositionEnd}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      if (ime.isComposing(e)) return
+                    if (e.key !== 'Enter') return
+                    if (ime.isComposing(e)) return
+                    if (e.ctrlKey || e.metaKey) {
                       e.preventDefault()
-                      void send()
+                      void interrupt()
+                      return
                     }
+                    if (e.shiftKey) return
+                    e.preventDefault()
+                    void send()
                   }}
                   onPaste={(e) => {
                     const files = Array.from(e.clipboardData.files)
@@ -336,30 +384,50 @@ export function ChatPage({
                     }
                   }}
                   placeholder={
-                    pendingImages.length > 0 ? '给这些图片补充说明（可留空）' : '输入消息，Enter 发送'
+                    busy
+                      ? '生成中，输入下一条，Enter 加入队列'
+                      : pendingImages.length > 0
+                        ? '给这些图片补充说明（可留空）'
+                        : '输入消息，Enter 发送'
                   }
                 />
-                {busy ? (
-                  <button className="send-btn stop" onClick={stop} aria-label="停止生成">
-                    <Icon name="stop" size={18} />
-                  </button>
-                ) : (
-                  <button
-                    className="send-btn"
-                    disabled={
-                      (!input.trim() && pendingImages.length === 0) ||
-                      loadingConversation ||
-                      compacting
-                    }
-                    onClick={() => void send()}
-                    aria-label="发送"
-                  >
-                    <Icon name="send" size={18} />
-                  </button>
-                )}
+                <div className="send-cluster">
+                  {busy && (input.trim() || pendingImages.length > 0) && (
+                    <button
+                      className="send-btn queue"
+                      onClick={() => void send()}
+                      aria-label="加入队列"
+                      title="加入队列（Enter）"
+                    >
+                      <Icon name="send" size={16} />
+                    </button>
+                  )}
+                  {busy ? (
+                    <button className="send-btn stop" onClick={stop} aria-label="停止生成">
+                      <Icon name="stop" size={18} />
+                    </button>
+                  ) : (
+                    <button
+                      className="send-btn"
+                      disabled={
+                        (!input.trim() && pendingImages.length === 0) ||
+                        loadingConversation ||
+                        compacting
+                      }
+                      onClick={() => void send()}
+                      aria-label="发送"
+                    >
+                      <Icon name="send" size={18} />
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="composer-hint">
-                <span>Enter 发送 · Shift+Enter 换行 · 可粘贴或拖入图片</span>
+                <span>
+                  {busy
+                    ? 'Enter 加入队列 · Ctrl+Enter 打断并发送 · Shift+Enter 换行'
+                    : 'Enter 发送 · Shift+Enter 换行 · 可粘贴或拖入图片'}
+                </span>
                 <span
                   title={
                     genLabel

@@ -162,4 +162,39 @@ describe('anthropic adapter multiple tool calls', () => {
       ],
     })
   })
+
+  it('sends a compacted assistant summary as the initial user context', async () => {
+    fetchMock.mockResolvedValue(sseResponse([{ type: 'message_stop' }]))
+    await collect({
+      model: 'm',
+      messages: [
+        {
+          id: 'summary',
+          role: 'assistant',
+          kind: 'summary',
+          parts: [{ type: 'text', text: '历史摘要' }],
+          createdAt: 0,
+        },
+        {
+          id: 'next-user',
+          role: 'user',
+          parts: [{ type: 'text', text: '继续' }],
+          createdAt: 1,
+        },
+      ],
+    })
+
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(String(init.body))
+    expect(body.messages).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '以下为此前对话摘要，仅供上下文参考：\n历史摘要' },
+          { type: 'text', text: '继续' },
+        ],
+      },
+    ])
+    expect(body.messages[0].role).toBe('user')
+  })
 })

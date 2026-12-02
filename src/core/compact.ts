@@ -14,6 +14,39 @@ export interface CompactOptions {
   keepMessages?: number
   /** Abort the summary request after this many ms. */
   timeoutMs?: number
+  /** Cancel the summary when the caller stops the run that is waiting on it. */
+  signal?: AbortSignal
+}
+
+export interface CompactionTask {
+  controller: AbortController
+  settled: Promise<void>
+  finish: () => void
+}
+
+/** Create a cancellable manual-compaction task with an awaitable cleanup edge. */
+export function createCompactionTask(): CompactionTask {
+  let resolve!: () => void
+  let finished = false
+  const settled = new Promise<void>((done) => {
+    resolve = done
+  })
+  return {
+    controller: new AbortController(),
+    settled,
+    finish: () => {
+      if (finished) return
+      finished = true
+      resolve()
+    },
+  }
+}
+
+/** Abort and wait until the owner has stopped before changing conversation state. */
+export async function cancelCompactionTask(task?: CompactionTask): Promise<void> {
+  if (!task) return
+  task.controller.abort()
+  await task.settled
 }
 
 /** A summary is a single bounded call; never let a dead gateway hang the UI. */
@@ -29,7 +62,7 @@ export function compactSplitIndex(
   keepTokens: number,
   keepMessages?: number,
 ): number {
-  if (messages.length < 4) return messages.length
+  if (messages.length < 2) return messages.length
   const budget = Math.max(200, keepTokens)
   let start = messages.length
   let used = 0
@@ -43,6 +76,9 @@ export function compactSplitIndex(
     // Manual compaction may summarize even a single older turn.
     start = Math.max(start, messages.length - Math.max(2, keepMessages), 1)
   }
+  // Tool results only make sense after the assistant tool_call that introduced
+  // them. Keep or summarize the whole consecutive result block as one unit.
+  while (start < messages.length && messages[start].role === 'tool') start += 1
   // Keep the latest message verbatim. A huge latest message must not make the
   // whole transcript uncompressible, and a single large older message is
   // enough to justify a summary; a tiny prefix is not worth a model call.
@@ -101,7 +137,14 @@ export async function compactMessages(
   ].join('\n')
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const forward = () => controller.abort()
+  if (options.signal?.aborted) controller.abort()
+  options.signal?.addEventListener('abort', forward)
   try {
     const summary = (
       await complete(prompt, cfg, model, options.maxTokens ?? 1000, {
@@ -121,11 +164,12 @@ export async function compactMessages(
       ...messages.slice(split),
     ]
   } catch (e) {
-    if (controller.signal.aborted) {
+    if (timedOut) {
       throw new Error(`压缩超时（${Math.round(timeoutMs / 1000)} 秒）`, { cause: e })
     }
     throw e
   } finally {
     clearTimeout(timer)
+    options.signal?.removeEventListener('abort', forward)
   }
 }

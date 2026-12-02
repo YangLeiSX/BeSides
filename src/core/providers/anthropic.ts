@@ -5,6 +5,16 @@ import { splitDataUrl } from '../images'
 import { parseToolArgs } from './tool-args'
 import type { ProviderAdapter, ProviderConfig } from './types'
 
+/** Anthropic wants alternating roles; merge a same-role turn into the previous one. */
+function pushTurn(out: unknown[], role: 'user' | 'assistant', content: unknown[]): void {
+  const last = out[out.length - 1] as { role: string; content: unknown[] } | undefined
+  if (last?.role === role) {
+    last.content = [...last.content, ...content]
+    return
+  }
+  out.push({ role, content })
+}
+
 function convertMessages(messages: Message[]): { system: string; messages: unknown[] } {
   const out: unknown[] = []
   let system = ''
@@ -27,7 +37,20 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
           const r = p as { id: string; content: string; isError?: boolean }
           return { type: 'tool_result', tool_use_id: r.id, content: r.content, is_error: Boolean(r.isError) }
         })
-      out.push({ role: 'user', content })
+      pushTurn(out, 'user', content)
+      continue
+    }
+    // Anthropic requires the first message to be user. A compacted transcript
+    // stores its summary as an assistant message for other providers, so send
+    // that summary as user-supplied historical context on this protocol.
+    if (m.kind === 'summary') {
+      const summary = texts.join('')
+      pushTurn(out, 'user', [
+        {
+          type: 'text',
+          text: `以下为此前对话摘要，仅供上下文参考：\n${summary}`,
+        },
+      ])
       continue
     }
     if (m.role === 'assistant') {
@@ -36,7 +59,7 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
       for (const c of calls) {
         content.push({ type: 'tool_use', id: c.id, name: c.name, input: c.args ?? {} })
       }
-      out.push({ role: 'assistant', content })
+      pushTurn(out, 'assistant', content)
       continue
     }
     const content: unknown[] = []
@@ -50,7 +73,7 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
       })
     }
     if (content.length === 0) content.push({ type: 'text', text: '' })
-    out.push({ role: 'user', content })
+    pushTurn(out, 'user', content)
   }
   return { system, messages: out }
 }

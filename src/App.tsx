@@ -46,8 +46,14 @@ import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-
 import { adapters } from './core/providers'
 import { generateTitle } from './core/title'
 import { detectModelMeta, fetchModelList, inferModelMeta } from './core/model-meta'
-import { compactMessages } from './core/compact'
 import {
+  cancelCompactionTask,
+  compactMessages,
+  createCompactionTask,
+  type CompactionTask,
+} from './core/compact'
+import {
+  estimateImageTokens,
   estimateTokens,
   formatTokenCount,
   formatTtft,
@@ -87,6 +93,28 @@ import {
   type ProviderSetting,
   type Settings,
 } from './core/settings'
+import {
+  createOutbox,
+  dropOutbox,
+  enqueue,
+  enqueueFront,
+  newOutboxItem,
+  queuedItems,
+  removeQueued,
+  shouldFocusRun,
+  shouldDrain,
+  takeNext,
+  type DrainReason,
+  type Outbox,
+  type OutboxItem,
+} from './core/outbox'
+import { normalizeUserTurns } from './core/messages'
+import {
+  cancelRunLifecycle,
+  createRunLifecycle,
+  shouldPersistRun,
+  type RunLifecycle,
+} from './core/run-lifecycle'
 import { SettingsPage } from './pages/SettingsPage'
 import { HistoryPage } from './pages/HistoryPage'
 import { ChatPage } from './pages/ChatPage'
@@ -99,8 +127,23 @@ import { IN_TAURI } from './core/env'
 
 /** A conversation that is currently generating; kept while the user browses elsewhere. */
 interface ActiveRun {
-  controller: AbortController
   messages: Message[]
+  lifecycle: RunLifecycle
+}
+
+/** A queued message goes back to the model in the same shape as a live send. */
+function outboxToMessage(item: OutboxItem): Message {
+  const parts: MessagePart[] = []
+  if (item.text) parts.push({ type: 'text', text: item.text })
+  for (const image of item.images) {
+    parts.push({
+      type: 'image',
+      dataUrl: image.dataUrl,
+      mimeType: image.mimeType,
+      name: image.name,
+    })
+  }
+  return { id: item.id, role: 'user', parts, createdAt: item.createdAt }
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -201,6 +244,22 @@ export default function App() {
   /** Live runs keyed by conversation id; each keeps its own transcript. */
   const runsRef = useRef(new Map<string, ActiveRun>())
   const compactingRef = useRef(new Set<string>())
+  /** Manual compactions are awaited before archive/trash/purge state changes. */
+  const compactionTasksRef = useRef(new Map<string, CompactionTask>())
+  /** Prevent sends from snapshotting the composer while an image is still decoding. */
+  const imageProcessingRef = useRef(false)
+  /** Messages typed while a run is generating; per conversation, memory only. */
+  const [outbox] = useState<Outbox>(createOutbox)
+  const [, setOutboxVersion] = useState(0)
+  const bumpOutbox = useCallback(() => setOutboxVersion((value) => value + 1), [])
+  /** Set by Ctrl+Enter; the run's finally drains the queue instead of holding it. */
+  const interruptRef = useRef(new Set<string>())
+  /** A run reserved before its controller is promoted to runsRef. */
+  const startingRef = useRef(new Map<string, AbortController>())
+  /** Runs the next queued message with the latest render's settings. */
+  const drainRef = useRef<(id: string, base: Message[], reason: DrainReason, title: string) => void>(
+    () => undefined,
+  )
   /** A just-created KB id that must survive the stale `bases` state. */
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -583,21 +642,36 @@ export default function App() {
     })
   }
 
-  const abortRun = (id: string) => {
-    runsRef.current.get(id)?.controller.abort()
+  const abortRun = async (id: string, discardOnFinish = false): Promise<void> => {
+    const run = runsRef.current.get(id)
+    if (run) {
+      await cancelRunLifecycle(run.lifecycle, discardOnFinish)
+      return
+    }
+    startingRef.current.get(id)?.abort()
   }
+
+  /** Archive / trash / purge take the pending messages with the conversation. */
+  const clearOutbox = (id: string) => {
+    if (dropOutbox(outbox, id)) bumpOutbox()
+  }
+
+  const cancelManualCompaction = (id: string) =>
+    cancelCompactionTask(compactionTasksRef.current.get(id))
 
   /** Abort the run for the conversation on screen (no-op when idle). */
   const stop = () => {
-    if (activeIdRef.current) abortRun(activeIdRef.current)
+    if (activeIdRef.current) void abortRun(activeIdRef.current)
   }
 
   const compactConversation = async (
     msgs: Message[],
     contextWindow: number,
     force = false,
+    signal?: AbortSignal,
   ): Promise<Message[] | null> => {
     await keychainReady()
+    if (signal?.aborted) throw new Error('压缩已取消')
     const provider = utilitySelection ? hydrateProvider(utilitySelection.provider) : activeProvider
     const model = (utilityModel?.model ?? activeModel?.model ?? '').trim()
     if (!provider || !model) throw new Error('未配置可用的后台模型')
@@ -605,6 +679,7 @@ export default function App() {
     return compactMessages(msgs, provider, model, {
       keepTokens,
       ...(force ? { keepMessages: 4 } : {}),
+      signal,
     })
   }
 
@@ -658,7 +733,7 @@ export default function App() {
   }
 
   const resetActiveConversation = () => {
-    if (activeIdRef.current) abortRun(activeIdRef.current)
+    if (activeIdRef.current) void abortRun(activeIdRef.current)
     loadTokenRef.current += 1
     activeIdRef.current = ''
     setLoadingConversation(false)
@@ -669,14 +744,18 @@ export default function App() {
 
   /** Deletion is soft: the conversation waits in 回收站 for 30 days. */
   const trashConversation = async (id: string) => {
-    abortRun(id)
+    await abortRun(id, true)
+    await cancelManualCompaction(id)
+    clearOutbox(id)
     await api.setConversationState([id], 'trash')
     if (id === activeId) resetActiveConversation()
     await reloadConversations()
   }
 
   const archiveConversation = async (id: string) => {
-    abortRun(id)
+    await abortRun(id, true)
+    await cancelManualCompaction(id)
+    clearOutbox(id)
     await api.setConversationState([id], 'archive')
     await reloadConversations()
     setNotice('已归档，可在「历史与归档」中找回')
@@ -688,7 +767,11 @@ export default function App() {
   ) => {
     if (ids.length === 0) return
     if (action === 'archive' || action === 'trash' || action === 'purge') {
-      for (const id of ids) abortRun(id)
+      for (const id of ids) {
+        clearOutbox(id)
+      }
+      await Promise.all(ids.map((id) => abortRun(id, true)))
+      await Promise.all(ids.map(cancelManualCompaction))
     }
     if (action === 'purge') await api.purgeConversations(ids)
     else await api.setConversationState(ids, action)
@@ -736,18 +819,103 @@ export default function App() {
     }
   }
 
-  const runChat = async (base: Message[], targetId: string) => {
+  const buildToolSchemas = useCallback((): ToolSchema[] => {
+    const schemas: ToolSchema[] = [
+      ...localToolSchemas(),
+      ...(settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []),
+      ...(settings.enableMemory && settings.enableMemoryTools ? MEMORY_TOOL_SCHEMAS : []),
+      ...tools.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.inputSchema as Record<string, unknown>,
+      })),
+    ]
+    for (const type of settings.providerTools) {
+      schemas.push({
+        name: `provider:${type}`,
+        description: `供应商原生工具 ${type}`,
+        parameters: { type: 'object', properties: {} },
+        providerTool: { type },
+      })
+    }
+    if (activeBase) {
+      schemas.push({
+        name: 'query_knowledge_base',
+        description: '检索知识库中的相关片段',
+        parameters: {
+          type: 'object',
+          properties: { query: { type: 'string' } },
+          required: ['query'],
+        },
+      })
+    }
+    return schemas
+  }, [
+    activeBase,
+    settings.enableHistoryTool,
+    settings.enableMemory,
+    settings.enableMemoryTools,
+    settings.providerTools,
+    tools,
+  ])
+
+  const runChat = async (
+    base: Message[],
+    targetId: string,
+    options: { focus?: boolean; queueItem?: OutboxItem; title?: string } = {},
+  ) => {
+    // A queued run must not steal the view from the conversation on screen.
+    const focus = options.focus ?? true
+    // A rejected queued message returns to the front of its queue, where the
+    // strip keeps showing it. The composer may hold the user's next draft, so
+    // it is never touched here.
+    const requeue = () => {
+      const item = options.queueItem
+      if (!item) return
+      enqueueFront(outbox, targetId, item)
+      bumpOutbox()
+    }
+    const reject = () => {
+      startingRef.current.delete(targetId)
+      requeue()
+    }
+    // Reserve synchronously: two fast sends must not both pass the guard while
+    // the first is still waiting for the credential cache.
+    if (runsRef.current.has(targetId) || startingRef.current.has(targetId)) {
+      requeue()
+      return
+    }
+    const controller = new AbortController()
+    startingRef.current.set(targetId, controller)
     // A persisted sentinel provider can render before the credential cache has
     // loaded; wait, then re-hydrate from the raw settings row.
-    await keychainReady()
+    try {
+      await keychainReady()
+    } catch (e) {
+      if (controller.signal.aborted) {
+        startingRef.current.delete(targetId)
+        return
+      }
+      setError(String(e))
+      reject()
+      return
+    }
+    // Archive/trash/purge can abort the run while keychain hydration is
+    // pending. Do not start the request or put its queue item back afterward.
+    if (controller.signal.aborted) {
+      startingRef.current.delete(targetId)
+      return
+    }
     const provider = activeSelection ? hydrateProvider(activeSelection.provider) : undefined
     const model = activeModel
     if (!provider || !model) {
       setError('请先在设置中添加供应商和模型')
+      reject()
       return
     }
     if (!model.model.trim()) {
       setError('当前模型没有填写模型 ID，请在设置中补全')
+      reject()
       return
     }
     // A sentinel provider with no cached key means the credential entry is
@@ -757,15 +925,17 @@ export default function App() {
       settings.providers.some((p) => p.id === provider.id && p.apiKey === KEYCHAIN_SENTINEL)
     ) {
       setError('未找到该供应商的 API Key，请在设置中重新填写')
+      reject()
       return
     }
     // Bind the view to this conversation right away; a brand-new chat gets its
     // id before the first token, so switching away and back can find it.
-    if (runsRef.current.has(targetId)) return
-    activeIdRef.current = targetId
-    setActiveId(targetId)
-    // Sending is an explicit request to watch the new output.
-    markFollowing(true)
+    if (shouldFocusRun(targetId, activeIdRef.current, focus)) {
+      activeIdRef.current = targetId
+      setActiveId(targetId)
+      // Sending is an explicit request to watch the new output.
+      markFollowing(true)
+    }
     let convo: Message[] = base
     let ok = true
     let aborted = false
@@ -805,8 +975,11 @@ export default function App() {
       convo = next
       paintNow(next)
     }
-    const controller = new AbortController()
-    runsRef.current.set(targetId, { controller, messages: convo })
+    const lifecycle = createRunLifecycle(controller)
+    const runState: ActiveRun = { messages: convo, lifecycle }
+    runsRef.current.set(targetId, runState)
+    // The run owns the reservation now.
+    startingRef.current.delete(targetId)
     markRunning(targetId, true)
     setGenMetrics((prev) => {
       if (!(targetId in prev)) return prev
@@ -816,13 +989,19 @@ export default function App() {
     })
     setError('')
     setNotice('')
+    // Paint the base transcript now: the user turn must be visible before the
+    // first token, and a background drain must not repaint the visible chat.
+    paintNow(convo)
     // Persist the user turn before streaming so a new conversation appears in
     // the sidebar and can be reopened (with its live transcript) mid-run.
     const existingTitle = conversations.find((c) => c.id === targetId)?.title?.trim()
     const firstUser = [...convo].reverse().find((m) => m.role === 'user')
     const initialTitle = (firstUser ? messageText(firstUser) : '').slice(0, 30) || '新对话'
     // Keep a generated title on later turns; only a new row takes the user text.
-    const saveTitle = existingTitle || initialTitle
+    // A queued turn continues the title the previous run settled on: the
+    // `conversations` state may not have re-rendered yet when the drain is
+    // immediate, and the first user text would otherwise overwrite a good title.
+    const saveTitle = options.title || existingTitle || initialTitle
     const memoryXml = buildMemoryXml(memories as unknown as MemoryEntry[])
     const memoryRules = settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : ''
     // The identity block is implicit: it names the app and the active
@@ -833,42 +1012,21 @@ export default function App() {
       memoryRules,
       memoryXml,
     )
+    const toolSchemas = buildToolSchemas()
+    lifecycle.persisting = true
     try {
       await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
+    } catch {
+      // The final save reports failures; keep streaming meanwhile.
+    } finally {
+      lifecycle.persisting = false
+    }
+    try {
       await reloadConversations()
     } catch {
       // The final save reports failures; keep streaming meanwhile.
     }
     try {
-      const toolSchemas: ToolSchema[] = [
-        ...localToolSchemas(),
-        ...(settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []),
-        ...(settings.enableMemory && settings.enableMemoryTools ? MEMORY_TOOL_SCHEMAS : []),
-        ...tools.map((t) => ({
-          name: t.name,
-          description: t.description,
-          parameters: t.inputSchema as Record<string, unknown>,
-        })),
-      ]
-      for (const type of settings.providerTools) {
-        toolSchemas.push({
-          name: `provider:${type}`,
-          description: `供应商原生工具 ${type}`,
-          parameters: { type: 'object', properties: {} },
-          providerTool: { type },
-        })
-      }
-      if (activeBase) {
-        toolSchemas.push({
-          name: 'query_knowledge_base',
-          description: '检索知识库中的相关片段',
-          parameters: {
-            type: 'object',
-            properties: { query: { type: 'string' } },
-            required: ['query'],
-          },
-        })
-      }
       for (let step = 0; step < 8; step += 1) {
         if (controller.signal.aborted) {
           aborted = true
@@ -877,7 +1035,11 @@ export default function App() {
         // Only the most recent image-bearing user turns keep their images:
         // re-sending every historical image each turn bloats the request and
         // the bill. The transcript itself stays untouched.
-        const requestConvo = trimHistoryImages(convo, settings.historyImageTurns)
+        // Fold adjacent user turns for the request only: an interrupted run can
+        // leave two in a row, which strict providers reject.
+        const requestConvo = normalizeUserTurns(
+          trimHistoryImages(convo, settings.historyImageTurns),
+        )
         const requestMessages: Message[] = systemText
           ? [
               {
@@ -1160,7 +1322,35 @@ export default function App() {
           )
           await nextPaint()
         }
-        if (aborted) break
+        if (aborted) {
+          // Every announced tool_call needs a result, or the provider rejects the
+          // next request. An interrupt can stop the loop before later calls run.
+          const answered = new Set(
+            convo.flatMap((m) => m.parts.filter((p) => p.type === 'tool_result').map((p) => p.id)),
+          )
+          const unanswered = calls.filter((c) => !answered.has(c.id))
+          if (unanswered.length > 0) {
+            commit([
+              ...convo,
+              ...unanswered.map((call) => ({
+                id: uid(),
+                role: 'tool' as const,
+                parts: [
+                  {
+                    type: 'tool_result' as const,
+                    id: call.id,
+                    name: call.name,
+                    content: '已取消',
+                    isError: true,
+                    status: 'done' as const,
+                  },
+                ],
+                createdAt: Date.now(),
+              })),
+            ])
+          }
+          break
+        }
       }
       if (!aborted) {
         const last = convo[convo.length - 1]
@@ -1192,12 +1382,18 @@ export default function App() {
       if (settings.autoCompact && !aborted && ok && bgModel) {
         const window =
           model.contextWindow ?? inferModelMeta(model.model, provider.protocol).contextWindow
-        const used = estimateTokens(systemText) + convo.reduce((n, m) => n + messageTokens(m), 0)
+        const requestConvo = trimHistoryImages(convo, settings.historyImageTurns)
+        const used =
+          estimateTokens(systemText) +
+          requestConvo.reduce((total, message) => total + messageTokens(message), 0) +
+          estimateImageTokens(requestConvo) +
+          estimateTokens(JSON.stringify(toolSchemas))
         if (window > 0 && used / window >= settings.compactThreshold) {
           markCompacting(targetId, true)
           try {
             const compacted = await compactMessages(convo, bgProvider, bgModel, {
               keepTokens: Math.max(400, Math.floor(window * 0.3)),
+              signal: controller.signal,
             })
             if (compacted) {
               convo = compacted
@@ -1218,15 +1414,24 @@ export default function App() {
           }
         }
       }
-      try {
-        await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
-        await reloadConversations()
-        void runIndexing(true)
-      } catch (e) {
-        if (activeIdRef.current === targetId) setError(`会话保存失败: ${String(e)}`)
+      if (shouldPersistRun(lifecycle)) {
+        lifecycle.persisting = true
+        try {
+          await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
+        } catch (e) {
+          if (activeIdRef.current === targetId) setError(`会话保存失败: ${String(e)}`)
+        } finally {
+          lifecycle.persisting = false
+        }
+        try {
+          await reloadConversations()
+          void runIndexing(true)
+        } catch (e) {
+          if (activeIdRef.current === targetId) setError(`会话保存失败: ${String(e)}`)
+        }
       }
       try {
-        if (!aborted && ok) {
+        if (!aborted && ok && shouldPersistRun(lifecycle)) {
           if (settings.enableMemory && bgModel) {
             if (usedMemoryTool) {
               // The agent already wrote memory this turn. Keep the cheap gate as a
@@ -1245,20 +1450,55 @@ export default function App() {
           }
         }
       } finally {
+        // Decide after compaction and save: a Stop pressed during those awaits
+        // must hold the queue too. The interrupt marker is consumed here, in the
+        // same tick that drops the run, so a stale marker cannot outlive it.
+        const stopped = controller.signal.aborted || !shouldPersistRun(lifecycle)
+        const interrupted = interruptRef.current.delete(targetId)
+        const reason: DrainReason = stopped ? (interrupted ? 'interrupt' : 'stop') : 'complete'
         runsRef.current.delete(targetId)
+        startingRef.current.delete(targetId)
         markRunning(targetId, false)
+        try {
+          drainRef.current(targetId, convo, reason, saveTitle)
+        } finally {
+          lifecycle.finish()
+        }
       }
     }
   }
 
+  // Runs the next queued message with the latest render's settings. No deps:
+  // `runChat` closes over settings/providers and is recreated every render.
+  useEffect(() => {
+    drainRef.current = (id, base, reason, title) => {
+      if (!shouldDrain(reason)) return
+      if (runsRef.current.has(id) || startingRef.current.has(id)) return
+      if (compactingRef.current.has(id)) return
+      const item = takeNext(outbox, id)
+      if (!item) return
+      bumpOutbox()
+      void runChat([...base, outboxToMessage(item)], id, {
+        focus: activeIdRef.current === id,
+        queueItem: item,
+        title,
+      })
+    }
+  })
+
   const addImages = async (files: File[]) => {
     const list = files.filter((file) => file.type.startsWith('image/'))
     if (list.length === 0) return
+    if (imageProcessingRef.current) {
+      setNotice('图片仍在处理中，请稍后再发送')
+      return
+    }
     const room = MAX_IMAGES - pendingImages.length
     if (room <= 0) {
       setNotice(`一条消息最多 ${MAX_IMAGES} 张图片`)
       return
     }
+    imageProcessingRef.current = true
     try {
       const used = pendingImages.reduce((total, image) => total + image.bytes, 0)
       const next = await filesToImages(list.slice(0, room), used)
@@ -1266,14 +1506,19 @@ export default function App() {
       setError('')
     } catch (e) {
       setError(String(e))
+    } finally {
+      imageProcessingRef.current = false
     }
   }
 
   const send = async () => {
+    if (imageProcessingRef.current) {
+      setNotice('图片仍在处理中，完成后再发送')
+      return
+    }
     const text = input.trim()
     if ((!text && pendingImages.length === 0) || loadingConversation) return
     const targetId = activeIdRef.current || uid()
-    if (runsRef.current.has(targetId)) return
     if (compactingRef.current.has(targetId)) {
       setNotice('正在压缩，稍后再试')
       return
@@ -1282,35 +1527,65 @@ export default function App() {
       setError('请先在设置中添加供应商和模型')
       return
     }
-    const parts: MessagePart[] = []
-    if (text) parts.push({ type: 'text', text })
-    for (const image of pendingImages) {
-      parts.push({
-        type: 'image',
-        dataUrl: image.dataUrl,
-        mimeType: image.mimeType,
-        name: image.name,
-      })
-    }
-    const userMessage: Message = {
-      id: uid(),
-      role: 'user',
-      parts,
-      createdAt: Date.now(),
-    }
-    const next = [...messages, userMessage]
+    // Enter always goes through the outbox: an idle chat drains immediately, a
+    // generating chat keeps the message for when the run finishes.
+    enqueue(outbox, targetId, newOutboxItem(text, pendingImages))
+    bumpOutbox()
     activeIdRef.current = targetId
     setActiveId(targetId)
-    setMessages(next)
     setInput('')
     setPendingImages([])
-    await runChat(next, targetId)
+    const title = conversations.find((c) => c.id === targetId)?.title?.trim() ?? ''
+    drainRef.current(targetId, messages, 'complete', title)
+  }
+
+  /** Ctrl/Cmd+Enter: send this message now by ending the current run. */
+  const interrupt = async () => {
+    if (imageProcessingRef.current) {
+      setNotice('图片仍在处理中，完成后再打断发送')
+      return
+    }
+    const id = activeIdRef.current
+    if (!id || !runsRef.current.has(id)) {
+      await send()
+      return
+    }
+    const text = input.trim()
+    const hasDraft = text.length > 0 || pendingImages.length > 0
+    // Nothing to send: an empty Ctrl+Enter must not stop the run.
+    if (!hasDraft && queuedItems(outbox, id).length === 0) return
+    if (hasDraft) {
+      enqueueFront(outbox, id, newOutboxItem(text, pendingImages))
+      bumpOutbox()
+      setInput('')
+      setPendingImages([])
+    }
+    interruptRef.current.add(id)
+    await abortRun(id)
+  }
+
+  const removeQueuedItem = (itemId: string) => {
+    const id = activeIdRef.current
+    if (!id) return
+    if (removeQueued(outbox, id, itemId)) bumpOutbox()
+  }
+
+  /** Take a queued message back into the composer for editing. */
+  const editQueuedItem = (itemId: string) => {
+    const id = activeIdRef.current
+    if (!id) return
+    const item = queuedItems(outbox, id).find((entry) => entry.id === itemId)
+    if (!item) return
+    removeQueued(outbox, id, itemId)
+    bumpOutbox()
+    setInput(item.text)
+    setPendingImages(item.images)
   }
 
   const regenerate = async () => {
     if (loadingConversation) return
     const targetId = activeIdRef.current || uid()
-    if (runsRef.current.has(targetId)) return
+    if (runsRef.current.has(targetId) || startingRef.current.has(targetId)) return
     if (compactingRef.current.has(targetId)) {
       setNotice('正在压缩，稍后再试')
       return
@@ -1327,7 +1602,7 @@ export default function App() {
   const editAndRerun = async (id: string, text: string) => {
     if (loadingConversation || !text.trim()) return
     const targetId = activeIdRef.current || uid()
-    if (runsRef.current.has(targetId)) return
+    if (runsRef.current.has(targetId) || startingRef.current.has(targetId)) return
     if (compactingRef.current.has(targetId)) {
       setNotice('正在压缩，稍后再试')
       return
@@ -1352,7 +1627,11 @@ export default function App() {
 
   const branchFrom = async (id: string) => {
     if (loadingConversation) return
-    if (activeIdRef.current && runsRef.current.has(activeIdRef.current)) return
+    if (
+      activeIdRef.current &&
+      (runsRef.current.has(activeIdRef.current) || startingRef.current.has(activeIdRef.current))
+    )
+      return
     const idx = messages.findIndex((m) => m.id === id)
     if (idx < 0) return
     const slice = messages.slice(0, idx + 1)
@@ -1376,13 +1655,13 @@ export default function App() {
       setNotice('当前对话还没有开始')
       return
     }
-    if (runsRef.current.has(id) || busy) {
+    if (runsRef.current.has(id) || startingRef.current.has(id) || busy) {
       setNotice('正在生成，稍后再试')
       return
     }
     if (compacting || loadingConversation) return
-    if (messages.length < 4) {
-      setNotice('对话太短（至少 4 条消息）')
+    if (messages.length < 2) {
+      setNotice('对话太短（至少 2 条消息）')
       return
     }
     if (compactingRef.current.has(id)) return
@@ -1390,11 +1669,14 @@ export default function App() {
       ? activeModel.contextWindow ??
         inferModelMeta(activeModel.model, activeProvider?.protocol ?? 'openai-chat').contextWindow
       : 0
+    const task = createCompactionTask()
+    compactionTasksRef.current.set(id, task)
     setError('')
     setNotice('正在压缩较早的对话历史…')
     markCompacting(id, true)
     try {
-      const next = await compactConversation(messages, window, true)
+      const next = await compactConversation(messages, window, true, task.controller.signal)
+      if (task.controller.signal.aborted) return
       if (!next) {
         setNotice('对话太短或没有可压缩的内容')
         return
@@ -1406,12 +1688,16 @@ export default function App() {
       await reloadConversations()
       setNotice('已压缩较早的对话历史')
     } catch (e) {
-      setNotice('')
-      setError(`压缩失败：${e instanceof Error ? e.message : String(e)}`)
+      if (!task.controller.signal.aborted) {
+        setNotice('')
+        setError(`压缩失败：${e instanceof Error ? e.message : String(e)}`)
+      }
     } finally {
       // Keep the guard until the compacted transcript is persisted, otherwise
       // a send between the summary and the save can be overwritten.
+      if (compactionTasksRef.current.get(id) === task) compactionTasksRef.current.delete(id)
       markCompacting(id, false)
+      task.finish()
     }
   }
 
@@ -1695,7 +1981,8 @@ export default function App() {
     : 0
   const contextUsed = useMemo(() => {
     if (!activeModel) return 0
-    // Same composition as runChat, so the header ratio matches the real request.
+    // Same system prompt, images and tool schemas as runChat. Image and schema
+    // costs are rough estimates, but excluding them made auto-compaction fire late.
     let total = estimateTokens(
       composeSystemPrompt(
         buildIdentityPrompt(activeProviderName, activeModel.model, activeProviderProtocol),
@@ -1707,17 +1994,22 @@ export default function App() {
     // The `streaming` placeholder is this round's output, not the input that
     // is sent to the model — exclude it so the ratio matches the compacted
     // request context (and the auto-compaction check in runChat).
-    for (const message of messages) {
-      if (message.id === 'streaming') continue
-      total += messageTokens(message)
-    }
+    const requestConvo = trimHistoryImages(
+      messages.filter((message) => message.id !== 'streaming'),
+      settings.historyImageTurns,
+    )
+    total += requestConvo.reduce((sum, message) => sum + messageTokens(message), 0)
+    total += estimateImageTokens(requestConvo)
+    total += estimateTokens(JSON.stringify(buildToolSchemas()))
     return total
   }, [
     activeModel,
     activeProviderName,
     activeProviderProtocol,
+    buildToolSchemas,
     messages,
     settings.systemPrompt,
+    settings.historyImageTurns,
     settings.enableMemory,
     settings.enableMemoryTools,
     memories,
@@ -2110,6 +2402,10 @@ export default function App() {
             fileInputRef={fileInputRef}
             busy={busy}
             send={send}
+            interrupt={interrupt}
+            queued={activeId ? queuedItems(outbox, activeId) : []}
+            onRemoveQueued={removeQueuedItem}
+            onEditQueued={editQueuedItem}
             stop={stop}
             loadingConversation={loadingConversation}
             activeModel={activeModel}

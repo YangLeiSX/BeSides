@@ -3053,6 +3053,80 @@ select {
   cursor: not-allowed;
 }
 
+/* Messages typed while a run is still generating, oldest first. */
+.queue-strip {
+  max-width: 800px;
+  margin: 0 auto 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.queue-head {
+  padding: 0 6px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.queue-index {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-action {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  opacity: 0.5;
+}
+
+.queue-item:hover .queue-action,
+.queue-action:focus-visible {
+  opacity: 1;
+}
+
+.send-cluster {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.send-btn.queue {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.send-btn.queue:hover:not(:disabled) {
+  background: var(--accent-line);
+}
+
 .msg-image {
   display: block;
   max-width: min(100%, 420px);

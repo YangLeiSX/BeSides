@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  estimateImageTokens,
   estimateTokens,
   formatTokenCount,
   formatTtft,
@@ -40,6 +41,17 @@ describe('metrics', () => {
         msg([{ type: 'tool_result', id: 't', name: 'search', content: 'abcd' }]),
       ),
     ).toBe(1)
+  })
+
+  it('reserves a conservative context budget for each image part', () => {
+    expect(
+      estimateImageTokens([
+        msg([
+          { type: 'image', dataUrl: 'data:image/webp;base64,AA', mimeType: 'image/webp' },
+          { type: 'image', dataUrl: 'data:image/webp;base64,BB', mimeType: 'image/webp' },
+        ]),
+      ]),
+    ).toBe(2048)
   })
 
   it('formats token counts and TTFT compactly', () => {
