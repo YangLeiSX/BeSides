@@ -52,6 +52,7 @@ export function ChatPage({
   genLabel,
   onCompact,
   canCompact,
+  compacting,
 }: {
   title: string
   messages: Message[]
@@ -96,6 +97,7 @@ export function ChatPage({
   genLabel: string
   onCompact: () => void
   canCompact: boolean
+  compacting: boolean
 }) {
   const ime = useImeGuard()
   return (
@@ -109,6 +111,11 @@ export function ChatPage({
                     <span className="chat-context" title="按字符粗略估算，不含工具定义和图片">
                       {' · '}
                       {contextLabel}
+                    </span>
+                  )}
+                  {compacting && (
+                    <span className="chat-context">
+                      {contextLabel ? ' · ' : ''}正在压缩…
                     </span>
                   )}
                 </div>
@@ -158,12 +165,20 @@ export function ChatPage({
                 </button>
                 <button
                   className="icon-btn"
-                  title="压缩较早的对话历史"
-                  aria-label="压缩上下文"
-                  disabled={!canCompact}
+                  title={
+                    compacting
+                      ? '正在压缩…'
+                      : busy
+                        ? '生成中，稍后再试'
+                        : messages.length < 4
+                          ? '对话太短（至少 4 条消息）'
+                          : '压缩较早的对话历史'
+                  }
+                  aria-label={compacting ? '正在压缩上下文' : '压缩上下文'}
+                  disabled={!canCompact || compacting}
                   onClick={() => void onCompact()}
                 >
-                  <Icon name="spark" size={16} />
+                  {compacting ? <span className="spinner" /> : <Icon name="spark" size={16} />}
                 </button>
                 <button
                   className={`control static${toolErrorCount > 0 ? ' warn' : ''}`}
@@ -331,7 +346,11 @@ export function ChatPage({
                 ) : (
                   <button
                     className="send-btn"
-                    disabled={(!input.trim() && pendingImages.length === 0) || loadingConversation}
+                    disabled={
+                      (!input.trim() && pendingImages.length === 0) ||
+                      loadingConversation ||
+                      compacting
+                    }
                     onClick={() => void send()}
                     aria-label="发送"
                   >

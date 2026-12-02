@@ -152,11 +152,13 @@ export default function App() {
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
   const [dragging, setDragging] = useState(false)
   const [runningIds, setRunningIds] = useState<Set<string>>(new Set())
+  const [compactingIds, setCompactingIds] = useState<Set<string>>(new Set())
   const [genMetrics, setGenMetrics] = useState<Record<string, GenerationMetrics>>({})
   const [appVersion, setAppVersion] = useState('')
   // The composer is busy only for the conversation on screen; other runs
   // continue in the background and keep their own transcript.
   const busy = activeId ? runningIds.has(activeId) : false
+  const compacting = activeId ? compactingIds.has(activeId) : false
   const [loadingConversation, setLoadingConversation] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -198,6 +200,7 @@ export default function App() {
   const activeIdRef = useRef('')
   /** Live runs keyed by conversation id; each keeps its own transcript. */
   const runsRef = useRef(new Map<string, ActiveRun>())
+  const compactingRef = useRef(new Set<string>())
   /** A just-created KB id that must survive the stale `bases` state. */
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -562,6 +565,19 @@ export default function App() {
     setRunningIds((prev) => {
       const next = new Set(prev)
       if (running) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
+  /** Compaction is shown separately so a slow summary never looks like a dead button. */
+  const markCompacting = (id: string, active: boolean) => {
+    if (active) compactingRef.current.add(id)
+    else compactingRef.current.delete(id)
+    setCompactingIds((prev) => {
+      if (prev.has(id) === active) return prev
+      const next = new Set(prev)
+      if (active) next.add(id)
       else next.delete(id)
       return next
     })
@@ -1178,6 +1194,7 @@ export default function App() {
           model.contextWindow ?? inferModelMeta(model.model, provider.protocol).contextWindow
         const used = estimateTokens(systemText) + convo.reduce((n, m) => n + messageTokens(m), 0)
         if (window > 0 && used / window >= settings.compactThreshold) {
+          markCompacting(targetId, true)
           try {
             const compacted = await compactMessages(convo, bgProvider, bgModel, {
               keepTokens: Math.max(400, Math.floor(window * 0.3)),
@@ -1186,8 +1203,18 @@ export default function App() {
               convo = compacted
               commit(convo)
             }
-          } catch {
-            // Best-effort: keep the full transcript if the summary fails.
+          } catch (e) {
+            // Best-effort: keep the full transcript if the summary fails. A
+            // timeout is worth surfacing because the turn waited on it.
+            if (
+              e instanceof Error &&
+              e.message.includes('压缩超时') &&
+              activeIdRef.current === targetId
+            ) {
+              setNotice('自动压缩超时，可稍后手动压缩')
+            }
+          } finally {
+            markCompacting(targetId, false)
           }
         }
       }
@@ -1247,6 +1274,10 @@ export default function App() {
     if ((!text && pendingImages.length === 0) || loadingConversation) return
     const targetId = activeIdRef.current || uid()
     if (runsRef.current.has(targetId)) return
+    if (compactingRef.current.has(targetId)) {
+      setNotice('正在压缩，稍后再试')
+      return
+    }
     if (!activeProvider || !activeModel) {
       setError('请先在设置中添加供应商和模型')
       return
@@ -1280,6 +1311,10 @@ export default function App() {
     if (loadingConversation) return
     const targetId = activeIdRef.current || uid()
     if (runsRef.current.has(targetId)) return
+    if (compactingRef.current.has(targetId)) {
+      setNotice('正在压缩，稍后再试')
+      return
+    }
     const idx = messages.map((m) => m.role).lastIndexOf('user')
     if (idx < 0) return
     const base = messages.slice(0, idx + 1)
@@ -1293,6 +1328,10 @@ export default function App() {
     if (loadingConversation || !text.trim()) return
     const targetId = activeIdRef.current || uid()
     if (runsRef.current.has(targetId)) return
+    if (compactingRef.current.has(targetId)) {
+      setNotice('正在压缩，稍后再试')
+      return
+    }
     const idx = messages.findIndex((m) => m.id === id)
     if (idx < 0) return
     const original = messages[idx]
@@ -1333,30 +1372,46 @@ export default function App() {
 
   const compactActive = async () => {
     const id = activeIdRef.current
-    if (!id || busy || loadingConversation || messages.length < 4) return
+    if (!id) {
+      setNotice('当前对话还没有开始')
+      return
+    }
+    if (runsRef.current.has(id) || busy) {
+      setNotice('正在生成，稍后再试')
+      return
+    }
+    if (compacting || loadingConversation) return
+    if (messages.length < 4) {
+      setNotice('对话太短（至少 4 条消息）')
+      return
+    }
+    if (compactingRef.current.has(id)) return
     const window = activeModel
       ? activeModel.contextWindow ??
         inferModelMeta(activeModel.model, activeProvider?.protocol ?? 'openai-chat').contextWindow
       : 0
-    let next: Message[] | null
+    setError('')
+    setNotice('正在压缩较早的对话历史…')
+    markCompacting(id, true)
     try {
-      next = await compactConversation(messages, window, true)
-    } catch (e) {
-      setError(`压缩失败：${String(e)}`)
-      return
-    }
-    if (!next) {
-      setNotice('对话太短或没有可压缩的内容')
-      return
-    }
-    setMessages(next)
-    try {
+      const next = await compactConversation(messages, window, true)
+      if (!next) {
+        setNotice('对话太短或没有可压缩的内容')
+        return
+      }
+      // Do not paint a transcript the user has already navigated away from.
+      if (activeIdRef.current === id) setMessages(next)
       const existingTitle = conversations.find((c) => c.id === id)?.title?.trim()
       await api.saveConversation(id, existingTitle || '新对话', JSON.stringify(next))
       await reloadConversations()
       setNotice('已压缩较早的对话历史')
     } catch (e) {
-      setError(`压缩失败：${String(e)}`)
+      setNotice('')
+      setError(`压缩失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      // Keep the guard until the compacted transcript is persisted, otherwise
+      // a send between the summary and the save can be overwritten.
+      markCompacting(id, false)
     }
   }
 
@@ -1939,9 +1994,15 @@ export default function App() {
                 <span className="conv-actions">
                   <button
                     className="icon-btn conv-del"
-                    disabled={runningIds.has(c.id)}
+                    disabled={runningIds.has(c.id) || compactingIds.has(c.id)}
                     aria-label="归档对话"
-                    title="归档"
+                    title={
+                      compactingIds.has(c.id)
+                        ? '压缩期间不可归档'
+                        : runningIds.has(c.id)
+                          ? '生成期间不可归档'
+                          : '归档'
+                    }
                     onClick={(e) => {
                       e.stopPropagation()
                       void archiveConversation(c.id)
@@ -2056,7 +2117,8 @@ export default function App() {
             contextLabel={contextLabel}
             genLabel={genLabel}
             onCompact={() => void compactActive()}
-            canCompact={messages.length >= 4 && !busy && !loadingConversation}
+            canCompact={messages.length > 0 && !busy && !compacting && !loadingConversation}
+            compacting={compacting}
           />
         )}
 

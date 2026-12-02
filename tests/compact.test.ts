@@ -48,7 +48,8 @@ describe('context compaction', () => {
     })
     expect(next?.slice(1)).toEqual(messages.slice(compactSplitIndex(messages, 300)))
     expect(completeMock).toHaveBeenCalledTimes(1)
-    expect(completeMock.mock.calls[0][4]).toEqual({ reasoning: 'off' })
+    expect(completeMock.mock.calls[0][4]).toMatchObject({ reasoning: 'off' })
+    expect(completeMock.mock.calls[0][4]).toHaveProperty('signal')
     expect(completeMock.mock.calls[0][0]).toContain('只输出摘要正文')
   })
 
@@ -56,6 +57,61 @@ describe('context compaction', () => {
     const messages = Array.from({ length: 8 }, (_, i) => msg(i, 'abcd'))
     // A huge token budget alone would keep everything; the count cap forces a split.
     expect(compactSplitIndex(messages, 100_000, 4)).toBe(messages.length - 4)
+  })
+
+  it('compacts when the latest message alone exceeds the tail budget', () => {
+    const messages = [
+      msg(0, 'a'.repeat(400)),
+      msg(1, 'b'.repeat(400)),
+      msg(2, 'c'.repeat(400)),
+      // ~1000 estimated tokens, above the 300-token tail budget.
+      msg(3, 'd'.repeat(4000)),
+    ]
+    // Keeping the last turn is fine; refusing to summarize the prefix is not.
+    expect(compactSplitIndex(messages, 300)).toBe(3)
+  })
+
+  it('manual compaction also keeps a one-message tail', () => {
+    const messages = Array.from({ length: 8 }, (_, i) => msg(i, 'x'.repeat(4000)))
+    // Each message is ~1000 tokens; the 1200-token budget fits only the last one.
+    expect(compactSplitIndex(messages, 1200, 4)).toBe(7)
+  })
+
+  it('compacts a single large first message in automatic mode', () => {
+    const messages = [
+      msg(0, 'a'.repeat(4000)),
+      msg(1, 'b'.repeat(400)),
+      msg(2, 'c'.repeat(400)),
+      msg(3, 'd'.repeat(400)),
+    ]
+    // The recent tail fits the budget, but the large first message is worth
+    // summarizing on its own.
+    expect(compactSplitIndex(messages, 300)).toBe(1)
+  })
+
+  it('skips automatic compaction when the only prefix is tiny', () => {
+    const messages = [
+      msg(0, 'a'.repeat(40)),
+      msg(1, 'b'.repeat(400)),
+      msg(2, 'c'.repeat(400)),
+      msg(3, 'd'.repeat(400)),
+    ]
+    // A summary would not save meaningfully; leave the transcript alone.
+    expect(compactSplitIndex(messages, 300)).toBe(messages.length)
+  })
+
+  it('does not report nothing to compact when the latest message is large', async () => {
+    completeMock.mockResolvedValue('摘要')
+    const messages = [
+      msg(0, 'a'.repeat(400)),
+      msg(1, 'b'.repeat(400)),
+      msg(2, 'c'.repeat(400)),
+      msg(3, 'd'.repeat(4000)),
+    ]
+    const next = await compactMessages(messages, cfg, 'fake-model', { keepTokens: 300 })
+    expect(next).not.toBeNull()
+    expect(next?.[0]).toMatchObject({ kind: 'summary' })
+    expect(next?.slice(1)).toEqual([messages[3]])
   })
 
   it('does nothing when the model returns no summary', async () => {

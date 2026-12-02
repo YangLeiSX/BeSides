@@ -12,7 +12,12 @@ export interface CompactOptions {
   keepTokens?: number
   /** Also cap the verbatim tail by message count (used by manual compaction). */
   keepMessages?: number
+  /** Abort the summary request after this many ms. */
+  timeoutMs?: number
 }
+
+/** A summary is a single bounded call; never let a dead gateway hang the UI. */
+const DEFAULT_TIMEOUT_MS = 90_000
 
 /**
  * Index of the first message kept verbatim. The prefix before it becomes the
@@ -38,9 +43,16 @@ export function compactSplitIndex(
     // Manual compaction may summarize even a single older turn.
     start = Math.max(start, messages.length - Math.max(2, keepMessages), 1)
   }
-  // Need at least two messages on each side for an automatic summary.
-  const minPrefix = keepMessages === undefined ? 2 : 1
-  if (start < minPrefix || messages.length - start < 2) return messages.length
+  // Keep the latest message verbatim. A huge latest message must not make the
+  // whole transcript uncompressible, and a single large older message is
+  // enough to justify a summary; a tiny prefix is not worth a model call.
+  const prefixTokens = messages
+    .slice(0, start)
+    .reduce((total, message) => total + messageTokens(message), 0)
+  const minPrefixTokens = keepMessages === undefined ? 200 : 0
+  if (start < 1 || start >= messages.length || prefixTokens < minPrefixTokens) {
+    return messages.length
+  }
   return start
 }
 
@@ -87,18 +99,33 @@ export async function compactMessages(
     '---',
     prefix,
   ].join('\n')
-  const summary = (
-    await complete(prompt, cfg, model, options.maxTokens ?? 1000, { reasoning: 'off' })
-  ).trim()
-  if (!summary) return null
-  return [
-    {
-      id: uid(),
-      role: 'assistant',
-      kind: 'summary',
-      parts: [{ type: 'text', text: summary }],
-      createdAt: Date.now(),
-    },
-    ...messages.slice(split),
-  ]
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const summary = (
+      await complete(prompt, cfg, model, options.maxTokens ?? 1000, {
+        reasoning: 'off',
+        signal: controller.signal,
+      })
+    ).trim()
+    if (!summary) return null
+    return [
+      {
+        id: uid(),
+        role: 'assistant',
+        kind: 'summary',
+        parts: [{ type: 'text', text: summary }],
+        createdAt: Date.now(),
+      },
+      ...messages.slice(split),
+    ]
+  } catch (e) {
+    if (controller.signal.aborted) {
+      throw new Error(`压缩超时（${Math.round(timeoutMs / 1000)} 秒）`, { cause: e })
+    }
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
 }

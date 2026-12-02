@@ -5,6 +5,8 @@ import type { ReasoningEffort } from '../types'
 export interface CompleteOptions {
   /** Background jobs pass `off` so a reasoning model does not spend seconds thinking. */
   reasoning?: ReasoningEffort
+  /** Abort the request; compaction uses this for a hard timeout. */
+  signal?: AbortSignal
 }
 
 function reasoningFields(
@@ -69,7 +71,12 @@ export async function complete(
           ...extra,
         }
 
-  const res = await fetchFn(url, { method: 'POST', headers, body: JSON.stringify(body) })
+  const res = await fetchFn(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: options.signal,
+  })
   if (!res.ok) throw new Error(`complete HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)
   const json = (await res.json()) as {
     content?: Array<{ type?: string; text?: string }>
