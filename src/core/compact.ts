@@ -10,6 +10,8 @@ export interface CompactOptions {
   maxTokens?: number
   /** Token budget for the recent messages kept verbatim after the summary. */
   keepTokens?: number
+  /** Also cap the verbatim tail by message count (used by manual compaction). */
+  keepMessages?: number
 }
 
 /**
@@ -17,7 +19,11 @@ export interface CompactOptions {
  * summary; the tail stays in the transcript so the model still sees the latest
  * turns exactly as they were.
  */
-export function compactSplitIndex(messages: Message[], keepTokens: number): number {
+export function compactSplitIndex(
+  messages: Message[],
+  keepTokens: number,
+  keepMessages?: number,
+): number {
   if (messages.length < 4) return messages.length
   const budget = Math.max(200, keepTokens)
   let start = messages.length
@@ -28,8 +34,13 @@ export function compactSplitIndex(messages: Message[], keepTokens: number): numb
     used += tokens
     start = i
   }
-  // Need at least two messages on each side for the summary to be meaningful.
-  if (start < 2 || messages.length - start < 2) return messages.length
+  if (keepMessages !== undefined) {
+    // Manual compaction may summarize even a single older turn.
+    start = Math.max(start, messages.length - Math.max(2, keepMessages), 1)
+  }
+  // Need at least two messages on each side for an automatic summary.
+  const minPrefix = keepMessages === undefined ? 2 : 1
+  if (start < minPrefix || messages.length - start < 2) return messages.length
   return start
 }
 
@@ -63,7 +74,7 @@ export async function compactMessages(
   model: string,
   options: CompactOptions = {},
 ): Promise<Message[] | null> {
-  const split = compactSplitIndex(messages, options.keepTokens ?? 4000)
+  const split = compactSplitIndex(messages, options.keepTokens ?? 4000, options.keepMessages)
   if (split >= messages.length) return null
   const prefix = serializePrefix(messages.slice(0, split))
   if (!prefix) return null

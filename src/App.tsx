@@ -576,17 +576,17 @@ export default function App() {
   const compactConversation = async (
     msgs: Message[],
     contextWindow: number,
+    force = false,
   ): Promise<Message[] | null> => {
     await keychainReady()
     const provider = utilitySelection ? hydrateProvider(utilitySelection.provider) : activeProvider
     const model = (utilityModel?.model ?? activeModel?.model ?? '').trim()
-    if (!provider || !model) return null
-    const keepTokens = Math.max(400, Math.floor((contextWindow || 131072) * 0.3))
-    try {
-      return await compactMessages(msgs, provider, model, { keepTokens })
-    } catch {
-      return null
-    }
+    if (!provider || !model) throw new Error('未配置可用的后台模型')
+    const keepTokens = force ? 1200 : Math.max(400, Math.floor((contextWindow || 131072) * 0.3))
+    return compactMessages(msgs, provider, model, {
+      keepTokens,
+      ...(force ? { keepMessages: 4 } : {}),
+    })
   }
 
   const openConversation = async (id: string, focusMsgId = '') => {
@@ -1328,9 +1328,15 @@ export default function App() {
       ? activeModel.contextWindow ??
         inferModelMeta(activeModel.model, activeProvider?.protocol ?? 'openai-chat').contextWindow
       : 0
-    const next = await compactConversation(messages, window)
+    let next: Message[] | null
+    try {
+      next = await compactConversation(messages, window, true)
+    } catch (e) {
+      setError(`压缩失败：${String(e)}`)
+      return
+    }
     if (!next) {
-      setError('压缩失败：请检查后台模型配置或服务')
+      setNotice('对话太短或没有可压缩的内容')
       return
     }
     setMessages(next)

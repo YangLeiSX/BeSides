@@ -52,6 +52,12 @@ describe('context compaction', () => {
     expect(completeMock.mock.calls[0][0]).toContain('只输出摘要正文')
   })
 
+  it('can force a short tail for manual compaction', () => {
+    const messages = Array.from({ length: 8 }, (_, i) => msg(i, 'abcd'))
+    // A huge token budget alone would keep everything; the count cap forces a split.
+    expect(compactSplitIndex(messages, 100_000, 4)).toBe(messages.length - 4)
+  })
+
   it('does nothing when the model returns no summary', async () => {
     completeMock.mockResolvedValue('   ')
     const messages = Array.from({ length: 8 }, (_, i) => msg(i, 'z'.repeat(300)))
