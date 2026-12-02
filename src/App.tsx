@@ -1627,7 +1627,13 @@ export default function App() {
     let total = estimateTokens(settings.systemPrompt)
     if (settings.enableMemory && settings.enableMemoryTools) total += estimateTokens(MEMORY_RULES_ZH)
     total += estimateTokens(buildMemoryXml(memories as unknown as MemoryEntry[]))
-    for (const message of messages) total += messageTokens(message)
+    // The `streaming` placeholder is this round's output, not the input that
+    // is sent to the model — exclude it so the ratio matches the compacted
+    // request context (and the auto-compaction check in runChat).
+    for (const message of messages) {
+      if (message.id === 'streaming') continue
+      total += messageTokens(message)
+    }
     return total
   }, [
     activeModel,
