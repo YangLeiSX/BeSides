@@ -35,6 +35,7 @@ import {
   readStoredKey,
 } from './core/secrets'
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
+import { buildIdentityPrompt, composeSystemPrompt } from './core/identity'
 import {
   buildMemoryXml,
   MEMORY_RULES_ZH,
@@ -214,6 +215,8 @@ export default function App() {
   const activeProvider = activeSelection
     ? hydrateProvider(activeSelection.provider)
     : undefined
+  const activeProviderName = activeProvider?.name ?? ''
+  const activeProviderProtocol = activeProvider?.protocol
   const activeModel = activeSelection?.model
   const utilitySelection = settings.utilityModelId
     ? findModelSelection(settings, settings.utilityModelId)
@@ -806,7 +809,14 @@ export default function App() {
     const saveTitle = existingTitle || initialTitle
     const memoryXml = buildMemoryXml(memories as unknown as MemoryEntry[])
     const memoryRules = settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : ''
-    const systemText = [settings.systemPrompt, memoryRules, memoryXml].filter(Boolean).join('\n')
+    // The identity block is implicit: it names the app and the active
+    // provider/model, and must stay ahead of what the user can edit.
+    const systemText = composeSystemPrompt(
+      buildIdentityPrompt(provider.name, model.model, provider.protocol),
+      settings.systemPrompt,
+      memoryRules,
+      memoryXml,
+    )
     try {
       await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
       await reloadConversations()
@@ -1630,9 +1640,15 @@ export default function App() {
     : 0
   const contextUsed = useMemo(() => {
     if (!activeModel) return 0
-    let total = estimateTokens(settings.systemPrompt)
-    if (settings.enableMemory && settings.enableMemoryTools) total += estimateTokens(MEMORY_RULES_ZH)
-    total += estimateTokens(buildMemoryXml(memories as unknown as MemoryEntry[]))
+    // Same composition as runChat, so the header ratio matches the real request.
+    let total = estimateTokens(
+      composeSystemPrompt(
+        buildIdentityPrompt(activeProviderName, activeModel.model, activeProviderProtocol),
+        settings.systemPrompt,
+        settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : '',
+        buildMemoryXml(memories as unknown as MemoryEntry[]),
+      ),
+    )
     // The `streaming` placeholder is this round's output, not the input that
     // is sent to the model — exclude it so the ratio matches the compacted
     // request context (and the auto-compaction check in runChat).
@@ -1643,6 +1659,8 @@ export default function App() {
     return total
   }, [
     activeModel,
+    activeProviderName,
+    activeProviderProtocol,
     messages,
     settings.systemPrompt,
     settings.enableMemory,
