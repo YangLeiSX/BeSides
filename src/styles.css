@@ -517,6 +517,12 @@ select {
   color: var(--text-3);
 }
 
+.field-hint a {
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid var(--accent-line);
+}
+
 .badge {
   display: inline-flex;
   align-items: center;

@@ -123,6 +123,7 @@ import { McpPage } from './pages/McpPage'
 import { KbPage } from './pages/KbPage'
 import { MemoryPage } from './pages/MemoryPage'
 import { IN_TAURI } from './core/env'
+import { checkForUpdate, type UpdateCheck } from './core/update'
 
 
 /** A conversation that is currently generating; kept while the user browses elsewhere. */
@@ -198,6 +199,8 @@ export default function App() {
   const [compactingIds, setCompactingIds] = useState<Set<string>>(new Set())
   const [genMetrics, setGenMetrics] = useState<Record<string, GenerationMetrics>>({})
   const [appVersion, setAppVersion] = useState('')
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   // The composer is busy only for the conversation on screen; other runs
   // continue in the background and keep their own transcript.
   const busy = activeId ? runningIds.has(activeId) : false
@@ -380,6 +383,16 @@ export default function App() {
       .then(setAppVersion)
       .catch(() => undefined)
   }, [])
+
+  const checkUpdate = async () => {
+    if (!appVersion || checkingUpdate) return
+    setCheckingUpdate(true)
+    try {
+      setUpdateCheck(await checkForUpdate(appVersion))
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
 
   useEffect(() => {
     const el = messagesRef.current
@@ -2510,6 +2523,10 @@ export default function App() {
             removeProvider={removeProvider}
             fetchModels={fetchModels}
             detectModel={detectModel}
+            appVersion={appVersion}
+            updateCheck={updateCheck}
+            checkingUpdate={checkingUpdate}
+            onCheckUpdate={() => void checkUpdate()}
           />
         )}
 

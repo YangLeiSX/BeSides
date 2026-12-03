@@ -1,4 +1,4 @@
-import { useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { clampImageTurns, IMAGE_KEEP_MAX, IMAGE_KEEP_MIN } from '../core/images'
 import { inferModelMeta } from '../core/model-meta'
 import type { ProviderConfig } from '../core/providers'
@@ -11,8 +11,30 @@ import {
   storeKey,
 } from '../core/secrets'
 import type { ReasoningEffort } from '../core/types'
+import { IN_TAURI } from '../core/env'
+import { RELEASES_PAGE, type UpdateCheck } from '../core/update'
 import { Field, Section } from '../ui/Form'
 import { Icon } from '../ui/Icon'
+
+/** Plain anchor in the browser preview, system browser via opener in Tauri. */
+function ExternalLink({ href, children }: { href: string; children: ReactNode }) {
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      onClick={(event) => {
+        if (!IN_TAURI) return
+        event.preventDefault()
+        void import('@tauri-apps/plugin-opener')
+          .then((mod) => mod.openUrl(href))
+          .catch(() => window.open(href, '_blank', 'noreferrer'))
+      }}
+    >
+      {children}
+    </a>
+  )
+}
 
 export function SettingsPage({
   settings,
@@ -30,6 +52,10 @@ export function SettingsPage({
   removeProvider,
   fetchModels,
   detectModel,
+  appVersion,
+  updateCheck,
+  checkingUpdate,
+  onCheckUpdate,
 }: {
   settings: Settings
   setSettings: Dispatch<SetStateAction<Settings>>
@@ -46,6 +72,10 @@ export function SettingsPage({
   removeProvider: (providerId: string) => void
   fetchModels: (p: ProviderSetting) => Promise<void>
   detectModel: (p: ProviderSetting, m: ModelSetting) => Promise<void>
+  appVersion: string
+  updateCheck: UpdateCheck | null
+  checkingUpdate: boolean
+  onCheckUpdate: () => void
 }) {
   // Keys are never written to localStorage: the input is a one-shot draft that
   // commits to the OS credential store on blur; settings keep only the sentinel.
@@ -96,6 +126,39 @@ export function SettingsPage({
                 <h2>设置</h2>
                 <p>模型、后台任务与知识库的默认配置</p>
               </div>
+
+              <Section
+                title="更新"
+                desc="检测 GitHub Releases 上的新版本；下载安装仍需手动完成"
+                actions={
+                  <button
+                    className="btn"
+                    disabled={!appVersion || checkingUpdate}
+                    onClick={onCheckUpdate}
+                  >
+                    {checkingUpdate ? '检查中…' : '检查更新'}
+                  </button>
+                }
+              >
+                <div className="field-hint">当前版本：{appVersion || '未知'}</div>
+                {updateCheck?.status === 'available' && (
+                  <div className="field-hint">
+                    发现 v{updateCheck.version}
+                    {updateCheck.notes ? `：${updateCheck.notes}` : ''} ·{' '}
+                    <ExternalLink href={updateCheck.url}>前往下载</ExternalLink>
+                  </div>
+                )}
+                {updateCheck?.status === 'current' && (
+                  <div className="field-hint">已是最新版本</div>
+                )}
+                {updateCheck?.status === 'unknown' && (
+                  <div className="field-hint">
+                    暂时无法检查更新，可前往{' '}
+                    <ExternalLink href={RELEASES_PAGE}>Releases 页面</ExternalLink>{' '}
+                    查看
+                  </div>
+                )}
+              </Section>
 
               <Section
                 title="供应商"
