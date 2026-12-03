@@ -8,6 +8,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use store::Store;
 use tauri::{Manager, State};
+use tauri_plugin_window_state::StateFlags;
+
+/// Geometry only. VISIBLE is deliberately excluded: if a future tray-hide is
+/// added, persisting it would make the next launch start with no window.
+const WINDOW_STATE_FLAGS: StateFlags = StateFlags::POSITION
+    .union(StateFlags::SIZE)
+    .union(StateFlags::MAXIMIZED);
 
 /// Resolve the `.env` file: use the requested path when it exists, otherwise fall back
 /// to the app data dir, the executable dir, the working dir and its parent.
@@ -608,6 +615,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_dialog::init())
+        // Remember geometry only. Never persist VISIBLE: a future tray-hide
+        // would otherwise make the next launch start with no window at all.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(WINDOW_STATE_FLAGS)
+                .build(),
+        )
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -688,4 +702,17 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_state_flags_never_persist_visibility() {
+        assert!(!WINDOW_STATE_FLAGS.contains(StateFlags::VISIBLE));
+        assert!(WINDOW_STATE_FLAGS.contains(StateFlags::POSITION));
+        assert!(WINDOW_STATE_FLAGS.contains(StateFlags::SIZE));
+        assert!(WINDOW_STATE_FLAGS.contains(StateFlags::MAXIMIZED));
+    }
 }
