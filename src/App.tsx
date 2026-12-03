@@ -260,6 +260,8 @@ export default function App() {
   const drainRef = useRef<(id: string, base: Message[], reason: DrainReason, title: string) => void>(
     () => undefined,
   )
+  /** Serializes writes that can change the last-active pointer. */
+  const sessionWriteRef = useRef<Promise<void>>(Promise.resolve())
   /** A just-created KB id that must survive the stale `bases` state. */
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -656,6 +658,36 @@ export default function App() {
     if (dropOutbox(outbox, id)) bumpOutbox()
   }
 
+  /**
+   * Persist the active conversation when it changes. Never defer this to an
+   * exit hook: async IPC from a closing webview is not guaranteed to land.
+   * Both this and focused saves share one queue so a slow save cannot land
+   * after a later switch and pull the pointer back to the old conversation.
+   */
+  const rememberActive = (id: string | null) => {
+    const job = sessionWriteRef.current.then(() => api.setLastActiveConversation(id))
+    sessionWriteRef.current = job.then(
+      () => undefined,
+      () => undefined,
+    )
+  }
+
+  /** A focused save remembers the conversation; a background save does not. */
+  const persistConversation = (
+    id: string,
+    title: string,
+    json: string,
+    remember: boolean,
+  ): Promise<void> => {
+    if (!remember) return api.saveConversation(id, title, json, false)
+    const job = sessionWriteRef.current.then(() => api.saveConversation(id, title, json, true))
+    sessionWriteRef.current = job.then(
+      () => undefined,
+      () => undefined,
+    )
+    return job
+  }
+
   const cancelManualCompaction = (id: string) =>
     cancelCompactionTask(compactionTasksRef.current.get(id))
 
@@ -689,6 +721,7 @@ export default function App() {
     const live = runsRef.current.get(id)
     if (live) {
       activeIdRef.current = id
+      rememberActive(id)
       setLoadingConversation(false)
       setActiveId(id)
       markFollowing(!focusMsgId)
@@ -707,6 +740,7 @@ export default function App() {
       const parsed = raw ? (JSON.parse(raw) as Message[]) : []
       if (!Array.isArray(parsed)) throw new Error('会话数据格式无效')
       activeIdRef.current = id
+      if (raw !== null) rememberActive(id)
       // A history jump reads from the middle; following would fight the jump.
       markFollowing(!focusMsgId)
       setActiveId(id)
@@ -719,9 +753,30 @@ export default function App() {
     }
   }
 
+  /** One-shot boot restore. A user action before the IPC lands always wins. */
+  const bootRestoreRef = useRef(false)
+  useEffect(() => {
+    if (bootRestoreRef.current) return
+    bootRestoreRef.current = true
+    if (import.meta.env.VITE_BESIDES_SELFTEST === '1') return
+    const token = loadTokenRef.current
+    void (async () => {
+      try {
+        const id = await api.loadActiveConversation()
+        if (token !== loadTokenRef.current || activeIdRef.current) return
+        if (id) await openConversation(id)
+      } catch {
+        // Best-effort: a failed restore leaves the empty composer usable.
+      }
+    })()
+    // The once-per-launch ref makes re-running on renders impossible.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const newConversation = () => {
     loadTokenRef.current += 1
     activeIdRef.current = ''
+    rememberActive(null)
     setLoadingConversation(false)
     setActiveId('')
     markFollowing(true)
@@ -736,6 +791,7 @@ export default function App() {
     if (activeIdRef.current) void abortRun(activeIdRef.current)
     loadTokenRef.current += 1
     activeIdRef.current = ''
+    rememberActive(null)
     setLoadingConversation(false)
     setActiveId('')
     markFollowing(true)
@@ -757,6 +813,7 @@ export default function App() {
     await cancelManualCompaction(id)
     clearOutbox(id)
     await api.setConversationState([id], 'archive')
+    if (id === activeIdRef.current) rememberActive(null)
     await reloadConversations()
     setNotice('已归档，可在「历史与归档」中找回')
   }
@@ -779,6 +836,7 @@ export default function App() {
     setHistoryConfirm('')
     if (action === 'trash' && ids.includes(activeId)) resetActiveConversation()
     if (action === 'purge' && ids.includes(activeId)) resetActiveConversation()
+    if (action === 'archive' && ids.includes(activeIdRef.current)) rememberActive(null)
     await reloadConversations()
     setNotice(
       action === 'purge'
@@ -932,6 +990,8 @@ export default function App() {
     // id before the first token, so switching away and back can find it.
     if (shouldFocusRun(targetId, activeIdRef.current, focus)) {
       activeIdRef.current = targetId
+      // A brand-new chat has no `openConversation` call to remember it.
+      rememberActive(targetId)
       setActiveId(targetId)
       // Sending is an explicit request to watch the new output.
       markFollowing(true)
@@ -1015,7 +1075,12 @@ export default function App() {
     const toolSchemas = buildToolSchemas()
     lifecycle.persisting = true
     try {
-      await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
+      await persistConversation(
+        targetId,
+        saveTitle,
+        JSON.stringify(convo),
+        activeIdRef.current === targetId,
+      )
     } catch {
       // The final save reports failures; keep streaming meanwhile.
     } finally {
@@ -1417,7 +1482,12 @@ export default function App() {
       if (shouldPersistRun(lifecycle)) {
         lifecycle.persisting = true
         try {
-          await api.saveConversation(targetId, saveTitle, JSON.stringify(convo))
+          await persistConversation(
+            targetId,
+            saveTitle,
+            JSON.stringify(convo),
+            activeIdRef.current === targetId,
+          )
         } catch (e) {
           if (activeIdRef.current === targetId) setError(`会话保存失败: ${String(e)}`)
         } finally {
@@ -1637,7 +1707,7 @@ export default function App() {
     const slice = messages.slice(0, idx + 1)
     const newId = uid()
     const title = messageText(slice[idx]).slice(0, 30) || '分支对话'
-    await api.saveConversation(newId, title, JSON.stringify(slice))
+    await persistConversation(newId, title, JSON.stringify(slice), true)
     loadTokenRef.current += 1
     activeIdRef.current = newId
     setLoadingConversation(false)
@@ -1684,7 +1754,12 @@ export default function App() {
       // Do not paint a transcript the user has already navigated away from.
       if (activeIdRef.current === id) setMessages(next)
       const existingTitle = conversations.find((c) => c.id === id)?.title?.trim()
-      await api.saveConversation(id, existingTitle || '新对话', JSON.stringify(next))
+      await persistConversation(
+        id,
+        existingTitle || '新对话',
+        JSON.stringify(next),
+        activeIdRef.current === id,
+      )
       await reloadConversations()
       setNotice('已压缩较早的对话历史')
     } catch (e) {

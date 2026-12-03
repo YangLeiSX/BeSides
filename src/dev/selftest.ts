@@ -181,7 +181,7 @@ export async function runHistoryProbe(embedding: Settings['embedding']): Promise
         createdAt: Date.now(),
       },
     ]
-    await api.saveConversation(id, '自测历史检索', JSON.stringify(convo))
+    await api.saveConversation(id, '自测历史检索', JSON.stringify(convo), true)
     const activeRows = await api.listConversations('active')
     lines.push(`saved=${activeRows.find((c) => c.id === id)?.messageCount ?? 'missing'}`)
 

@@ -105,6 +105,7 @@ export function resultText(value: unknown): string {
 interface LocalDb {
   conversations: Conversation[]
   conversationJson: Record<string, string>
+  lastActiveId?: string | null
   servers: McpServerConfig[]
   bases: KnowledgeBase[]
   chunks: Array<{
@@ -121,6 +122,7 @@ const DB_KEY = 'besides.browserdb.v1'
 const EMPTY_DB: LocalDb = {
   conversations: [],
   conversationJson: {},
+  lastActiveId: null,
   servers: [],
   bases: [],
   chunks: [],
@@ -185,6 +187,19 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       }
       return (db.conversationJson[id] ?? null) as T
     }
+    case 'load_active_conversation': {
+      const active = db.conversations.filter((c) => !c.archivedAt && !c.deletedAt)
+      const remembered = active.find((c) => c.id === db.lastActiveId)
+      return (remembered?.id ??
+        [...active].sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))[0]?.id ??
+        null) as T
+    }
+    case 'set_last_active_conversation': {
+      db.lastActiveId =
+        typeof args.id === 'string' && args.id.trim() ? args.id.trim() : null
+      writeDb(db)
+      return undefined as T
+    }
     case 'save_conversation': {
       const id = String(args.id)
       const now = Date.now()
@@ -201,6 +216,7 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
         ...db.conversations.filter((c) => c.id !== id),
       ]
       db.conversationJson[id] = String(args.json)
+      if (args.remember !== false) db.lastActiveId = id
       writeDb(db)
       return undefined as T
     }
@@ -373,8 +389,11 @@ export const api = {
     call<Conversation[]>('list_conversations', { view }),
   getConversation: (id: string, includeTrash = false) =>
     call<string | null>('get_conversation', { id, includeTrash }),
-  saveConversation: (id: string, title: string, json: string) =>
-    call<void>('save_conversation', { id, title, json }),
+  saveConversation: (id: string, title: string, json: string, remember: boolean) =>
+    call<void>('save_conversation', { id, title, json, remember }),
+  loadActiveConversation: () => call<string | null>('load_active_conversation'),
+  setLastActiveConversation: (id: string | null) =>
+    call<void>('set_last_active_conversation', { id }),
   renameConversation: (id: string, title: string) => call<void>('rename_conversation', { id, title }),
   setConversationState: (ids: string[], action: 'archive' | 'unarchive' | 'trash' | 'restore') =>
     call<number>('conversations_set_state', { ids, action }),

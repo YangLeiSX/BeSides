@@ -104,16 +104,32 @@ async fn save_conversation(
     id: String,
     title: String,
     json: String,
+    remember: bool,
     store: State<'_, Arc<Store>>,
 ) -> Result<(), String> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         store
-            .save_conversation(&id, &title, &json)
+            .save_conversation(&id, &title, &json, remember)
             .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn load_active_conversation(store: State<'_, Arc<Store>>) -> Result<Option<String>, String> {
+    store.load_active_conversation().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_last_active_conversation(
+    id: Option<String>,
+    store: State<'_, Arc<Store>>,
+) -> Result<(), String> {
+    store
+        .set_last_active_conversation(id.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -654,6 +670,8 @@ pub fn run() {
             list_conversations,
             get_conversation,
             save_conversation,
+            load_active_conversation,
+            set_last_active_conversation,
             rename_conversation,
             conversations_set_state,
             conversations_purge,

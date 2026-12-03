@@ -50,9 +50,14 @@ pub struct IndexStats {
 /// How long trashed conversations stay restorable.
 pub const TRASH_RETENTION_DAYS: i64 = 30;
 
-/// Current on-disk schema version. Bump this and append a matching
-/// `if version < N` block in `migrate` whenever the schema changes.
-pub const SCHEMA_VERSION: i64 = 1;
+// Current on-disk schema version is 2. Append an `if version < N` block in
+// `migrate` for future changes; each block stamps its own literal version so
+// an interrupted upgrade can be resumed on the next open.
+
+/// Single-row application state. The last active conversation is written when
+/// the user switches conversations (and in `save_conversation`'s transaction),
+/// never at exit: async IPC from a closing webview is not reliable.
+const LAST_ACTIVE_CONVERSATION_KEY: &str = "last_active_conversation_id";
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -91,10 +96,11 @@ pub struct Store {
 /// the v1 statements must stay idempotent (`IF NOT EXISTS` / `ensure_column`)
 /// for old installs to converge on first open. Append one `if version < N`
 /// block per future change; never rewrite an old block.
-fn migrate(conn: &Connection) -> Result<()> {
+fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < 1 {
-        conn.execute_batch(
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL,
                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, json TEXT NOT NULL
@@ -118,15 +124,15 @@ fn migrate(conn: &Connection) -> Result<()> {
                 status TEXT NOT NULL, related TEXT, created_at INTEGER NOT NULL
              );",
         )?;
-        ensure_column(conn, "conversations", "archived_at", "INTEGER")?;
-        ensure_column(conn, "conversations", "deleted_at", "INTEGER")?;
-        ensure_column(conn, "conversations", "indexed_at", "INTEGER")?;
-        ensure_column(conn, "memories", "updated_at", "INTEGER")?;
-        conn.execute(
+        ensure_column(&tx, "conversations", "archived_at", "INTEGER")?;
+        ensure_column(&tx, "conversations", "deleted_at", "INTEGER")?;
+        ensure_column(&tx, "conversations", "indexed_at", "INTEGER")?;
+        ensure_column(&tx, "memories", "updated_at", "INTEGER")?;
+        tx.execute(
             "UPDATE memories SET updated_at = created_at WHERE updated_at IS NULL",
             [],
         )?;
-        conn.execute_batch(
+        tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_conv_deleted ON conversations(deleted_at);
              CREATE TABLE IF NOT EXISTS conv_chunks (
@@ -144,19 +150,32 @@ fn migrate(conn: &Connection) -> Result<()> {
                 conv_id UNINDEXED, msg_id UNINDEXED, role UNINDEXED, hash UNINDEXED,
                 body, tokenize='trigram'
              )";
-        if let Err(err) = conn.execute_batch(fts) {
-            conn.execute_batch(&fts.replace(", tokenize='trigram'", ""))?;
+        if let Err(err) = tx.execute_batch(fts) {
+            tx.execute_batch(&fts.replace(", tokenize='trigram'", ""))?;
             let _ = err;
         }
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        // Stamp the version this block actually creates, not the newest one,
+        // so an interrupted upgrade can still be completed on the next open.
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+    }
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+             );",
+        )?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
     }
     Ok(())
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        migrate(&conn)?;
+        let mut conn = Connection::open(path)?;
+        migrate(&mut conn)?;
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -254,7 +273,73 @@ impl Store {
         Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
     }
 
-    pub fn save_conversation(&self, id: &str, title: &str, json: &str) -> Result<()> {
+    /// The conversation to reopen on the next launch. `None` clears the key so
+    /// startup falls back to the most recently updated active conversation.
+    pub fn set_last_active_conversation(&self, id: Option<&str>) -> Result<()> {
+        let conn = self.conn()?;
+        match id {
+            Some(id) if !id.trim().is_empty() => {
+                conn.execute(
+                    "INSERT INTO app_state (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![LAST_ACTIVE_CONVERSATION_KEY, id.trim()],
+                )?;
+            }
+            _ => {
+                conn.execute(
+                    "DELETE FROM app_state WHERE key = ?1",
+                    params![LAST_ACTIVE_CONVERSATION_KEY],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Prefer the remembered conversation, but never restore an archived or
+    /// trashed one. With no valid key, fall back to the newest active row.
+    pub fn load_active_conversation(&self) -> Result<Option<String>> {
+        let conn = self.conn()?;
+        let remembered: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?1",
+                params![LAST_ACTIVE_CONVERSATION_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = remembered {
+            let still_active: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM conversations
+                     WHERE id = ?1 AND archived_at IS NULL AND deleted_at IS NULL",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if still_active.is_some() {
+                return Ok(Some(id));
+            }
+        }
+        let latest: Option<String> = conn
+            .query_row(
+                "SELECT id FROM conversations
+                 WHERE archived_at IS NULL AND deleted_at IS NULL
+                 ORDER BY updated_at DESC, id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(latest)
+    }
+
+    /// `remember` is false for background turns: a save landing after the user
+    /// switched away must not drag the last-active pointer back to that chat.
+    pub fn save_conversation(
+        &self,
+        id: &str,
+        title: &str,
+        json: &str,
+        remember: bool,
+    ) -> Result<()> {
         let mut conn = self.conn()?;
         let now = Self::now();
         let tx = conn.transaction()?;
@@ -265,6 +350,16 @@ impl Store {
                 indexed_at=excluded.indexed_at, archived_at=NULL",
             params![id, title, now, now, json],
         )?;
+        // A focused message just landed: remember it in the same transaction so
+        // a crash between send and save cannot lose the pointer. Background
+        // saves deliberately opt out so a late write cannot undo a switch.
+        if remember {
+            tx.execute(
+                "INSERT INTO app_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![LAST_ACTIVE_CONVERSATION_KEY, id],
+            )?;
+        }
         // Titles are renamed by a background job, so index the title that actually lives
         // in the row rather than the one this save was called with.
         let stored_title: String = tx.query_row(
@@ -1251,7 +1346,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("besides-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = super::Store::open(&dir.join("test.sqlite")).unwrap();
-        store.save_conversation("c1", "title", "[]").unwrap();
+        store.save_conversation("c1", "title", "[]", true).unwrap();
         assert_eq!(store.list_conversations("active").unwrap().len(), 1);
         assert!(store.conversation_json("c1", true).unwrap().is_some());
         store.rename_conversation("c1", "新标题").unwrap();
@@ -1292,7 +1387,9 @@ mod tests {
         );
 
         // A later message save must not revert a title set by the background job.
-        store.save_conversation("c1", "新对话", "[1]").unwrap();
+        store
+            .save_conversation("c1", "新对话", "[1]", true)
+            .unwrap();
         assert_eq!(
             store.list_conversations("active").unwrap()[0].title,
             "新标题"
@@ -1408,7 +1505,9 @@ mod tests {
             {"id":"m2","role":"assistant","parts":[{"type":"text","text":"好的，先构建 release 包。"}]},
             {"id":"m3","role":"tool","parts":[{"type":"tool_result","text":"ignored"}]}
         ]"#;
-        store.save_conversation("c1", "部署记录", json).unwrap();
+        store
+            .save_conversation("c1", "部署记录", json, true)
+            .unwrap();
         let active = store.list_conversations("active").unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].message_count, 2);
@@ -1435,7 +1534,9 @@ mod tests {
         // Archived history stays searchable, otherwise old notes would disappear.
         assert!(!store.search_fts("部署", 10).unwrap().is_empty());
         // Continuing an archived conversation brings it back to 最近.
-        store.save_conversation("c1", "部署记录", json).unwrap();
+        store
+            .save_conversation("c1", "部署记录", json, true)
+            .unwrap();
         assert!(store.list_conversations("archived").unwrap().is_empty());
 
         store.set_state(&["c1".into()], "trash").unwrap();
@@ -1500,7 +1601,7 @@ mod tests {
         assert!(store.list_conversations("trash").unwrap().is_empty());
 
         // A fresh store on the same file must not duplicate or lose the index.
-        store.save_conversation("c2", "第二条", json).unwrap();
+        store.save_conversation("c2", "第二条", json, true).unwrap();
         drop(store);
         let reopened = super::Store::open(&path).unwrap();
         assert_eq!(reopened.list_conversations("active").unwrap().len(), 1);
@@ -1520,7 +1621,7 @@ mod tests {
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap()
         };
-        assert_eq!(version, super::SCHEMA_VERSION);
+        assert_eq!(version, 2);
         drop(store);
 
         // Reopening an already-migrated database must be a no-op, not a re-run.
@@ -1530,7 +1631,7 @@ mod tests {
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap()
         };
-        assert_eq!(version2, super::SCHEMA_VERSION);
+        assert_eq!(version2, 2);
     }
 
     #[test]
@@ -1560,7 +1661,7 @@ mod tests {
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap()
         };
-        assert_eq!(version, super::SCHEMA_VERSION);
+        assert_eq!(version, 2);
 
         // The lifecycle columns were backfilled onto the legacy table... (the
         // guard is scoped: `search_fts` below locks the same mutex, and a
@@ -1575,8 +1676,109 @@ mod tests {
                 )
                 .unwrap();
             assert!(archived.is_none());
+            let state_rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM app_state", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state_rows, 0);
         }
         // ...and the boot backfill made the pre-indexing row searchable.
         assert!(!store.search_fts("旧数据", 10).unwrap().is_empty());
+    }
+
+    fn fresh_store(name: &str) -> (super::Store, std::path::PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("besides-{name}-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.sqlite");
+        let _ = std::fs::remove_file(&path);
+        (super::Store::open(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn last_active_conversation_prefers_the_key_then_falls_back() {
+        let (store, _path) = fresh_store("last-active");
+        assert_eq!(store.load_active_conversation().unwrap(), None);
+
+        store.save_conversation("c1", "一", "[]", true).unwrap();
+        store.save_conversation("c2", "二", "[]", true).unwrap();
+        // Saving c2 records it as active, but an explicit switch can point elsewhere.
+        assert_eq!(
+            store.load_active_conversation().unwrap().as_deref(),
+            Some("c2")
+        );
+        store.set_last_active_conversation(Some("c1")).unwrap();
+        assert_eq!(
+            store.load_active_conversation().unwrap().as_deref(),
+            Some("c1")
+        );
+
+        // Archived and trashed rows are never restored; the newest active wins.
+        store.set_state(&["c1".into()], "archive").unwrap();
+        assert_eq!(
+            store.load_active_conversation().unwrap().as_deref(),
+            Some("c2")
+        );
+        store.set_state(&["c2".into()], "trash").unwrap();
+        assert_eq!(store.load_active_conversation().unwrap(), None);
+
+        store.set_last_active_conversation(Some("c1")).unwrap();
+        assert_eq!(store.load_active_conversation().unwrap(), None);
+        store.set_last_active_conversation(Some("")).unwrap();
+        assert_eq!(store.load_active_conversation().unwrap(), None);
+    }
+
+    #[test]
+    fn saving_a_conversation_marks_it_active_in_the_same_transaction() {
+        let (store, _path) = fresh_store("save-marks-active");
+        store.save_conversation("old", "旧", "[]", true).unwrap();
+        store.set_last_active_conversation(Some("old")).unwrap();
+        store.save_conversation("fresh", "新", "[]", true).unwrap();
+        assert_eq!(
+            store.load_active_conversation().unwrap().as_deref(),
+            Some("fresh")
+        );
+    }
+
+    #[test]
+    fn background_save_does_not_steal_last_active() {
+        let (store, _path) = fresh_store("background-save");
+        store.save_conversation("a", "甲", "[]", true).unwrap();
+        store.save_conversation("b", "乙", "[]", false).unwrap();
+        assert_eq!(
+            store.load_active_conversation().unwrap().as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn version_one_database_gains_app_state() {
+        let (store, path) = fresh_store("v1-upgrade");
+        store.save_conversation("v1", "旧会话", "[]", true).unwrap();
+        drop(store);
+        {
+            // Simulate a database written by the v1 build: no app_state yet.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TABLE app_state; PRAGMA user_version = 1;")
+                .unwrap();
+        }
+
+        let store = super::Store::open(&path).unwrap();
+        let version = {
+            let conn = store.conn().unwrap();
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(version, 2);
+        {
+            let conn = store.conn().unwrap();
+            let rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM app_state", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0);
+        }
+        assert!(store.conversation_json("v1", true).unwrap().is_some());
     }
 }
