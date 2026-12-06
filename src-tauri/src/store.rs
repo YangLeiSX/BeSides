@@ -914,6 +914,63 @@ impl Store {
         Ok(hits)
     }
 
+    /// Text-only fallback for a down/unconfigured embedding endpoint. All query
+    /// terms must appear in the chunk (substring, so CJK works without a
+    /// tokenizer); the score is the number of term occurrences.
+    pub fn search_text(&self, base_id: i64, query: &str, top_k: i64) -> Result<Vec<SearchHit>> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .filter(|term| !term.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT filename, chunk_index, text FROM kb_chunks WHERE base_id = ?1")?;
+        let rows = stmt.query_map(params![base_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (filename, chunk_index, text) = row?;
+            let lower = text.to_lowercase();
+            let mut occurrences = 0usize;
+            for term in &terms {
+                let mut from = 0usize;
+                while let Some(at) = lower[from..].find(term) {
+                    occurrences += 1;
+                    from += at + term.len();
+                    if from >= lower.len() {
+                        break;
+                    }
+                }
+            }
+            if occurrences == 0 || !terms.iter().all(|term| lower.contains(term)) {
+                continue;
+            }
+            hits.push(SearchHit {
+                text,
+                filename,
+                chunk_index,
+                score: occurrences as f64,
+            });
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.chunk_index.cmp(&b.chunk_index))
+        });
+        hits.truncate(top_k.max(0) as usize);
+        Ok(hits)
+    }
+
     pub fn delete_memory(&self, id: &str) -> Result<()> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
@@ -1333,6 +1390,30 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 mod tests {
     use super::cosine;
     use rusqlite::Connection;
+
+    #[test]
+    fn kb_text_search_falls_back_without_embeddings() {
+        let dir = std::env::temp_dir().join(format!("besides-text-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = super::Store::open(&dir.join("text.sqlite")).unwrap();
+        let base = store.create_base("kb", "bge-m3").unwrap();
+        let texts = vec![
+            "OpenAI 兼容的嵌入模型".to_string(),
+            "关键词检索也很有用".to_string(),
+            "嵌入与检索".to_string(),
+        ];
+        let embeddings = vec![vec![1.0f32, 0.0]; 3];
+        store
+            .add_document(base, "bge-m3", "a.txt", &texts, &embeddings)
+            .unwrap();
+        let all_terms = store.search_text(base, "嵌入 检索", 5).unwrap();
+        assert_eq!(all_terms.len(), 1);
+        assert_eq!(all_terms[0].text, "嵌入与检索");
+        let one_term = store.search_text(base, "嵌入", 5).unwrap();
+        assert_eq!(one_term.len(), 2);
+        assert!(store.search_text(base, "不存在", 5).unwrap().is_empty());
+        assert!(store.search_text(base, "   ", 5).unwrap().is_empty());
+    }
 
     #[test]
     fn cosine_works() {

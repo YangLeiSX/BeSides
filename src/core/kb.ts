@@ -1,4 +1,10 @@
 import { getFetch, joinUrl } from './http'
+import {
+  embeddingFingerprint,
+  reportEmbeddingFailure,
+  reportEmbeddingSuccess,
+  setEmbeddingHealth,
+} from './embedding-health'
 
 export function chunkText(text: string, maxSize = 1200, overlap = 150): string[] {
   // Operate on Unicode code points so astral characters (emoji, rare CJK) are never split.
@@ -43,12 +49,76 @@ let embeddingQueue: Promise<void> = Promise.resolve()
  */
 export async function embedTexts(texts: string[], cfg: EmbeddingConfig): Promise<number[][]> {
   if (texts.length === 0) return []
-  const run = embeddingQueue.then(() => embedTextsNow(texts, cfg))
+  const started = Date.now()
+  // Wall time includes queue waiting: that is what the user experiences, and
+  // every real caller (import / backfill / search) benefits from the status.
+  const run = embeddingQueue
+    .then(async () => {
+      const vectors = await embedTextsNow(texts, cfg)
+      reportEmbeddingSuccess(cfg, Date.now() - started, vectors[0]?.length)
+      return vectors
+    })
+    .catch((e: unknown) => {
+      reportEmbeddingFailure(cfg, String(e), Date.now() - started)
+      throw e
+    })
   embeddingQueue = run.then(
     () => undefined,
     () => undefined,
   )
   return run
+}
+
+export interface EmbeddingProbe {
+  ok: boolean
+  latencyMs: number
+  dimensions?: number
+  httpStatus?: number
+  error?: string
+}
+
+/**
+ * Small health check through the same serialized queue as real work — the
+ * self-hosted endpoint resets connections under concurrency. A timeout ends
+ * the UI wait but does not start a second request.
+ */
+export async function probeEmbedding(
+  cfg: EmbeddingConfig,
+  timeoutMs = 15000,
+): Promise<EmbeddingProbe> {
+  const started = Date.now()
+  setEmbeddingHealth({ kind: 'checking', fingerprint: embeddingFingerprint(cfg), at: started })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const vectors = await Promise.race([
+      embedTexts(['ping'], cfg),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`检测超时（${timeoutMs}ms）`)), timeoutMs)
+      }),
+    ])
+    return { ok: true, latencyMs: Date.now() - started, dimensions: vectors[0]?.length ?? 0 }
+  } catch (e) {
+    const error = String(e)
+    const match = /HTTP (\d+)/.exec(error)
+    const result: EmbeddingProbe = {
+      ok: false,
+      latencyMs: Date.now() - started,
+      httpStatus: match ? Number(match[1]) : undefined,
+      error,
+    }
+    setEmbeddingHealth({
+      kind: 'error',
+      fingerprint: embeddingFingerprint(cfg),
+      source: 'probe',
+      error,
+      httpStatus: result.httpStatus,
+      latencyMs: result.latencyMs,
+      at: Date.now(),
+    })
+    return result
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 async function embedTextsNow(texts: string[], cfg: EmbeddingConfig): Promise<number[][]> {

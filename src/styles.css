@@ -1693,6 +1693,28 @@ select {
   background: var(--danger-soft);
 }
 
+.test-result.warn {
+  color: var(--warn);
+  border-color: rgba(232, 184, 120, 0.32);
+  background: var(--tool-soft);
+}
+
+.field-hint.ok {
+  color: var(--ok);
+}
+
+.field-hint.warn {
+  color: var(--warn);
+}
+
+.field-hint.danger {
+  color: var(--danger);
+}
+
+.test-result .field-hint {
+  margin-top: 5px;
+}
+
 .inline-form {
   display: flex;
   gap: 8px;

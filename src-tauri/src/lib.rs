@@ -391,6 +391,24 @@ async fn kb_search(
     .map_err(|e| e.to_string())?
 }
 
+/// Text fallback when the embedding endpoint is down or unconfigured.
+#[tauri::command]
+async fn kb_search_text(
+    base_id: i64,
+    query: String,
+    top_k: i64,
+    store: State<'_, Arc<Store>>,
+) -> Result<Vec<store::SearchHit>, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .search_text(base_id, &query, top_k)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn write_debug_log(
     name: String,
@@ -692,6 +710,7 @@ pub fn run() {
             kb_create_base,
             kb_add_document,
             kb_search,
+            kb_search_text,
             kb_delete_base,
             kb_update_embedding_model,
             upload_dir,

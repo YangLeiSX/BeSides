@@ -1,5 +1,6 @@
-import { useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
+import { useEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { clampImageTurns, IMAGE_KEEP_MAX, IMAGE_KEEP_MIN } from '../core/images'
+import { embeddingFingerprint, type EmbeddingHealth, type EmbeddingStatusText } from '../core/embedding-health'
 import { inferModelMeta } from '../core/model-meta'
 import type { ProviderConfig } from '../core/providers'
 import { uid, type ModelSetting, type ProviderSetting, type Settings } from '../core/settings'
@@ -45,6 +46,14 @@ export function SettingsPage({
   metaStatus,
   modelOptions,
   modelFetchStatus,
+  embeddingHealth,
+  embeddingConfigured,
+  embeddingStatus,
+  embeddingModels,
+  embeddingFetchStatus,
+  fetchEmbeddingModels,
+  testEmbedding,
+  applyEmbeddingProvider,
   patchProvider,
   patchModel,
   addModel,
@@ -62,9 +71,17 @@ export function SettingsPage({
   testing: boolean
   testResult: string
   testConnection: () => Promise<void>
-  metaStatus: Record<string, string>
+  metaStatus: Record<string, { tone: 'ok' | 'warn' | 'danger' | 'muted'; text: string }>
   modelOptions: Record<string, string[]>
   modelFetchStatus: Record<string, string>
+  embeddingHealth: EmbeddingHealth
+  embeddingConfigured: boolean
+  embeddingStatus: EmbeddingStatusText
+  embeddingModels: string[]
+  embeddingFetchStatus: string
+  fetchEmbeddingModels: (raw?: Settings['embedding']) => Promise<void>
+  testEmbedding: (raw?: Settings['embedding']) => Promise<void>
+  applyEmbeddingProvider: (providerId: string) => Promise<void>
   patchProvider: (id: string, patch: Partial<ProviderSetting>) => void
   patchModel: (providerId: string, modelId: string, patch: Partial<ModelSetting>) => void
   addModel: (providerId: string) => void
@@ -83,6 +100,39 @@ export function SettingsPage({
   const [keyStatus, setKeyStatus] = useState<Record<string, string>>({})
   /** In-flight key writes, so blur and a button click share one store call. */
   const pendingCommits = useRef(new Map<string, Promise<string | null>>())
+  const [embeddingProviderChoice, setEmbeddingProviderChoice] = useState('')
+
+  // One fresh check per visit to this page: the status is also updated by real
+  // embedding calls, but an unused install would otherwise show "unknown".
+  const autoProbed = useRef(false)
+  useEffect(() => {
+    if (autoProbed.current) return
+    autoProbed.current = true
+    if (!embeddingConfigured) return
+    const fingerprint = embeddingFingerprint(settings.embedding)
+    const fresh =
+      embeddingHealth.fingerprint === fingerprint &&
+      (embeddingHealth.kind === 'ok' || embeddingHealth.kind === 'error') &&
+      embeddingHealth.at !== undefined &&
+      Date.now() - embeddingHealth.at < 60_000
+    if (!fresh) void testEmbedding()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  /** Commit a freshly typed embedding key before a network action sees it. */
+  const withEmbeddingDraft = async (): Promise<Settings['embedding']> => {
+    const stored = await commitKeyDraft(
+      EMBEDDING_OWNER,
+      embeddingSecretKey(),
+      settings.embedding.apiKey,
+      () =>
+        setSettings((s) => ({
+          ...s,
+          embedding: { ...s.embedding, apiKey: KEYCHAIN_SENTINEL },
+        })),
+    )
+    return stored ? { ...settings.embedding, apiKey: stored } : settings.embedding
+  }
 
   const commitKeyDraft = (
     owner: string,
@@ -352,8 +402,8 @@ export function SettingsPage({
                             <Icon name="trash" size={15} />
                           </button>
                           {(metaStatus[m.id] || m.supportsReasoning === false) && (
-                            <div className="field-hint model-row-hint">
-                              {metaStatus[m.id] ?? '本地模型表未标记该模型支持思考强度，非默认值可能被忽略。'}
+                            <div className={`field-hint model-row-hint ${metaStatus[m.id]?.tone ?? 'warn'}`}>
+                              {metaStatus[m.id]?.text ?? '本地模型表未标记该模型支持思考强度，非默认值可能被忽略。'}
                             </div>
                           )}
                         </div>
@@ -512,21 +562,45 @@ export function SettingsPage({
                 </Field>
               </Section>
 
-              <Section title="嵌入" desc="bge-m3，OpenAI 兼容 /embeddings">
-                <div className="provider-grid">
+              <Section
+                title="嵌入"
+                desc="OpenAI 兼容 /embeddings；知识库导入与历史语义索引依赖它"
+                actions={
+                  <button
+                    className="btn"
+                    disabled={!embeddingConfigured}
+                    onClick={() => void withEmbeddingDraft().then(testEmbedding)}
+                  >
+                    检测连接
+                  </button>
+                }
+              >
+                <div className={`test-result ${embeddingStatus.tone === 'muted' ? '' : embeddingStatus.tone}`}>
+                  <strong>{embeddingStatus.text}</strong>
+                  {embeddingStatus.impact && <div className="field-hint">{embeddingStatus.impact}</div>}
+                </div>
+                <div className="provider-grid provider-endpoint">
                   <Field label="Base URL">
                     <input
                       value={settings.embedding.baseUrl}
-                      onChange={(e) =>
-                        setSettings({ ...settings, embedding: { ...settings.embedding, baseUrl: e.target.value } })
-                      }
+                      onChange={(e) => {
+                        setEmbeddingProviderChoice('')
+                        setSettings({
+                          ...settings,
+                          embedding: { ...settings.embedding, baseUrl: e.target.value },
+                        })
+                      }}
                     />
                   </Field>
-                  <Field label="模型" hint="新建知识库默认使用此模型；每个库创建后固定。">
+                  <Field label="模型" hint="新建知识库默认使用此模型；每个库创建后固定。可手填或从下拉里选。">
                     <input
                       value={settings.embedding.model}
+                      list="embedding-models"
                       onChange={(e) =>
-                        setSettings({ ...settings, embedding: { ...settings.embedding, model: e.target.value } })
+                        setSettings({
+                          ...settings,
+                          embedding: { ...settings.embedding, model: e.target.value },
+                        })
                       }
                     />
                   </Field>
@@ -562,6 +636,36 @@ export function SettingsPage({
                     )}
                   </Field>
                 </div>
+                <div className="model-actions">
+                  <select
+                    value={embeddingProviderChoice}
+                    onChange={(e) => {
+                      const id = e.target.value
+                      setEmbeddingProviderChoice(id)
+                      if (id) void applyEmbeddingProvider(id)
+                    }}
+                  >
+                    <option value="">从供应商带入…</option>
+                    {settings.providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name || '未命名供应商'}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="btn small"
+                    onClick={() => void withEmbeddingDraft().then(fetchEmbeddingModels)}
+                  >
+                    <Icon name="refresh" size={14} /> 拉取模型
+                  </button>
+                  <span className="field-hint">选中供应商会复制一次地址与 Key；之后可继续手改。</span>
+                </div>
+                <datalist id="embedding-models">
+                  {embeddingModels.map((id) => (
+                    <option key={id} value={id} />
+                  ))}
+                </datalist>
+                {embeddingFetchStatus && <div className="field-hint">{embeddingFetchStatus}</div>}
               </Section>
 
               <Section title="供应商原生工具" desc="必须直连官方 API endpoint">

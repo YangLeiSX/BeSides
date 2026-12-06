@@ -344,6 +344,30 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
     case 'kb_add_document':
     case 'kb_search':
       throw new Error('预览模式不支持知识库写入与检索；请用 npm run tauri dev 验证真实行为')
+    case 'kb_search_text': {
+      const terms = String(args.query ?? '')
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean)
+      if (!terms.length) return [] as T
+      const hits = db.chunks
+        .filter((c) => c.baseId === Number(args.baseId))
+        .map((c) => ({ ...c, lower: c.text.toLowerCase() }))
+        .filter((c) => terms.every((t) => c.lower.includes(t)))
+        .map((c) => ({
+          text: c.text,
+          filename: c.filename,
+          chunkIndex: c.chunkIndex,
+          score: terms.reduce(
+            (sum, term) => sum + c.lower.split(term).length - 1,
+            0,
+          ) as number,
+        }))
+        .sort((a, b) => b.score - a.score || a.chunkIndex - b.chunkIndex)
+        .slice(0, Number(args.topK ?? 5))
+      return hits as T
+    }
     case 'kb_list_files': {
       const counts = new Map<string, number>()
       for (const c of db.chunks) {
@@ -457,6 +481,11 @@ export const api = {
       topK,
       embeddingModel,
     }),
+  searchBaseText: (baseId: number, query: string, topK: number) =>
+    call<Array<{ text: string; filename: string; chunkIndex: number; score: number }>>(
+      'kb_search_text',
+      { baseId, query, topK },
+    ),
   uploadDir: () => call<string>('upload_dir'),
   writeDebugLog: (name: string, text: string) => call<string>('write_debug_log', { name, text }),
   writeUploadFileBase64: (name: string, data: string) =>

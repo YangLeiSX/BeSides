@@ -85,8 +85,18 @@ export function readRemoteMeta(item: Record<string, unknown>): Partial<ModelMeta
   }
 }
 
+export type ProbeTone = 'ok' | 'warn' | 'danger'
+
 export interface MetaDetection extends ModelMeta {
   source: 'remote' | 'catalog'
+  /** Result of the /models request used for metadata detection. */
+  reachability: 'ok' | 'http-error' | 'network-error' | 'skipped'
+  httpStatus?: number
+  latencyMs?: number
+  /** Which limits actually came from the remote response. */
+  remoteFields?: Array<'contextWindow' | 'maxOutputTokens'>
+  fallbackReason?: 'no-model' | 'no-limits' | 'http-error' | 'network-error' | 'missing-config'
+  error?: string
 }
 
 /**
@@ -125,28 +135,125 @@ export async function fetchModelList(
 /**
  * Try the provider's `/models` endpoint for real limits, then fall back to the
  * local catalog. Never throws; a model can always be configured offline.
+ * The probe details are kept so the UI can tell "upstream is down" apart from
+ * "upstream answered but exposes no limits".
  */
 export async function detectModelMeta(
   cfg: Pick<ProviderConfig, 'baseUrl' | 'apiKey' | 'protocol'>,
   modelId: string,
 ): Promise<MetaDetection> {
   const local = inferModelMeta(modelId, cfg.protocol)
-  if (!modelId.trim() || !cfg.baseUrl.trim()) return { ...local, source: 'catalog' }
+  if (!modelId.trim() || !cfg.baseUrl.trim()) {
+    return {
+      ...local,
+      source: 'catalog',
+      reachability: 'skipped',
+      fallbackReason: 'missing-config',
+    }
+  }
+  const started = Date.now()
   try {
     const res = await fetchModelList(cfg)
-    if (!res.ok) return { ...local, source: 'catalog' }
+    const latencyMs = Date.now() - started
+    if (!res.ok) {
+      return {
+        ...local,
+        source: 'catalog',
+        reachability: 'http-error',
+        httpStatus: res.status,
+        latencyMs,
+        fallbackReason: 'http-error',
+        error: `HTTP ${res.status}`,
+      }
+    }
     const json = (await res.json()) as { data?: Array<Record<string, unknown>> }
     const item = (json.data ?? []).find((m) => String(m.id ?? '') === modelId.trim())
-    if (!item) return { ...local, source: 'catalog' }
+    if (!item) {
+      return {
+        ...local,
+        source: 'catalog',
+        reachability: 'ok',
+        latencyMs,
+        fallbackReason: 'no-model',
+      }
+    }
     const remote = readRemoteMeta(item)
-    if (!remote.contextWindow && !remote.maxOutputTokens) return { ...local, source: 'catalog' }
+    if (!remote.contextWindow && !remote.maxOutputTokens) {
+      return {
+        ...local,
+        source: 'catalog',
+        reachability: 'ok',
+        latencyMs,
+        fallbackReason: 'no-limits',
+      }
+    }
+    const remoteFields: Array<'contextWindow' | 'maxOutputTokens'> = []
+    if (remote.contextWindow) remoteFields.push('contextWindow')
+    if (remote.maxOutputTokens) remoteFields.push('maxOutputTokens')
     return {
       contextWindow: remote.contextWindow ?? local.contextWindow,
       maxOutputTokens: remote.maxOutputTokens ?? local.maxOutputTokens,
       supportsReasoning: local.supportsReasoning,
       source: 'remote',
+      reachability: 'ok',
+      latencyMs,
+      remoteFields,
     }
-  } catch {
-    return { ...local, source: 'catalog' }
+  } catch (e) {
+    return {
+      ...local,
+      source: 'catalog',
+      reachability: 'network-error',
+      latencyMs: Date.now() - started,
+      fallbackReason: 'network-error',
+      error: String(e),
+    }
   }
+}
+
+function shortError(error: string): string {
+  const clean = error.replace(/^(Error|TypeError|FetchError):\s*/i, '').trim()
+  return clean.length > 90 ? `${clean.slice(0, 90)}…` : clean
+}
+
+/** Turn probe details into the one-line status shown next to a model row. */
+export function describeMetaDetection(meta: MetaDetection): { tone: ProbeTone; text: string } {
+  const ms = meta.latencyMs !== undefined ? `${meta.latencyMs}ms` : '?'
+  if (meta.source === 'remote') {
+    const both = (meta.remoteFields?.length ?? 0) === 2
+    const origin = both
+      ? '限制来自接口元数据'
+      : meta.remoteFields?.includes('contextWindow')
+        ? '上下文来自接口，输出用本地模型表'
+        : '输出来自接口，上下文用本地模型表'
+    return { tone: 'ok', text: `接口正常 · ${ms} · ${origin}` }
+  }
+  if (meta.reachability === 'skipped') {
+    return { tone: 'warn', text: '未填写 Base URL 或模型 ID，使用本地模型表' }
+  }
+  if (meta.reachability === 'http-error') {
+    if (meta.httpStatus === 404 || meta.httpStatus === 405 || meta.httpStatus === 501) {
+      return {
+        tone: 'warn',
+        text: `HTTP ${meta.httpStatus} · ${ms} · 该接口不提供模型列表，无法判断聊天通断；已用本地模型表`,
+      }
+    }
+    const hint =
+      meta.httpStatus === 401 || meta.httpStatus === 403
+        ? '鉴权失败，请检查 API Key'
+        : meta.httpStatus === 429
+          ? '请求被限流'
+          : '接口异常'
+    return { tone: 'danger', text: `HTTP ${meta.httpStatus} · ${ms} · ${hint}；已用本地模型表` }
+  }
+  if (meta.reachability === 'network-error') {
+    return {
+      tone: 'danger',
+      text: `接口不可达 · ${ms} · ${shortError(meta.error ?? '网络错误')}；已用本地模型表`,
+    }
+  }
+  if (meta.fallbackReason === 'no-model') {
+    return { tone: 'warn', text: `接口正常 · ${ms} · 列表中没有该模型；已用本地模型表` }
+  }
+  return { tone: 'warn', text: `接口正常 · ${ms} · 未返回上下文/输出限制；已用本地模型表` }
 }

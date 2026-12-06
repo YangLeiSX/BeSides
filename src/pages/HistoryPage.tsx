@@ -20,6 +20,7 @@ export function HistoryPage({
   historyHits,
   indexStats,
   indexing,
+  embeddingIssue,
   runIndexing,
   jumpToHit,
   historyRows,
@@ -46,6 +47,7 @@ export function HistoryPage({
   historyHits: MergedHistoryHit[]
   indexStats: { messages: number; indexed: number } | null
   indexing: boolean
+  embeddingIssue: string
   runIndexing: (silent?: boolean) => Promise<void>
   jumpToHit: (convId: string, msgId: string) => Promise<void>
   historyRows: Conversation[]
@@ -143,6 +145,7 @@ export function HistoryPage({
                       <Icon name="refresh" size={13} /> {indexing ? '索引中…' : '补全索引'}
                     </button>
                   </div>
+                  {embeddingIssue && <div className="field-hint warn">{embeddingIssue}</div>}
 
                   {historyGroups.map((group) => (
                     <div className="history-group" key={group.convId}>

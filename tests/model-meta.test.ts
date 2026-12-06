@@ -6,7 +6,13 @@ vi.mock('../src/core/http', () => ({
   joinUrl: (base: string, path: string) => base.replace(/\/+$/, '') + '/' + path.replace(/^\/+/, ''),
 }))
 
-import { detectModelMeta, fetchModelList, inferModelMeta, readRemoteMeta } from '../src/core/model-meta'
+import {
+  describeMetaDetection,
+  detectModelMeta,
+  fetchModelList,
+  inferModelMeta,
+  readRemoteMeta,
+} from '../src/core/model-meta'
 
 describe('model metadata', () => {
   beforeEach(() => {
@@ -64,7 +70,14 @@ describe('model metadata', () => {
       { baseUrl: 'https://x/v1', apiKey: 'k', protocol: 'openai-chat' },
       'demo',
     )
-    expect(remote).toMatchObject({ contextWindow: 262144, maxOutputTokens: 32768, source: 'remote' })
+    expect(remote).toMatchObject({
+      contextWindow: 262144,
+      maxOutputTokens: 32768,
+      source: 'remote',
+      reachability: 'ok',
+      remoteFields: ['contextWindow', 'maxOutputTokens'],
+    })
+    expect(typeof remote.latencyMs).toBe('number')
 
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 'demo' }] }), { status: 200 }))
     const catalog = await detectModelMeta(
@@ -73,6 +86,11 @@ describe('model metadata', () => {
     )
     expect(catalog.source).toBe('catalog')
     expect(catalog.contextWindow).toBe(131072)
+    expect(catalog).toMatchObject({ reachability: 'ok', fallbackReason: 'no-limits' })
+    expect(describeMetaDetection(catalog)).toMatchObject({
+      tone: 'warn',
+      text: expect.stringContaining('未返回上下文/输出限制'),
+    })
 
     fetchMock.mockRejectedValue(new Error('offline'))
     const offline = await detectModelMeta(
@@ -81,6 +99,42 @@ describe('model metadata', () => {
     )
     expect(offline.source).toBe('catalog')
     expect(offline.maxOutputTokens).toBe(32768)
+    expect(offline).toMatchObject({ reachability: 'network-error', fallbackReason: 'network-error' })
+    expect(describeMetaDetection(offline)).toMatchObject({
+      tone: 'danger',
+      text: expect.stringContaining('接口不可达'),
+    })
+  })
+
+  it('reports HTTP failures separately from a working endpoint without limits', async () => {
+    fetchMock.mockResolvedValue(new Response('{}', { status: 401 }))
+    const auth = await detectModelMeta(
+      { baseUrl: 'https://x/v1', apiKey: 'bad', protocol: 'openai-chat' },
+      'demo',
+    )
+    expect(auth).toMatchObject({
+      source: 'catalog',
+      reachability: 'http-error',
+      httpStatus: 401,
+      fallbackReason: 'http-error',
+    })
+    expect(describeMetaDetection(auth).text).toContain('鉴权失败')
+
+    fetchMock.mockResolvedValue(new Response('{}', { status: 404 }))
+    const missing = await detectModelMeta(
+      { baseUrl: 'https://x/v1', apiKey: 'k', protocol: 'anthropic' },
+      'demo',
+    )
+    expect(describeMetaDetection(missing)).toMatchObject({
+      tone: 'warn',
+      text: expect.stringContaining('无法判断聊天通断'),
+    })
+
+    const blank = await detectModelMeta(
+      { baseUrl: '', apiKey: 'k', protocol: 'openai-chat' },
+      'demo',
+    )
+    expect(blank).toMatchObject({ reachability: 'skipped', fallbackReason: 'missing-config' })
   })
 
   it('retries an Anthropic model list with a bearer token when x-api-key is rejected', async () => {

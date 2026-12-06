@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { chunkText, embedTexts } from './core/kb'
+import { chunkText, embedTexts, probeEmbedding } from './core/kb'
+import {
+  describeEmbeddingHealth,
+  embeddingFingerprint,
+  getEmbeddingHealth,
+  subscribeEmbeddingHealth,
+  type EmbeddingHealth,
+} from './core/embedding-health'
 import {
   filesToImages,
   MAX_IMAGES,
@@ -24,6 +31,8 @@ import { HISTORY_TOOL_SCHEMAS, isHistoryTool, runHistoryTool } from './core/hist
 import {
   adoptStoredKeys,
   deleteKey,
+  EMBEDDING_OWNER,
+  embeddingSecretKey,
   forgetOwner,
   hydrateEmbedding,
   hydrateProvider,
@@ -33,6 +42,7 @@ import {
   migrateKeysToKeychain,
   providerSecretKey,
   readStoredKey,
+  storeKey,
 } from './core/secrets'
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
 import { buildIdentityPrompt, composeSystemPrompt } from './core/identity'
@@ -45,7 +55,12 @@ import { enqueueMemoryPipeline, runMemoryGatekeeper } from './core/memory-pipeli
 import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
 import { adapters } from './core/providers'
 import { generateTitle } from './core/title'
-import { detectModelMeta, fetchModelList, inferModelMeta } from './core/model-meta'
+import {
+  describeMetaDetection,
+  detectModelMeta,
+  fetchModelList,
+  inferModelMeta,
+} from './core/model-meta'
 import {
   cancelCompactionTask,
   compactMessages,
@@ -227,12 +242,20 @@ export default function App() {
   const [importElapsed, setImportElapsed] = useState(0)
   const importCancelled = useRef(false)
   const titledRef = useRef<Set<string>>(new Set())
-  const [kbHits, setKbHits] = useState<Array<{ text: string; filename: string; score: number }>>([])
+  const [kbHits, setKbHits] = useState<
+    Array<{ text: string; filename: string; score: number; source: 'semantic' | 'text' }>
+  >([])
+  const [kbSearchMode, setKbSearchMode] = useState('')
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState('')
-  const [metaStatus, setMetaStatus] = useState<Record<string, string>>({})
+  const [metaStatus, setMetaStatus] = useState<
+    Record<string, { tone: 'ok' | 'warn' | 'danger' | 'muted'; text: string }>
+  >({})
   const [modelOptions, setModelOptions] = useState<Record<string, string[]>>({})
   const [modelFetchStatus, setModelFetchStatus] = useState<Record<string, string>>({})
+  const [embeddingHealth, setEmbeddingHealth] = useState<EmbeddingHealth>(getEmbeddingHealth)
+  const [embeddingModels, setEmbeddingModels] = useState<string[]>([])
+  const [embeddingFetchStatus, setEmbeddingFetchStatus] = useState('')
   const [copiedId, setCopiedId] = useState('')
   const bootstrapped = useRef(false)
   const autoSent = useRef(false)
@@ -276,6 +299,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const historyInputRef = useRef<HTMLInputElement>(null)
   const indexBooted = useRef(false)
+  const bootEmbeddingProbe = useRef(false)
   const activeSelection = findModelSelection(settings, settings.activeModelId)
   // API keys live in the OS credential store (core/secrets.ts); settings keep
   // only the sentinel. Requests use hydrated copies, storage stays raw.
@@ -321,6 +345,24 @@ export default function App() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings))
   }, [settings])
 
+  // Every real embedding call reports here, so a failure in background indexing
+  // or a search is visible in Settings instead of vanishing into a catch block.
+  useEffect(() => subscribeEmbeddingHealth(setEmbeddingHealth), [])
+
+  const embeddingConfigured = Boolean(
+    settings.embedding.baseUrl.trim() && settings.embedding.model.trim(),
+  )
+  const visibleEmbeddingHealth: EmbeddingHealth =
+    embeddingHealth.fingerprint === embeddingFingerprint(settings.embedding)
+      ? embeddingHealth
+      : { kind: 'unknown' }
+  const embeddingStatus = describeEmbeddingHealth(visibleEmbeddingHealth, embeddingConfigured)
+  const embeddingIssue = embeddingConfigured
+    ? embeddingStatus.tone === 'danger' || embeddingStatus.tone === 'warn'
+      ? `嵌入服务异常：${embeddingStatus.text}；仅关键词搜索可用。`
+      : ''
+    : '未配置嵌入服务：知识库检索与历史语义搜索不可用，仅关键词搜索可用。'
+
   // One-time-per-key migration: plaintext keys in settings move into the OS
   // credential store (Windows Credential Manager / macOS Keychain) and become
   // the sentinel, then the real values are loaded into the request-time cache.
@@ -355,6 +397,15 @@ export default function App() {
       setKeysReady(true)
     })()
   }, [settings])
+
+  // Warm the status once after keys hydrate so the KB/history warnings are not
+  // blank on a fresh launch even when no background indexing work exists.
+  useEffect(() => {
+    if (!keysReady || !embeddingConfigured || bootEmbeddingProbe.current) return
+    bootEmbeddingProbe.current = true
+    void testEmbedding()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keysReady, embeddingConfigured])
 
   useEffect(() => {
     localStorage.setItem(THEME_KEY, theme)
@@ -1852,6 +1903,8 @@ export default function App() {
     setTesting(true)
     setTestResult('测试中…')
     setError('')
+    const started = Date.now()
+    let firstTokenMs: number | undefined
     try {
       const request: ChatRequest = {
         model: model.model,
@@ -1869,17 +1922,27 @@ export default function App() {
       let text = ''
       let failure = ''
       for await (const event of adapters[provider.protocol].stream(request, provider)) {
-        if (event.type === 'text_delta') text += event.text
+        if (event.type === 'text_delta') {
+          if (!text && firstTokenMs === undefined) firstTokenMs = Date.now() - started
+          text += event.text
+        }
         if (event.type === 'error') failure = event.message
       }
+      const elapsed = Date.now() - started
+      const timing = [
+        firstTokenMs !== undefined ? `首字 ${firstTokenMs}ms` : '',
+        `总 ${elapsed}ms`,
+      ]
+        .filter(Boolean)
+        .join(' · ')
       if (failure) {
-        setTestResult(`连接失败：${failure}`)
+        setTestResult(`连接失败 · ${timing}：${failure}`)
         setError(failure)
       } else {
-        setTestResult(`连接成功：${(text.trim() || '(空回复)').slice(0, 60)}`)
+        setTestResult(`连接成功 · ${timing}：${(text.trim() || '(空回复)').slice(0, 60)}`)
       }
     } catch (e) {
-      setTestResult(`连接失败：${String(e)}`)
+      setTestResult(`连接失败 · 总 ${Date.now() - started}ms：${String(e)}`)
       setError(String(e))
     } finally {
       setTesting(false)
@@ -2007,9 +2070,26 @@ export default function App() {
       const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
       if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
       await keychainReady()
-      const vector =
-        (await embedTexts([kbSearch], { ...hydrateEmbedding(settings.embedding), model: embeddingModel }))[0] ?? []
-      setKbHits(await api.searchBase(selectedBase, vector, 5, embeddingModel))
+      let hits: Array<{ text: string; filename: string; score: number }>
+      let source: 'semantic' | 'text'
+      try {
+        if (!embeddingConfigured) throw new Error('未配置嵌入服务')
+        const vector =
+          (await embedTexts([kbSearch], {
+            ...hydrateEmbedding(settings.embedding),
+            model: embeddingModel,
+          }))[0] ?? []
+        hits = await api.searchBase(selectedBase, vector, 5, embeddingModel)
+        source = 'semantic'
+        setKbSearchMode('语义检索')
+      } catch (e) {
+        // Embedding is optional at query time: fall back to plain text instead
+        // of leaving the user with no results at all.
+        hits = await api.searchBaseText(selectedBase, kbSearch, 5)
+        source = 'text'
+        setKbSearchMode(`文本检索（嵌入不可用：${String(e).slice(0, 90)}）`)
+      }
+      setKbHits(hits.map((h) => ({ ...h, source })))
     } catch (e) {
       setError(String(e))
     }
@@ -2173,6 +2253,106 @@ export default function App() {
     }))
   }
 
+  /** Hydrate the embedding key before any network call from Settings. */
+  const resolveEmbeddingConfig = async (
+    raw: Settings['embedding'],
+  ): Promise<Settings['embedding'] | null> => {
+    await keychainReady()
+    let cfg = hydrateEmbedding(raw)
+    if (!cfg.apiKey) {
+      try {
+        const stored = await readStoredKey(EMBEDDING_OWNER, embeddingSecretKey())
+        if (stored) cfg = { ...cfg, apiKey: stored }
+      } catch (e) {
+        setEmbeddingFetchStatus(`无法读取系统凭据：${String(e)}`)
+        return null
+      }
+    }
+    if (!cfg.apiKey && raw.apiKey === KEYCHAIN_SENTINEL) {
+      setEmbeddingFetchStatus('未找到嵌入服务的 API Key，请在设置中重新填写')
+      return null
+    }
+    return cfg
+  }
+
+  const fetchEmbeddingModels = async (raw?: Settings['embedding']) => {
+    const input = raw ?? settings.embedding
+    if (!input.baseUrl.trim()) {
+      setEmbeddingFetchStatus('先填写 Base URL')
+      return
+    }
+    const cfg = await resolveEmbeddingConfig(input)
+    if (!cfg) return
+    setEmbeddingFetchStatus('拉取中…')
+    const started = Date.now()
+    try {
+      const res = await fetchModelList({ ...cfg, protocol: 'openai-chat' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const json = (await res.json()) as { data?: Array<{ id?: string }> }
+      const ids = [
+        ...new Set((json.data ?? []).map((m) => String(m.id ?? '')).filter(Boolean)),
+      ]
+      setEmbeddingModels(ids)
+      setEmbeddingFetchStatus(
+        `已拉取 ${ids.length} 个模型 · ${Date.now() - started}ms，点模型 ID 可选择`,
+      )
+    } catch (e) {
+      setEmbeddingFetchStatus(`拉取失败：${String(e)}`)
+    }
+  }
+
+  const testEmbedding = async (raw?: Settings['embedding']) => {
+    const input = raw ?? settings.embedding
+    if (!input.baseUrl.trim() || !input.model.trim()) {
+      setEmbeddingFetchStatus('先填写 Base URL 和模型')
+      return
+    }
+    const cfg = await resolveEmbeddingConfig(input)
+    if (!cfg) return
+    const result = await probeEmbedding(cfg)
+    if (result.ok) {
+      setEmbeddingFetchStatus(
+        `连接正常 · ${result.latencyMs}ms · 维度 ${result.dimensions ?? '?'}`,
+      )
+    } else {
+      setEmbeddingFetchStatus(
+        `连接失败 · ${result.latencyMs}ms · ${
+          result.httpStatus ? `HTTP ${result.httpStatus} · ` : ''
+        }${result.error ?? ''}`,
+      )
+    }
+  }
+
+  /** Copy a provider's endpoint and key into the embedding config once. */
+  const applyEmbeddingProvider = async (providerId: string) => {
+    const provider = settings.providers.find((p) => p.id === providerId)
+    if (!provider) return
+    await keychainReady()
+    let key = hydrateProvider(provider).apiKey
+    if (!key) {
+      try {
+        key = (await readStoredKey(provider.id, providerSecretKey(provider.id))) ?? ''
+      } catch {
+        key = ''
+      }
+    }
+    setSettings((s) => ({ ...s, embedding: { ...s.embedding, baseUrl: provider.baseUrl } }))
+    if (!key) {
+      setEmbeddingFetchStatus('已带入 Base URL；该供应商没有可用 Key，请手动填写')
+      return
+    }
+    const stored = await storeKey(embeddingSecretKey(), EMBEDDING_OWNER, key)
+    if (!stored) {
+      setEmbeddingFetchStatus('无法访问系统凭据存储，Key 未复制；请手动填写')
+      return
+    }
+    setSettings((s) => ({
+      ...s,
+      embedding: { ...s.embedding, baseUrl: provider.baseUrl, apiKey: KEYCHAIN_SENTINEL },
+    }))
+    setEmbeddingFetchStatus('已带入该供应商的 Base URL 与 Key')
+  }
+
   const fetchModels = async (rawProvider: ProviderSetting) => {
     // The settings object holds the keychain sentinel (or an empty row whose
     // key was just stored); wait for the boot cache before building headers.
@@ -2240,20 +2420,18 @@ export default function App() {
     await keychainReady()
     const p = hydrateProvider(rawProvider)
     if (!m.model.trim()) {
-      setMetaStatus((s) => ({ ...s, [m.id]: '先填写模型 ID' }))
+      setMetaStatus((s) => ({ ...s, [m.id]: { tone: 'warn', text: '先填写模型 ID' } }))
       return
     }
-    setMetaStatus((s) => ({ ...s, [m.id]: '检测中…' }))
+    setMetaStatus((s) => ({ ...s, [m.id]: { tone: 'muted' as const, text: '检测中…' } }))
     const meta = await detectModelMeta(p, m.model)
     patchModel(p.id, m.id, {
       contextWindow: meta.contextWindow,
       maxOutputTokens: meta.maxOutputTokens,
       supportsReasoning: meta.supportsReasoning,
     })
-    setMetaStatus((s) => ({
-      ...s,
-      [m.id]: `${meta.source === 'remote' ? '来自接口元数据' : '来自本地模型表'}：上下文 ${meta.contextWindow.toLocaleString()} / 输出 ${meta.maxOutputTokens.toLocaleString()}`,
-    }))
+    const status = describeMetaDetection(meta)
+    setMetaStatus((s) => ({ ...s, [m.id]: status }))
   }
 
   const patchModel = (providerId: string, modelId: string, patch: Partial<ModelSetting>) => {
@@ -2516,6 +2694,14 @@ export default function App() {
             metaStatus={metaStatus}
             modelOptions={modelOptions}
             modelFetchStatus={modelFetchStatus}
+            embeddingHealth={visibleEmbeddingHealth}
+            embeddingConfigured={embeddingConfigured}
+            embeddingStatus={embeddingStatus}
+            embeddingModels={embeddingModels}
+            embeddingFetchStatus={embeddingFetchStatus}
+            fetchEmbeddingModels={fetchEmbeddingModels}
+            testEmbedding={testEmbedding}
+            applyEmbeddingProvider={applyEmbeddingProvider}
             patchProvider={patchProvider}
             patchModel={patchModel}
             addModel={addModel}
@@ -2544,6 +2730,7 @@ export default function App() {
             historyHits={historyHits}
             indexStats={indexStats}
             indexing={indexing}
+            embeddingIssue={embeddingIssue}
             runIndexing={runIndexing}
             jumpToHit={jumpToHit}
             historyRows={historyRows}
@@ -2586,6 +2773,8 @@ export default function App() {
             kbSearch={kbSearch}
             setKbSearch={setKbSearch}
             kbHits={kbHits}
+            kbSearchMode={kbSearchMode}
+            embeddingIssue={embeddingIssue}
             importing={importing}
             importName={importName}
             importStage={importStage}

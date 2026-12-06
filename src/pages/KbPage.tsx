@@ -21,6 +21,8 @@ export function KbPage({
   kbSearch,
   setKbSearch,
   kbHits,
+  kbSearchMode,
+  embeddingIssue,
   importing,
   importName,
   pendingName,
@@ -52,7 +54,9 @@ export function KbPage({
   setNewBaseModel: Dispatch<SetStateAction<string>>
   kbSearch: string
   setKbSearch: Dispatch<SetStateAction<string>>
-  kbHits: Array<{ text: string; filename: string; score: number }>
+  kbHits: Array<{ text: string; filename: string; score: number; source: 'semantic' | 'text' }>
+  kbSearchMode: string
+  embeddingIssue: string
   importing: boolean
   importName: string
   importStage: string
@@ -161,6 +165,11 @@ export function KbPage({
                     ? `导入到：${bases.find((b) => b.id === selectedBase)?.name ?? selectedBase}。不需要绑定到对话。`
                     : '先在“全部知识库”里创建或选择导入目标。'}
                 </div>
+                {embeddingIssue && (
+                  <div className="field-hint warn">
+                    {embeddingIssue} 导入文档需要可用的嵌入服务。
+                  </div>
+                )}
                 <div className="import-row">
                   <label
                     className="dropzone"
@@ -260,11 +269,18 @@ export function KbPage({
                     <Icon name="search" size={15} /> 搜索
                   </button>
                 </div>
+                {embeddingIssue && (
+                  <div className="field-hint warn">
+                    {embeddingIssue} 知识库检索已回退为文本检索。
+                  </div>
+                )}
+                {kbSearchMode && <div className="field-hint">{kbSearchMode}</div>}
                 {kbHits.map((h, i) => (
                   <div className="hit" key={i}>
                     <div className="hit-head">
                       <span>{h.filename}</span>
-                      <span className="badge accent">{h.score.toFixed(3)}</span>
+                      <span className="badge accent">{h.source === 'text' ? '文本' : '语义'}</span>
+                      <span className="badge">{h.score.toFixed(3)}</span>
                     </div>
                     <p>{h.text.slice(0, 500)}</p>
                   </div>
