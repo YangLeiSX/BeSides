@@ -54,7 +54,7 @@ import {
 import { enqueueMemoryPipeline, runMemoryGatekeeper } from './core/memory-pipeline'
 import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
 import { adapters } from './core/providers'
-import { generateTitle } from './core/title'
+import { cleanManualTitle, generateTitle } from './core/title'
 import {
   describeMetaDetection,
   detectModelMeta,
@@ -84,6 +84,7 @@ import type {
   ToolSchema,
 } from './core/types'
 import { Icon, type IconName } from './ui/Icon'
+import { EditableTitle } from './ui/EditableTitle'
 import { LogoMark } from './ui/LogoMark'
 
 type ThemeMode = 'system' | 'light' | 'dark'
@@ -242,6 +243,10 @@ export default function App() {
   const [importElapsed, setImportElapsed] = useState(0)
   const importCancelled = useRef(false)
   const titledRef = useRef<Set<string>>(new Set())
+  /** Manually renamed titles win over a title job that was already in flight. */
+  const manualTitlesRef = useRef<Set<string>>(new Set())
+  /** Per-conversation write queue: rename + reload must land in request order. */
+  const titleWritesRef = useRef<Map<string, Promise<void>>>(new Map())
   const [kbHits, setKbHits] = useState<
     Array<{ text: string; filename: string; score: number; source: 'semantic' | 'text' }>
   >([])
@@ -915,13 +920,30 @@ export default function App() {
     )
   }
 
+  const queueTitleWrite = (id: string, next: string): Promise<void> => {
+    const previous = titleWritesRef.current.get(id) ?? Promise.resolve()
+    const job = previous.then(async () => {
+      await api.renameConversation(id, next)
+      await reloadConversations()
+    })
+    const settled = job.then(
+      () => undefined,
+      () => undefined,
+    )
+    titleWritesRef.current.set(id, settled)
+    void settled.then(() => {
+      if (titleWritesRef.current.get(id) === settled) titleWritesRef.current.delete(id)
+    })
+    return job
+  }
+
   const maybeGenerateTitle = async (
     convo: Message[],
     targetId: string,
     cfg: ProviderSetting,
     model: string,
   ) => {
-    if (!model || titledRef.current.has(targetId)) return
+    if (!model || titledRef.current.has(targetId) || manualTitlesRef.current.has(targetId)) return
     const users = convo.filter((m) => m.role === 'user')
     if (users.length !== 1) return
     const assistantText = convo
@@ -933,11 +955,24 @@ export default function App() {
     titledRef.current.add(targetId)
     try {
       const title = await generateTitle(messageText(users[0]), assistantText, cfg, model)
-      if (!title) return
-      await api.renameConversation(targetId, title.slice(0, 30))
-      await reloadConversations()
+      if (!title || manualTitlesRef.current.has(targetId)) return
+      await queueTitleWrite(targetId, title.slice(0, 30))
     } catch {
       // A title is best-effort; never surface its failure.
+    }
+  }
+
+  const renameTitle = async (id: string, raw: string) => {
+    const next = cleanManualTitle(raw)
+    if (!next) return
+    // Reserve the name before the write: a job that passed its guard while this
+    // rename was in flight must not overwrite it after the write settles.
+    manualTitlesRef.current.add(id)
+    titledRef.current.add(id)
+    try {
+      await queueTitleWrite(id, next)
+    } catch (e) {
+      setError(`标题修改失败：${String(e)}`)
     }
   }
 
@@ -2548,7 +2583,11 @@ export default function App() {
                 {runningIds.has(c.id) && (
                   <span className="conv-running" aria-label="正在生成" title="正在生成" />
                 )}
-                <span className="conv-title">{c.title || '未命名'}</span>
+                <EditableTitle
+                  className="conv-title"
+                  title={c.title || ''}
+                  onSave={(next) => renameTitle(c.id, next)}
+                />
                 <span className="conv-actions">
                   <button
                     className="icon-btn conv-del"
@@ -2634,6 +2673,9 @@ export default function App() {
         {page === 'chat' && (
           <ChatPage
             title={title}
+            titleKey={activeId ?? ''}
+            canRename={Boolean(activeId)}
+            onRename={(next) => renameTitle(activeId ?? '', next)}
             messages={messages}
             settings={settings}
             setSettings={setSettings}

@@ -343,6 +343,43 @@ button:disabled {
   white-space: nowrap;
 }
 
+.editable-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.editable-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editable-input {
+  min-width: 0;
+  width: 100%;
+  font: inherit;
+  color: var(--text);
+  background: var(--field);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 3px 7px;
+}
+
+.editable-edit {
+  opacity: 0;
+  flex: 0 0 auto;
+}
+
+.editable-title:hover .editable-edit,
+.editable-title:focus-within .editable-edit,
+.conv-item:hover .editable-edit,
+.conv-item:focus-within .editable-edit {
+  opacity: 1;
+}
+
 .conv-running {
   flex: 0 0 auto;
   width: 6px;

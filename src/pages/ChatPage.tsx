@@ -6,11 +6,15 @@ import type { ImageAttachment } from '../core/images'
 import type { OutboxItem } from '../core/outbox'
 import type { Message } from '../core/types'
 import { ChatMap } from '../ui/ChatMap'
+import { EditableTitle } from '../ui/EditableTitle'
 import { Icon } from '../ui/Icon'
 import { MessageRow } from '../ui/Message'
 
 export function ChatPage({
   title,
+  titleKey,
+  canRename,
+  onRename,
   messages,
   settings,
   setSettings,
@@ -60,6 +64,9 @@ export function ChatPage({
   compacting,
 }: {
   title: string
+  titleKey: string
+  canRename: boolean
+  onRename: (next: string) => Promise<void>
   messages: Message[]
   settings: Settings
   setSettings: Dispatch<SetStateAction<Settings>>
@@ -113,7 +120,11 @@ export function ChatPage({
           <div className="chat">
             <header className="chat-header">
               <div className="chat-heading">
-                <div className="chat-title">{title}</div>
+                {canRename ? (
+                  <EditableTitle key={titleKey} className="chat-title" title={title} onSave={onRename} />
+                ) : (
+                  <div className="chat-title">{title}</div>
+                )}
                 <div className="chat-sub">
                   {messages.length > 0 ? `${messages.length} 条消息` : '开始一段新对话'}
                   {contextLabel && (

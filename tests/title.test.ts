@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const { completeMock } = vi.hoisted(() => ({ completeMock: vi.fn() }))
 vi.mock('../src/core/providers/complete', () => ({ complete: completeMock }))
 
-import { cleanTitle, generateTitle } from '../src/core/title'
+import { cleanManualTitle, cleanTitle, generateTitle } from '../src/core/title'
 import type { ProviderConfig } from '../src/core/providers/types'
 
 const cfg: ProviderConfig = {
@@ -24,6 +24,13 @@ describe('conversation titles', () => {
     expect(cleanTitle('"Navigation Review"\nignored')).toBe('Navigation Review')
     expect(cleanTitle('title: 侧边栏调整！')).toBe('侧边栏调整')
     expect(cleanTitle('')).toBe('')
+  })
+
+  it('normalises a manually edited title without splitting surrogate pairs', async () => {
+    expect(cleanManualTitle('  设计  评审  ')).toBe('设计 评审')
+    expect(cleanManualTitle('')).toBe('')
+    const long = Array.from({ length: 35 }, () => '📝').join('')
+    expect(Array.from(cleanManualTitle(long))).toHaveLength(30)
   })
 
   it('uses the utility config and model for the title call', async () => {

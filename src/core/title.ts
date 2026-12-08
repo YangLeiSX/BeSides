@@ -7,6 +7,11 @@ const TITLE_PROMPT = `根据下面这轮对话，生成一个不超过 12 个字
 用户：{{user}}
 助手：{{assistant}}`
 
+/** Manual rename: collapse whitespace and cap at 30 code points. */
+export function cleanManualTitle(raw: string): string {
+  return Array.from(raw.replace(/\s+/g, ' ').trim()).slice(0, 30).join('')
+}
+
 /** Strip quotes, "标题：" prefixes and trailing punctuation from model output. */
 export function cleanTitle(raw: string): string {
   let title = raw.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? ''
