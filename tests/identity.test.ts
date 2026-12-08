@@ -10,6 +10,12 @@ describe('buildIdentityPrompt', () => {
     expect(text).not.toContain('OpenAI Chat 兼容接口')
   })
 
+  it('tells the model to consult the user profile before answering', () => {
+    const text = buildIdentityPrompt('P', 'M')
+    expect(text).toContain('若收到 <user_profile>，回答前先看其中已记住的用户信息')
+    expect(text).toContain('若收到 <user_profile> 且与用户当前明确说明冲突，以当前说明为准')
+  })
+
   it('changes when the active model changes', () => {
     expect(buildIdentityPrompt('P', 'model-a')).not.toBe(buildIdentityPrompt('P', 'model-b'))
   })

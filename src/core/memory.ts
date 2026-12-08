@@ -65,7 +65,10 @@ MERGE / CONFLICT / DELETE 必须给 target；找不到对应条目就用 SKIP，
 content 只在 NEW / MERGE / CONFLICT 时给出，写成第三人称完整中文句子。`
 
 export const MEMORY_RULES_ZH = `你会收到 <user_profile> 中的 <user_memory> 条目，每条带 id 和 v（版本号）。
-- 用户明确要求记住、纠正或删除某条记忆时，调用 memory_save（带 id 与 expectedUpdatedAt 表示更新）或 memory_archive（带 id 与 expectedUpdatedAt）。
+- 每次回答前先阅读这份用户画像：与当前问题相关的 identity / workflow / voice / instruction 条目要主动应用，尤其是用户偏好、常用术语、语气和长期约束。
+- 不要让用户重复已经告诉过你的信息；记忆里没有的当前状态、时间敏感事实仍然要询问或说明不确定，不要从旧记忆推断。
+- 不要在无关回答中主动宣称“我记得”或原样复述记忆；自然地按相关记忆执行即可。用户主动询问记忆时，可以基于画像如实概括相关内容。若用户明确否认或更新了某条记忆，以用户当前说法为准。
+- 用户明确要求记住或纠正某条记忆时，调用 memory_save（带 id 与 expectedUpdatedAt 表示更新）；明确要求忘掉或删除且没有替代事实时，才调用 memory_archive（带 id 与 expectedUpdatedAt）。
 - 只有在用户明确说“记住”“以后都这样”“不对，是……”“忘掉……”时才写，不要根据推测修改记忆。
 - 不要记录临时上下文、未确认的推测，或可以从历史消息查到的事实。
 - 工具返回 conflict 时先重新读取记忆再试一次；仍然冲突就放弃，并告知用户需要手动处理。`

@@ -10,8 +10,8 @@ export const MEMORY_TOOL_SCHEMAS: ToolSchema[] = [
     name: 'memory_save',
     description:
       '新增或更正一条长期记忆。用户明确说“记住”“以后都这样”“不对，是……”时才调用。' +
-      '更新已有条目时必须带 id 与 expectedUpdatedAt（来自 <user_memory> 的 v 属性）。' +
-      '不要根据推测写记忆，也不要记录临时上下文。',
+      '更新已有条目时必须先从 <user_profile> 找到对应条目，带其 id 与 expectedUpdatedAt（<item v="...">）。' +
+      '画像里没有对应条目时按新增处理，不要猜 id；不要根据推测写记忆，也不要记录临时上下文。',
     parameters: {
       type: 'object',
       properties: {
@@ -36,8 +36,9 @@ export const MEMORY_TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'memory_archive',
     description:
-      '归档一条不再正确的长期记忆，可在记忆归档中恢复。用户明确要求忘掉、删除或更正某条记忆时调用。' +
-      '必须带 id 与 expectedUpdatedAt；不要删除用户没有提到的记忆。',
+      '归档一条不再正确的长期记忆，可在记忆归档中恢复。仅当用户明确要求忘掉或删除且没有替代事实时调用；更正请用 memory_save 更新。' +
+      '必须先从 <user_profile> 找到对应条目，带其 id 与 expectedUpdatedAt；画像里没有就告知用户未找到，不要猜 id。' +
+      '不要删除用户没有提到的记忆。',
     parameters: {
       type: 'object',
       properties: {
