@@ -106,6 +106,7 @@ describe('model parameters in request bodies', () => {
       'openai-chat',
     )
     expect(body.enable_thinking).toBe(false)
+    expect(body.chat_template_kwargs).toEqual({ enable_thinking: false })
     expect(body.thinking_budget).toBeUndefined()
   })
 })

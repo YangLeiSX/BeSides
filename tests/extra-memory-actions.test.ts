@@ -133,7 +133,8 @@ describe('memory Smart Add actions', () => {
     await runMemoryPipeline(messages, cfg, 'm', 'global', s.api)
     expect(mockedComplete.mock.calls.length).toBeGreaterThan(0)
     for (const call of mockedComplete.mock.calls) {
-      expect(call[4]).toEqual({ reasoning: 'off' })
+      expect(call[4]).toMatchObject({ reasoning: 'off' })
+      expect(['memory-gatekeeper', 'memory-extract', 'memory-smart-add']).toContain(call[4]?.label)
     }
   })
 })

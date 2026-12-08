@@ -31,11 +31,12 @@ describe('conversation titles', () => {
     const title = await generateTitle('帮我总结评审', '结论是通过', cfg, 'small')
     expect(title).toBe('导航结构评审')
     expect(completeMock).toHaveBeenCalledTimes(1)
-    const [prompt, config, model, maxTokens] = completeMock.mock.calls[0]
+    const [prompt, config, model, maxTokens, options] = completeMock.mock.calls[0]
     expect(prompt).toContain('帮我总结评审')
     expect(prompt).toContain('结论是通过')
     expect(config).toBe(cfg)
     expect(model).toBe('small')
-    expect(maxTokens).toBe(256)
+    expect(maxTokens).toBe(512)
+    expect(options).toEqual({ reasoning: 'off', label: 'title' })
   })
 })

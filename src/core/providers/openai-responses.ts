@@ -1,6 +1,7 @@
 import { getFetch, joinUrl } from '../http'
 import { SSE_DONE, sseEvents } from '../sse'
 import type { ChatRequest, ImagePart, Message } from '../types'
+import { isQwenModel, qwenDisableThinkingFields } from './reasoning'
 import { parseToolArgs } from './tool-args'
 import type { ProviderAdapter, ProviderConfig } from './types'
 
@@ -66,12 +67,20 @@ export const openAIResponsesAdapter: ProviderAdapter = {
   async *stream(req: ChatRequest, cfg: ProviderConfig, signal?: AbortSignal) {
     const effort =
       req.reasoningEffort && req.reasoningEffort !== 'default' ? req.reasoningEffort : undefined
+    // Qwen controls thinking through the chat template. A `reasoning` field can
+    // be mapped back to `enable_thinking: true` by newer vLLM/new-api versions,
+    // so it must be omitted when the user asks to turn thinking off.
+    const qwenOff = effort === 'off' && isQwenModel(req.model)
     const body = {
       model: req.model,
       input: convertMessages(req.messages),
       stream: true,
       ...(req.maxTokens !== undefined ? { max_output_tokens: req.maxTokens } : {}),
-      ...(effort ? { reasoning: { effort: EFFORT_LABEL[effort] } } : {}),
+      ...(qwenOff
+        ? qwenDisableThinkingFields()
+        : effort
+          ? { reasoning: { effort: EFFORT_LABEL[effort] } }
+          : {}),
       ...(req.tools?.length
         ? {
             tools: req.tools.map((t) => ({

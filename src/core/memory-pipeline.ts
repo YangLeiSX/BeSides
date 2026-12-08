@@ -99,8 +99,8 @@ export async function runMemoryGatekeeper(
     GATEKEEPER_PROMPT.replace('{{conversation}}', conversationText(messages)),
     config,
     model,
-    128,
-    NO_REASONING,
+    256,
+    GATEKEEPER_OPTS,
   )
   return parseGatekeeper(gate)
 }
@@ -122,6 +122,9 @@ export interface MemoryStore {
 }
 
 const NO_REASONING = { reasoning: 'off' as const }
+const GATEKEEPER_OPTS = { ...NO_REASONING, label: 'memory-gatekeeper' }
+const EXTRACT_OPTS = { ...NO_REASONING, label: 'memory-extract' }
+const SMART_ADD_OPTS = { ...NO_REASONING, label: 'memory-smart-add' }
 
 /**
  * Kelivo-style four-stage background pipeline: Gatekeeper -> Extract -> Smart Add
@@ -150,8 +153,8 @@ export async function runMemoryPipeline(
       ),
       config,
       model,
-      512,
-      NO_REASONING,
+      1024,
+      EXTRACT_OPTS,
     ),
   )
   if (extracted.length === 0) return 0
@@ -165,8 +168,8 @@ export async function runMemoryPipeline(
         ),
         config,
         model,
-        512,
-        NO_REASONING,
+        1024,
+        SMART_ADD_OPTS,
       ),
     ),
     extracted.length,

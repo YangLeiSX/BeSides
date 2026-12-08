@@ -1,6 +1,7 @@
 import { getFetch, joinUrl } from '../http'
 import { SSE_DONE, sseEvents } from '../sse'
 import type { ChatRequest, ImagePart, Message } from '../types'
+import { qwenDisableThinkingFields } from './reasoning'
 import { parseToolArgs } from './tool-args'
 import type { ProviderAdapter, ProviderConfig } from './types'
 
@@ -71,7 +72,7 @@ export const openAIChatAdapter: ProviderAdapter = {
     const effortFields =
       effort === 'off'
         ? isQwen
-          ? { enable_thinking: false }
+          ? qwenDisableThinkingFields()
           : {}
         : effort
           ? isQwen

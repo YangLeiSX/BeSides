@@ -147,9 +147,10 @@ export async function compactMessages(
   options.signal?.addEventListener('abort', forward)
   try {
     const summary = (
-      await complete(prompt, cfg, model, options.maxTokens ?? 1000, {
+      await complete(prompt, cfg, model, options.maxTokens ?? 2000, {
         reasoning: 'off',
         signal: controller.signal,
+        label: 'compact',
       })
     ).trim()
     if (!summary) return null

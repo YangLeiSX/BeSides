@@ -183,6 +183,29 @@ describe('openai-responses adapter event sequence', () => {
       { type: 'function_call_output', call_id: 'fc', output: 'res' },
     ])
   })
+
+  it('turns Qwen thinking off through chat_template_kwargs and omits reasoning', async () => {
+    fetchMock.mockResolvedValue(sseResponse([{ type: 'response.completed' }]))
+    const request: ChatRequest = { ...req, model: 'Qwen3-235B', reasoningEffort: 'off' }
+    const out: StreamEvent[] = []
+    for await (const e of openAIResponsesAdapter.stream(request, cfg)) out.push(e)
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(String(init.body))
+    expect(body.chat_template_kwargs).toEqual({ enable_thinking: false })
+    expect(body.enable_thinking).toBe(false)
+    expect(body.reasoning).toBeUndefined()
+    expect(out).toContainEqual({ type: 'done', finishReason: 'stop' })
+  })
+
+  it('still sends reasoning effort for non-Qwen models when thinking is off', async () => {
+    fetchMock.mockResolvedValue(sseResponse([{ type: 'response.completed' }]))
+    const request: ChatRequest = { ...req, model: 'gpt-5', reasoningEffort: 'off' }
+    for await (const _e of openAIResponsesAdapter.stream(request, cfg)) void _e
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(String(init.body))
+    expect(body.reasoning).toEqual({ effort: 'minimal' })
+    expect(body.chat_template_kwargs).toBeUndefined()
+  })
 })
 
 async function collectWith(messages: Message[]): Promise<StreamEvent[]> {

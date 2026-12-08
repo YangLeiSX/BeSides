@@ -1,4 +1,5 @@
 import { getFetch, joinUrl } from '../http'
+import { reasoningFields } from './reasoning'
 import type { ProviderConfig } from './types'
 import type { ReasoningEffort } from '../types'
 
@@ -7,34 +8,43 @@ export interface CompleteOptions {
   reasoning?: ReasoningEffort
   /** Abort the request; compaction uses this for a hard timeout. */
   signal?: AbortSignal
+  /** Job name used in truncation warnings; never carries a key or URL. */
+  label?: string
 }
 
-function reasoningFields(
-  protocol: ProviderConfig['protocol'],
-  model: string,
-  effort?: ReasoningEffort,
-): Record<string, unknown> {
-  if (!effort || effort === 'default') return {}
-  const isQwen = /qwen/i.test(model)
-  const isGpt5 = /gpt-5/i.test(model)
-  const isOpenAIReasoning = /(^|[/:])o[134](-|$)/i.test(model)
+export class CompletionTruncatedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'CompletionTruncatedError'
+  }
+}
+
+interface CompletionResponse {
+  content?: Array<{ type?: string; text?: string }>
+  choices?: Array<{ message?: { content?: string }; finish_reason?: string }>
+  output_text?: string
+  output?: Array<{ content?: Array<{ type?: string; text?: string }>; finish_reason?: string }>
+  status?: string
+  incomplete_details?: { reason?: string }
+  stop_reason?: string
+}
+
+function isTruncated(json: CompletionResponse, protocol: ProviderConfig['protocol']): boolean {
+  if (protocol === 'anthropic') return json.stop_reason === 'max_tokens'
   if (protocol === 'openai-responses') {
-    if (effort === 'off') {
-      if (isGpt5) return { reasoning: { effort: 'minimal' } }
-      if (isOpenAIReasoning) return { reasoning: { effort: 'low' } }
-      return {}
-    }
-    return { reasoning: { effort } }
+    return (
+      json.status === 'incomplete' ||
+      json.incomplete_details?.reason === 'max_output_tokens' ||
+      (json.output ?? []).some(
+        (item) =>
+          item.finish_reason === 'incomplete' ||
+          item.finish_reason === 'max_output_tokens' ||
+          item.finish_reason === 'length',
+      )
+    )
   }
-  if (protocol === 'anthropic') return {}
-  if (effort === 'off') {
-    if (isQwen) return { enable_thinking: false }
-    if (isGpt5) return { reasoning_effort: 'minimal' }
-    if (isOpenAIReasoning) return { reasoning_effort: 'low' }
-    return {}
-  }
-  if (isQwen) return { enable_thinking: true }
-  return { reasoning_effort: effort }
+  const finish = json.choices?.[0]?.finish_reason
+  return finish === 'length' || finish === 'max_tokens'
 }
 
 /** Non-streaming single-turn completion, used by memory and title jobs. */
@@ -78,25 +88,26 @@ export async function complete(
     signal: options.signal,
   })
   if (!res.ok) throw new Error(`complete HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)
-  const json = (await res.json()) as {
-    content?: Array<{ type?: string; text?: string }>
-    choices?: Array<{ message?: { content?: string } }>
-    output_text?: string
-    output?: Array<{ content?: Array<{ type?: string; text?: string }> }>
+  const json = (await res.json()) as CompletionResponse
+  const text = isAnthropic
+    ? (json.content ?? [])
+        .filter((c) => c.type === 'text')
+        .map((c) => c.text ?? '')
+        .join('')
+    : isResponses
+      ? json.output_text ||
+        (json.output ?? [])
+          .flatMap((item) => item.content ?? [])
+          .filter((part) => part.type === 'output_text' || part.type === 'text')
+          .map((part) => part.text ?? '')
+          .join('')
+      : (json.choices?.[0]?.message?.content ?? '')
+
+  if (isTruncated(json, cfg.protocol)) {
+    const message = `后台补全被 max tokens 截断：${options.label ?? 'complete'} / ${model}`
+    console.warn(`[complete] ${message}`)
+    throw new CompletionTruncatedError(message)
   }
-  if (isAnthropic) {
-    return (json.content ?? [])
-      .filter((c) => c.type === 'text')
-      .map((c) => c.text ?? '')
-      .join('')
-  }
-  if (isResponses) {
-    if (json.output_text) return json.output_text
-    return (json.output ?? [])
-      .flatMap((item) => item.content ?? [])
-      .filter((part) => part.type === 'output_text' || part.type === 'text')
-      .map((part) => part.text ?? '')
-      .join('')
-  }
-  return json.choices?.[0]?.message?.content ?? ''
+  if (!text) console.warn(`[complete] 无最终文本：${options.label ?? 'complete'} / ${model}`)
+  return text
 }
