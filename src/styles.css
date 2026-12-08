@@ -42,6 +42,8 @@
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.025) inset;
   --shadow-float: 0 18px 44px -22px rgba(0, 0, 0, 0.85), 0 2px 8px rgba(0, 0, 0, 0.28);
 
+  --sidebar-row: 36px;
+
   --radius-sm: 8px;
   --radius: 12px;
   --radius-lg: 16px;
@@ -208,7 +210,8 @@ button:disabled {
 
 .new-chat {
   margin: 2px 12px 12px;
-  height: 40px;
+  height: var(--sidebar-row);
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -238,7 +241,7 @@ button:disabled {
 }
 
 .nav-item {
-  height: 36px;
+  height: var(--sidebar-row);
   display: flex;
   align-items: center;
   gap: 10px;

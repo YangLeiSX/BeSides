@@ -292,9 +292,21 @@ const shot = async (name) => {
   await page.screenshot({ path: join(out, `${name}.png`) })
 }
 
+/** Regression guard: the new-chat button used to be 40px next to 36px nav rows. */
+const checkSidebarRowHeights = async (label) => {
+  const { button, nav } = await page.evaluate(() => ({
+    button: document.querySelector('.new-chat')?.getBoundingClientRect().height,
+    nav: document.querySelector('.nav-item')?.getBoundingClientRect().height,
+  }))
+  if (button !== nav) {
+    errors.push(`LAYOUT ${label}: new-chat=${button}px nav-item=${nav}px`)
+  }
+}
+
 await page.goto('http://localhost:5173', { waitUntil: 'networkidle' })
 await page.waitForSelector('.chat')
 await page.waitForTimeout(700)
+await checkSidebarRowHeights('full')
 await page.locator('.conv-item').first().click()
 await page.waitForTimeout(500)
 await shot('01-chat-dark')
@@ -398,6 +410,7 @@ await shot('07b-history-light')
 await page.locator('.nav-item').nth(0).click()
 await page.setViewportSize({ width: 760, height: 800 })
 await page.waitForTimeout(400)
+await checkSidebarRowHeights('narrow')
 await shot('08-narrow-light')
 await page.setViewportSize({ width: 420, height: 800 })
 await page.waitForTimeout(400)
@@ -411,3 +424,4 @@ await shot('10-phone-history-light')
 console.log(`shots: ${out}`)
 console.log('errors:', errors.length ? JSON.stringify(errors.slice(0, 10), null, 2) : 'none')
 await browser.close()
+if (errors.some((e) => e.startsWith('LAYOUT'))) process.exitCode = 1
