@@ -83,6 +83,14 @@ import type {
   StreamEvent,
   ToolSchema,
 } from './core/types'
+import {
+  createToolCallGuard,
+  formatAvailableTools,
+  isKnownTool,
+  MAX_TOOL_CALL_RETRIES,
+  parsePseudoToolCalls,
+  stripPseudoToolCalls,
+} from './core/tool-validation'
 import { Icon, type IconName } from './ui/Icon'
 import { EditableTitle } from './ui/EditableTitle'
 import { LogoMark } from './ui/LogoMark'
@@ -1099,6 +1107,9 @@ export default function App() {
     let ok = true
     let aborted = false
     let usedMemoryTool = false
+    // Consecutive unusable tool calls (unknown name, or a call written as text)
+    // are counted across tool rounds of this run; a successful call clears it.
+    const toolCallGuard = createToolCallGuard()
     // Token deltas arrive faster than the display refreshes, so coalesce them
     // into one paint per frame instead of one setState per delta. The pending
     // array is captured at flush time, so a frame always paints the newest
@@ -1254,7 +1265,14 @@ export default function App() {
         let answer = ''
         let reasoning = ''
         let streamError = ''
-        const calls: Array<{ id: string; name: string; args: unknown; argsError?: string }> = []
+        const calls: Array<{
+          id: string
+          name: string
+          args: unknown
+          argsError?: string
+          /** Synthesised from prose; never executed, only answered with an error. */
+          textForm?: boolean
+        }> = []
         const streamingParts = () => {
           const parts: Message['parts'] = []
           if (reasoning) parts.push({ type: 'reasoning', text: reasoning })
@@ -1331,6 +1349,22 @@ export default function App() {
           ok = false
           break
         }
+        // A model can write a tool call into its prose instead of emitting a
+        // protocol tool_call event. Turn every recognised one into a real call
+        // so it is answered in this turn instead of ending it; a known name is
+        // still not executed, it is told to use the protocol.
+        const pseudoCalls = parsePseudoToolCalls(answer)
+        if (pseudoCalls.length > 0) {
+          answer = stripPseudoToolCalls(answer, pseudoCalls)
+          calls.push(
+            ...pseudoCalls.map((call) => ({
+              id: `pseudo-${uid()}`,
+              name: call.name,
+              args: call.args,
+              textForm: true,
+            })),
+          )
+        }
         if (calls.length === 0) {
           commit([
             ...convo,
@@ -1356,6 +1390,8 @@ export default function App() {
           },
         ])
         await nextPaint()
+
+        let stopAfterTools = false
 
         for (const call of calls) {
           if (controller.signal.aborted) {
@@ -1383,62 +1419,81 @@ export default function App() {
           ])
           await nextPaint()
 
-          let content = 'unknown tool'
+          let content: string
           let isError = false
-          try {
-            if (call.argsError) {
-              isError = true
-              content = `工具参数无效，未执行：${call.argsError}`
-            } else {
-              const localTool = findLocalTool(call.name)
-              if (localTool) {
-                content = await localTool.run(call.args as Record<string, unknown>)
-              } else if (settings.enableHistoryTool && isHistoryTool(call.name)) {
-                content = await runHistoryTool(
-                  call.name,
-                  call.args as Record<string, unknown>,
-                  { embedding: hydrateEmbedding(settings.embedding), excludeConvId: targetId },
-                )
-              } else if (
-                settings.enableMemory &&
-                settings.enableMemoryTools &&
-                isMemoryTool(call.name)
-              ) {
-                usedMemoryTool = true
-                content = await runMemoryTool(
-                  call.name,
-                  call.args as Record<string, unknown>,
-                )
-              } else if (call.name === 'query_knowledge_base') {
-                const query = String((call.args as { query?: string })?.query ?? '')
-                const kb = bases.find((b) => b.id === activeBase)
-                const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
-                if (!embeddingModel) throw new Error('知识库没有可用的嵌入模型')
-                const vector =
-                  (await embedTexts([query], { ...hydrateEmbedding(settings.embedding), model: embeddingModel }))[0] ?? []
-                const hits = await api.searchBase(activeBase, vector, 5, embeddingModel)
-                content = JSON.stringify(hits)
-              } else {
-                const tool = tools.find((t) => t.name === call.name)
-                if (!tool) {
-                  isError = true
-                  content = `未知工具：${call.name}`
+          if (stopAfterTools) {
+            // Every announced call still needs a result for strict providers.
+            isError = true
+            content = '已停止：连续收到无法执行的工具调用，本轮不再继续。'
+          } else {
+            try {
+              const known = isKnownTool(call.name, toolSchemas)
+              if (!known || call.textForm) {
+                isError = true
+                const decision = toolCallGuard.recordFailure()
+                if (decision.shouldStop) {
+                  stopAfterTools = true
+                  content = `Error: 连续 ${MAX_TOOL_CALL_RETRIES} 次收到无法执行的工具调用（${call.name}），已停止。请通过工具调用协议调用已提供的工具。`
+                } else if (!known) {
+                  content = `Error: 工具 ${call.name} 不存在。可用工具：${formatAvailableTools(toolSchemas)}`
                 } else {
-                  const result = await api.callTool(
-                    tool.serverId,
-                    tool.remoteName,
+                  content = `Error: 检测到文本形式的工具调用 ${call.name}，未执行。请通过工具调用协议发起，不要把调用写在正文里。`
+                }
+              } else if (call.argsError) {
+                isError = true
+                content = `工具参数无效，未执行：${call.argsError}`
+              } else {
+                const localTool = findLocalTool(call.name)
+                if (localTool) {
+                  content = await localTool.run(call.args as Record<string, unknown>)
+                } else if (settings.enableHistoryTool && isHistoryTool(call.name)) {
+                  content = await runHistoryTool(
+                    call.name,
+                    call.args as Record<string, unknown>,
+                    { embedding: hydrateEmbedding(settings.embedding), excludeConvId: targetId },
+                  )
+                } else if (
+                  settings.enableMemory &&
+                  settings.enableMemoryTools &&
+                  isMemoryTool(call.name)
+                ) {
+                  usedMemoryTool = true
+                  content = await runMemoryTool(
+                    call.name,
                     call.args as Record<string, unknown>,
                   )
-                  content = resultText(result)
-                  if (result && typeof result === 'object' && (result as { isError?: boolean }).isError) {
+                } else if (call.name === 'query_knowledge_base') {
+                  const query = String((call.args as { query?: string })?.query ?? '')
+                  const kb = bases.find((b) => b.id === activeBase)
+                  const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
+                  if (!embeddingModel) throw new Error('知识库没有可用的嵌入模型')
+                  const vector =
+                    (await embedTexts([query], { ...hydrateEmbedding(settings.embedding), model: embeddingModel }))[0] ?? []
+                  const hits = await api.searchBase(activeBase, vector, 5, embeddingModel)
+                  content = JSON.stringify(hits)
+                } else {
+                  const tool = tools.find((t) => t.name === call.name)
+                  if (!tool) {
                     isError = true
+                    content = `未知工具：${call.name}`
+                  } else {
+                    const result = await api.callTool(
+                      tool.serverId,
+                      tool.remoteName,
+                      call.args as Record<string, unknown>,
+                    )
+                    content = resultText(result)
+                    if (result && typeof result === 'object' && (result as { isError?: boolean }).isError) {
+                      isError = true
+                    }
                   }
                 }
+                if (!isError) toolCallGuard.recordSuccess()
               }
+            } catch (e) {
+              isError = true
+              content = `tool error: ${String(e)}`
             }
-          } catch (e) {
-            isError = true
-            content = `tool error: ${String(e)}`
           }
 
           if (controller.signal.aborted) {
@@ -1489,6 +1544,7 @@ export default function App() {
         if (aborted) {
           // Every announced tool_call needs a result, or the provider rejects the
           // next request. An interrupt can stop the loop before later calls run.
+          // Checked before the guard stop: an abort must not leave a call open.
           const answered = new Set(
             convo.flatMap((m) => m.parts.filter((p) => p.type === 'tool_result').map((p) => p.id)),
           )
@@ -1513,6 +1569,20 @@ export default function App() {
               })),
             ])
           }
+          break
+        }
+        if (stopAfterTools) {
+          const message = `连续 ${MAX_TOOL_CALL_RETRIES} 次收到无法执行的工具调用，已停止本轮。请通过工具调用协议调用已提供的工具。`
+          if (activeIdRef.current === targetId) setError(message)
+          commit([
+            ...convo,
+            {
+              id: uid(),
+              role: 'assistant',
+              parts: [{ type: 'text', text: message }],
+              createdAt: Date.now(),
+            },
+          ])
           break
         }
       }
