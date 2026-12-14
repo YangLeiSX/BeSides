@@ -1,10 +1,16 @@
 import { embedTexts, type EmbeddingConfig } from './kb'
 import { filterSemanticHits, mergeHistoryHits, type MergedHistoryHit } from './history'
-import { api } from './ipc'
+import { api, type Conversation } from './ipc'
+import { formatStamp, toMillis } from './time-context'
 import type { Message, ToolSchema } from './types'
+
+export { toMillis } from './time-context'
 
 export const HISTORY_TOOL_NAMES = ['search_conversations', 'read_conversation'] as const
 export type HistoryToolName = (typeof HISTORY_TOOL_NAMES)[number]
+
+/** Empty-query search returns this many of the most recently updated conversations. */
+const RECENT_CONVERSATIONS = 3
 
 export const HISTORY_TOOL_SCHEMAS: ToolSchema[] = [
   {
@@ -12,27 +18,28 @@ export const HISTORY_TOOL_SCHEMAS: ToolSchema[] = [
     description:
       '检索用户过去保存的对话记录（关键词 + 语义，已归档的也会返回，回收站除外）。' +
       '当用户说“我们之前聊过”“上次讨论的结论”“以前提到过”或需要引用旧对话时使用。' +
-      '返回对话 ID、标题、日期和命中片段；片段不完整时用 read_conversation 读取上下文。',
+      '返回对话 ID、标题、日期和命中片段；片段不完整时用 read_conversation 读取上下文。' +
+      'query 留空时返回最近 3 个对话，用于判断“上次”聊的是什么。',
     parameters: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: '检索词或自然语言问题，例如“部署脚本”“上次说的索引方案”',
+          description:
+            '检索词或自然语言问题，例如“部署脚本”“上次说的索引方案”；留空则返回最近的对话',
         },
         limit: {
           type: 'integer',
-          description: '返回的命中条数，默认 8，最多 20',
+          description: '返回的命中条数，默认 8，最多 20（query 为空时忽略）',
         },
       },
-      required: ['query'],
     },
   },
   {
     name: 'read_conversation',
     description:
       '读取某个历史对话的正文，只包含用户和助手的文字（省略推理过程和工具输出）。' +
-      'conversationId 来自 search_conversations 的结果；可用 aroundMessageId 从某条命中附近开始读。',
+      'conversationId 来自 search_conversations 的结果；每条消息带发送时间。可用 aroundMessageId 从某条命中附近开始读。',
     parameters: {
       type: 'object',
       properties: {
@@ -49,13 +56,6 @@ export const HISTORY_TOOL_SCHEMAS: ToolSchema[] = [
 
 const MAX_RESULT_CHARS = 6000
 const MAX_MESSAGE_CHARS = 800
-
-/** `updatedAt` / `deletedAt` are stored as seconds in SQLite; tests and older
- * browser data use milliseconds. Accept both. */
-export function toMillis(ts: number): number {
-  if (!ts) return 0
-  return ts > 1e12 ? ts : ts * 1000
-}
 
 function formatLocalDateTime(ts: number): string {
   const d = new Date(toMillis(ts))
@@ -89,6 +89,11 @@ function messageText(message: Message): string {
 }
 
 /** Trim a conversation to a readable window instead of flooding the context. */
+function stampOf(ts: number): string {
+  return ts > 0 ? formatStamp(ts) : ''
+}
+
+/** Trim a conversation to a readable window instead of flooding the context. */
 export function formatConversation(
   messages: Message[],
   conversationId: string,
@@ -96,7 +101,12 @@ export function formatConversation(
 ): string {
   const usable = messages
     .filter((message) => message.role === 'user' || message.role === 'assistant')
-    .map((message) => ({ id: message.id, role: message.role, text: messageText(message) }))
+    .map((message) => ({
+      id: message.id,
+      role: message.role,
+      at: stampOf(message.createdAt),
+      text: messageText(message),
+    }))
     .filter((message) => message.text.length > 0)
 
   let end = usable.length
@@ -114,11 +124,35 @@ export function formatConversation(
     used += text.length
   }
 
+  const withTime = usable.filter((message) => message.at)
   return JSON.stringify({
     conversationId,
+    startedAt: withTime[0]?.at ?? '',
+    lastAt: withTime[withTime.length - 1]?.at ?? '',
     totalMessages: usable.length,
     truncated: picked.length < usable.length,
     messages: picked,
+  })
+}
+
+/** Most recently updated conversations, for an empty search query. */
+export function formatRecentConversations(
+  conversations: Conversation[],
+  excludeConvId?: string,
+): string {
+  const recent = conversations
+    .filter((conv) => conv.id !== excludeConvId)
+    .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt))
+    .slice(0, RECENT_CONVERSATIONS)
+  return JSON.stringify({
+    count: recent.length,
+    results: recent.map((conv) => ({
+      conversationId: conv.id,
+      title: conv.title || '未命名',
+      date: formatLocalDateTime(conv.updatedAt),
+      archived: Boolean(conv.archivedAt),
+    })),
+    hint: '未指定检索词，返回最近的对话。需要正文时用 read_conversation。',
   })
 }
 
@@ -135,7 +169,13 @@ export async function runHistoryTool(
 ): Promise<string> {
   if (name === 'search_conversations') {
     const query = String(args.query ?? '').trim()
-    if (!query) throw new Error('query 不能为空')
+    if (!query) {
+      const [active, archived] = await Promise.all([
+        api.listConversations('active'),
+        api.listConversations('archived'),
+      ])
+      return formatRecentConversations([...active, ...archived], ctx.excludeConvId)
+    }
     const limit = Math.min(20, Math.max(1, Number(args.limit) || 8))
 
     const keyword = await api.searchHistoryFts(query, 40)

@@ -27,7 +27,7 @@ describe('memory pipeline helpers', () => {
     ])
     expect(xml).toContain('<user_memory type="identity">')
     expect(xml).toContain('<user_memory type="workflow">')
-    expect(xml).toContain('<item id="mem_1" v="1">用户叫 Alice</item>')
+    expect(xml).toMatch(/<item id="mem_1" v="1" date="\d{4}-\d{2}-\d{2}">用户叫 Alice<\/item>/)
     expect(xml).not.toContain('已失效')
   })
 

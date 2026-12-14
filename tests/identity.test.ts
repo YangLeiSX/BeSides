@@ -16,6 +16,13 @@ describe('buildIdentityPrompt', () => {
     expect(text).toContain('若收到 <user_profile> 且与用户当前明确说明冲突，以当前说明为准')
   })
 
+  it('explains the message time labels and how to judge "last time"', () => {
+    const text = buildIdentityPrompt('P', 'M')
+    expect(text).toContain('用户消息开头方括号里的时间')
+    expect(text).toContain('不要复述在回答里')
+    expect(text).toContain('“刚才 / 前面”')
+  })
+
   it('changes when the active model changes', () => {
     expect(buildIdentityPrompt('P', 'model-a')).not.toBe(buildIdentityPrompt('P', 'model-b'))
   })

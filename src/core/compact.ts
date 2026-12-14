@@ -3,6 +3,7 @@ import { messageTokens } from './metrics'
 import { complete } from './providers/complete'
 import type { ProviderConfig } from './providers/types'
 import { uid, type ProviderSetting } from './settings'
+import { formatCoverage, formatStamp } from './time-context'
 import type { Message } from './types'
 
 export interface CompactOptions {
@@ -107,7 +108,9 @@ function serializePrefix(messages: Message[]): string {
       .replace(/\s+/g, ' ')
       .trim()
     if (!parts) continue
-    const line = `${message.role === 'user' ? '用户' : message.role === 'tool' ? '工具' : '助手'}：${parts.slice(0, 1500)}`
+    const who = message.role === 'user' ? '用户' : message.role === 'tool' ? '工具' : '助手'
+    const stamp = message.createdAt > 0 ? `[${formatStamp(message.createdAt)}] ` : ''
+    const line = `${stamp}${who}：${parts.slice(0, 1500)}`
     if (chars + line.length > 30_000) break
     lines.push(line)
     chars += line.length
@@ -154,13 +157,18 @@ export async function compactMessages(
       })
     ).trim()
     if (!summary) return null
+    // The date range comes from stored timestamps, not from the model.
+    const stamps = messages.slice(0, split).map((m) => m.createdAt).filter((t) => t > 0)
+    const from = stamps.length ? Math.min(...stamps) : 0
+    const to = stamps.length ? Math.max(...stamps) : Date.now()
+    const header = from ? `以下为 ${formatCoverage(from, to)} 的对话摘要：` : '以下为此前对话的摘要：'
     return [
       {
         id: uid(),
         role: 'assistant',
         kind: 'summary',
-        parts: [{ type: 'text', text: summary }],
-        createdAt: Date.now(),
+        parts: [{ type: 'text', text: `${header}\n${summary}` }],
+        createdAt: to,
       },
       ...messages.slice(split),
     ]

@@ -52,6 +52,7 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   autoCompact: true,
   compactThreshold: 0.7,
   historyImageTurns: 2,
+  autoLocation: false,
   ...over,
 })
 

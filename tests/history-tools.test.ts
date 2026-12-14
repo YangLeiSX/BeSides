@@ -75,9 +75,23 @@ describe('formatConversation', () => {
     const parsed = JSON.parse(formatConversation(messages, 'c1'))
     expect(parsed.totalMessages).toBe(2)
     expect(parsed.messages).toEqual([
-      { id: 'u1', role: 'user', text: '问题' },
-      { id: 'a1', role: 'assistant', text: '回答' },
+      { id: 'u1', role: 'user', at: expect.any(String), text: '问题' },
+      { id: 'a1', role: 'assistant', at: expect.any(String), text: '回答' },
     ])
+  })
+
+  it('gives each message its send time and the conversation its start and last time', () => {
+    const at = (y: number, mo: number, d: number, h: number, mi: number) =>
+      new Date(y, mo - 1, d, h, mi).getTime()
+    const messages: Message[] = [
+      { id: 'u1', role: 'user', parts: [{ type: 'text', text: '第一问' }], createdAt: at(2026, 12, 8, 9, 0) },
+      { id: 'a1', role: 'assistant', parts: [{ type: 'text', text: '第一答' }], createdAt: at(2026, 12, 8, 9, 1) },
+      { id: 'u2', role: 'user', parts: [{ type: 'text', text: '第二问' }], createdAt: at(2026, 12, 10, 21, 30) },
+    ]
+    const parsed = JSON.parse(formatConversation(messages, 'c1'))
+    expect(parsed.startedAt).toBe('2026-12-08 周二 09:00')
+    expect(parsed.lastAt).toBe('2026-12-10 周四 21:30')
+    expect(parsed.messages[2]).toMatchObject({ id: 'u2', at: '2026-12-10 周四 21:30' })
   })
 
   it('caps the window around a hit instead of returning the whole conversation', () => {

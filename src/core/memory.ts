@@ -1,3 +1,5 @@
+import { formatDay } from './time-context'
+
 export type MemoryType = 'identity' | 'workflow' | 'voice' | 'instruction'
 export type MemorySource = 'manual' | 'tool' | 'extracted' | 'distilled'
 
@@ -24,7 +26,11 @@ export function buildMemoryXml(entries: MemoryEntry[]): string {
     const items = active.filter((e) => e.type === type)
     if (items.length === 0) return ''
     const body = items
-      .map((e) => `<item id="${e.id}" v="${e.updatedAt ?? e.createdAt}">${e.content}</item>`)
+      .map((e) => {
+        const version = e.updatedAt ?? e.createdAt
+        const date = version > 0 ? ` date="${formatDay(version)}"` : ''
+        return `<item id="${e.id}" v="${version}"${date}>${e.content}</item>`
+      })
       .join('\n')
     return `<user_memory type="${type}">\n${body}\n</user_memory>`
   }).filter(Boolean)
@@ -64,7 +70,8 @@ export const SMART_ADD_BATCH_PROMPT = `你在维护用户的长期记忆。对�
 MERGE / CONFLICT / DELETE 必须给 target；找不到对应条目就用 SKIP，绝对不要猜。
 content 只在 NEW / MERGE / CONFLICT 时给出，写成第三人称完整中文句子。`
 
-export const MEMORY_RULES_ZH = `你会收到 <user_profile> 中的 <user_memory> 条目，每条带 id 和 v（版本号）。
+export const MEMORY_RULES_ZH = `你会收到 <user_profile> 中的 <user_memory> 条目，每条带 id、v（版本号）和 date（最后更新日期）。
+- 时间敏感的内容以当前时间为准；不要把较早 date 的记忆当成现在的状态，必要时说明它记于哪天。
 - 每次回答前先阅读这份用户画像：与当前问题相关的 identity / workflow / voice / instruction 条目要主动应用，尤其是用户偏好、常用术语、语气和长期约束。
 - 不要让用户重复已经告诉过你的信息；记忆里没有的当前状态、时间敏感事实仍然要询问或说明不确定，不要从旧记忆推断。
 - 不要在无关回答中主动宣称“我记得”或原样复述记忆；自然地按相关记忆执行即可。用户主动询问记忆时，可以基于画像如实概括相关内容。若用户明确否认或更新了某条记忆，以用户当前说法为准。

@@ -37,6 +37,8 @@ export interface Settings {
   compactThreshold: number
   /** How many recent image-bearing user messages keep their images per request. */
   historyImageTurns: number
+  /** Tell the model a rough city derived from the system time zone (off by default). */
+  autoLocation: boolean
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -53,6 +55,7 @@ export const DEFAULT_SETTINGS: Settings = {
   autoCompact: true,
   compactThreshold: 0.7,
   historyImageTurns: 2,
+  autoLocation: false,
 }
 
 export const STORAGE_KEY = 'besides.settings.v1'
@@ -169,6 +172,7 @@ export function migrateSettings(raw: Record<string, unknown>): Settings {
       typeof raw.enableMemoryTools === 'boolean' ? raw.enableMemoryTools : true,
     enableHistoryTool:
       typeof raw.enableHistoryTool === 'boolean' ? raw.enableHistoryTool : true,
+    autoLocation: typeof raw.autoLocation === 'boolean' ? raw.autoLocation : false,
     autoCompact:
       typeof raw.autoCompact === 'boolean' ? raw.autoCompact : DEFAULT_SETTINGS.autoCompact,
     compactThreshold:

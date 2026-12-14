@@ -64,6 +64,21 @@ describe('buildMemoryXml all four types with mixed status', () => {
     )
   })
 
+  it('adds the last-update date to each item when a version time is known', () => {
+    const day = new Date(2026, 11, 10, 21, 30).getTime()
+    const xml = buildMemoryXml([entry({ id: 'd', type: 'identity', content: 'dated', updatedAt: day })])
+    expect(xml).toContain(`<item id="d" v="${day}" date="2026-12-10">dated</item>`)
+  })
+
+  it('formats legacy second-based timestamps as their real date', () => {
+    const millis = Date.UTC(2026, 11, 10, 12, 0)
+    const seconds = Math.floor(millis / 1000)
+    const xml = buildMemoryXml([
+      entry({ id: 'legacy', type: 'identity', content: 'legacy date', updatedAt: seconds }),
+    ])
+    expect(xml).toContain(`<item id="legacy" v="${seconds}" date="2026-12-10">legacy date</item>`)
+  })
+
   it('returns empty when every entry is archived', () => {
     expect(buildMemoryXml([entry({ status: 'archived' }), entry({ status: 'archived' })])).toBe('')
   })

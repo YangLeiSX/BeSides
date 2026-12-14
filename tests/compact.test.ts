@@ -105,13 +105,27 @@ describe('context compaction', () => {
     expect(next?.[0]).toMatchObject({ kind: 'summary', role: 'assistant' })
     expect(next?.[0].parts[0]).toEqual({
       type: 'text',
-      text: '用户要一份中文摘要；已完成 A，待办 B。',
+      text: expect.stringMatching(/^以下为 .+ 的对话摘要：\n用户要一份中文摘要；已完成 A，待办 B。$/),
     })
     expect(next?.slice(1)).toEqual(messages.slice(compactSplitIndex(messages, 300)))
     expect(completeMock).toHaveBeenCalledTimes(1)
     expect(completeMock.mock.calls[0][4]).toMatchObject({ reasoning: 'off' })
     expect(completeMock.mock.calls[0][4]).toHaveProperty('signal')
     expect(completeMock.mock.calls[0][0]).toContain('只输出摘要正文')
+  })
+
+  it('states the covered date range from stored timestamps, not from the model', async () => {
+    completeMock.mockResolvedValue('摘要正文')
+    const day = (d: number) => new Date(2026, 11, d, 10, 0).getTime()
+    const messages = Array.from({ length: 12 }, (_, i) => ({
+      ...msg(i, 'y'.repeat(400)),
+      createdAt: day(1 + i),
+    }))
+    const split = compactSplitIndex(messages, 300)
+    const next = await compactMessages(messages, cfg, 'fake-model', { keepTokens: 300 })
+    const first = next?.[0].parts[0] as { text: string }
+    expect(first.text.startsWith(`以下为 2026-12-01 至 2026-12-${String(split).padStart(2, '0')} 的对话摘要：`)).toBe(true)
+    expect(next?.[0].createdAt).toBe(day(split))
   })
 
   it('can force a short tail for manual compaction', () => {

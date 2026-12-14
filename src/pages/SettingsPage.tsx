@@ -13,6 +13,7 @@ import {
 } from '../core/secrets'
 import type { ReasoningEffort } from '../core/types'
 import { IN_TAURI } from '../core/env'
+import { approximateCity, systemTimeZone } from '../core/time-context'
 import { RELEASES_PAGE, type UpdateCheck } from '../core/update'
 import { Field, Section } from '../ui/Form'
 import { Icon } from '../ui/Icon'
@@ -505,6 +506,24 @@ export function SettingsPage({
                     onClick={() =>
                       setSettings({ ...settings, enableHistoryTool: !settings.enableHistoryTool })
                     }
+                  >
+                    <span />
+                  </button>
+                </div>
+                <div className="switch-row">
+                  <div>
+                    <div className="switch-title">告知模型大致所在地</div>
+                    <div className="field-hint">
+                      {settings.autoLocation
+                        ? `根据系统时区推断：${approximateCity(systemTimeZone()) || '无法识别城市'}。发送给所有供应商，可随时关闭。`
+                        : '默认关闭。开启后根据系统时区推断城市（只到城市级别，可能不准），随系统提示发送。'}
+                    </div>
+                  </div>
+                  <button
+                    className={`switch${settings.autoLocation ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={settings.autoLocation}
+                    onClick={() => setSettings({ ...settings, autoLocation: !settings.autoLocation })}
                   >
                     <span />
                   </button>

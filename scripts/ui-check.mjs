@@ -357,6 +357,25 @@ const nav = page.locator('.nav-item')
 await nav.nth(2).click()
 await page.waitForTimeout(300)
 await shot('02-settings-dark')
+const locationRow = page.locator('.switch-row').filter({ hasText: '告知模型大致所在地' })
+const locationSwitch = locationRow.locator('button.switch')
+if ((await locationSwitch.getAttribute('aria-checked')) !== 'false') {
+  errors.push('SETTINGS location sharing should default to off')
+}
+await locationSwitch.click()
+await page.waitForFunction(
+  () => JSON.parse(localStorage.getItem('besides.settings.v1') ?? '{}').autoLocation === true,
+)
+if ((await locationSwitch.getAttribute('aria-checked')) !== 'true') {
+  errors.push('SETTINGS location sharing switch did not turn on')
+}
+await locationSwitch.click()
+await page.waitForFunction(
+  () => JSON.parse(localStorage.getItem('besides.settings.v1') ?? '{}').autoLocation === false,
+)
+if ((await locationSwitch.getAttribute('aria-checked')) !== 'false') {
+  errors.push('SETTINGS location sharing switch did not turn off')
+}
 await page.setViewportSize({ width: 1280, height: 1400 })
 await page.waitForTimeout(300)
 await shot('02b-settings-tall-dark')
@@ -424,4 +443,4 @@ await shot('10-phone-history-light')
 console.log(`shots: ${out}`)
 console.log('errors:', errors.length ? JSON.stringify(errors.slice(0, 10), null, 2) : 'none')
 await browser.close()
-if (errors.some((e) => e.startsWith('LAYOUT'))) process.exitCode = 1
+if (errors.some((e) => e.startsWith('LAYOUT') || e.startsWith('SETTINGS'))) process.exitCode = 1

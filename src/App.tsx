@@ -134,6 +134,12 @@ import {
 } from './core/outbox'
 import { normalizeUserTurns } from './core/messages'
 import {
+  approximateCity,
+  buildLocationPrompt,
+  labelUserMessages,
+  systemTimeZone,
+} from './core/time-context'
+import {
   cancelRunLifecycle,
   createRunLifecycle,
   shouldPersistRun,
@@ -1179,6 +1185,7 @@ export default function App() {
     const systemText = composeSystemPrompt(
       buildIdentityPrompt(provider.name, model.model, provider.protocol),
       settings.systemPrompt,
+      settings.autoLocation ? buildLocationPrompt(approximateCity(systemTimeZone())) : '',
       memoryRules,
       memoryXml,
     )
@@ -1213,7 +1220,7 @@ export default function App() {
         // Fold adjacent user turns for the request only: an interrupted run can
         // leave two in a row, which strict providers reject.
         const requestConvo = normalizeUserTurns(
-          trimHistoryImages(convo, settings.historyImageTurns),
+          labelUserMessages(trimHistoryImages(convo, settings.historyImageTurns)),
         )
         const requestMessages: Message[] = systemText
           ? [
@@ -1616,7 +1623,7 @@ export default function App() {
       if (settings.autoCompact && !aborted && ok && bgModel) {
         const window =
           model.contextWindow ?? inferModelMeta(model.model, provider.protocol).contextWindow
-        const requestConvo = trimHistoryImages(convo, settings.historyImageTurns)
+        const requestConvo = labelUserMessages(trimHistoryImages(convo, settings.historyImageTurns))
         const used =
           estimateTokens(systemText) +
           requestConvo.reduce((total, message) => total + messageTokens(message), 0) +
@@ -2260,6 +2267,7 @@ export default function App() {
       composeSystemPrompt(
         buildIdentityPrompt(activeProviderName, activeModel.model, activeProviderProtocol),
         settings.systemPrompt,
+        settings.autoLocation ? buildLocationPrompt(approximateCity(systemTimeZone())) : '',
         settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : '',
         buildMemoryXml(memories as unknown as MemoryEntry[]),
       ),
@@ -2267,9 +2275,11 @@ export default function App() {
     // The `streaming` placeholder is this round's output, not the input that
     // is sent to the model — exclude it so the ratio matches the compacted
     // request context (and the auto-compaction check in runChat).
-    const requestConvo = trimHistoryImages(
-      messages.filter((message) => message.id !== 'streaming'),
-      settings.historyImageTurns,
+    const requestConvo = labelUserMessages(
+      trimHistoryImages(
+        messages.filter((message) => message.id !== 'streaming'),
+        settings.historyImageTurns,
+      ),
     )
     total += requestConvo.reduce((sum, message) => sum + messageTokens(message), 0)
     total += estimateImageTokens(requestConvo)
@@ -2282,6 +2292,7 @@ export default function App() {
     buildToolSchemas,
     messages,
     settings.systemPrompt,
+    settings.autoLocation,
     settings.historyImageTurns,
     settings.enableMemory,
     settings.enableMemoryTools,
