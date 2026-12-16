@@ -757,17 +757,76 @@ impl Store {
         Ok(())
     }
 
-    /// Changing the embedding model invalidates every stored vector, so clear the index.
-    pub fn update_base_embedding_model(&self, id: i64, model: &str) -> Result<i64> {
+    /// Chunk texts in the exact order `reembed_base` expects the new vectors.
+    pub fn base_chunk_texts(&self, base_id: i64) -> Result<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT text FROM kb_chunks WHERE base_id = ?1
+             ORDER BY filename, chunk_index, id",
+        )?;
+        let rows = stmt.query_map(params![base_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Swap in vectors computed with a new embedding model without touching chunk
+    /// text or row ids. Everything validates before the single commit, so a failed
+    /// or cancelled rebuild leaves the old vectors and model name intact.
+    pub fn reembed_base(
+        &self,
+        id: i64,
+        from_model: &str,
+        to_model: &str,
+        embeddings: &[Vec<f32>],
+    ) -> Result<usize> {
+        if to_model.trim().is_empty() {
+            return Err(anyhow!("new embedding model must not be empty"));
+        }
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
-        let deleted = tx.execute("DELETE FROM kb_chunks WHERE base_id = ?1", params![id])? as i64;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT embedding_model FROM kb_bases WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let stored = stored.ok_or_else(|| anyhow!("knowledge base {} does not exist", id))?;
+        if stored != from_model {
+            return Err(anyhow!(
+                "embedding model mismatch: base uses {stored}, request used {from_model}"
+            ));
+        }
+        let chunk_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM kb_chunks WHERE base_id = ?1
+                 ORDER BY filename, chunk_index, id",
+            )?;
+            let rows = stmt.query_map(params![id], |row| row.get::<_, i64>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if chunk_ids.len() != embeddings.len() {
+            return Err(anyhow!(
+                "embedding count {} does not match chunk count {}",
+                embeddings.len(),
+                chunk_ids.len()
+            ));
+        }
+        for (i, (chunk_id, embedding)) in chunk_ids.iter().zip(embeddings.iter()).enumerate() {
+            if embedding.is_empty() {
+                return Err(anyhow!("chunk {} has an empty embedding", i));
+            }
+            let json = serde_json::to_string(embedding)?;
+            tx.execute(
+                "UPDATE kb_chunks SET embedding = ?1 WHERE id = ?2",
+                params![json, chunk_id],
+            )?;
+        }
         tx.execute(
             "UPDATE kb_bases SET embedding_model = ?1 WHERE id = ?2",
-            params![model, id],
+            params![to_model, id],
         )?;
         tx.commit()?;
-        Ok(deleted)
+        Ok(chunk_ids.len())
     }
 
     pub fn create_base(&self, name: &str, embedding_model: &str) -> Result<i64> {
@@ -1454,18 +1513,48 @@ mod tests {
         assert_eq!(hits[0].text, "hello");
         assert!(hits[0].score > 0.9);
         assert!(store.search(base, "other-model", &[1.0, 0.0], 2).is_err());
-        let removed = store
-            .update_base_embedding_model(base, "other-model")
-            .unwrap();
-        assert_eq!(removed, 2);
+        assert_eq!(
+            store.base_chunk_texts(base).unwrap(),
+            vec!["hello".to_string(), "world".to_string()]
+        );
+        // Re-embedding fails closed: wrong chunk count, wrong old model or an
+        // empty vector must not touch the existing vectors or model name.
         assert!(store
-            .search(base, "other-model", &[1.0, 0.0], 2)
-            .unwrap()
-            .is_empty());
+            .reembed_base(base, "bge-m3", "other-model", &[vec![1.0f32, 0.0]])
+            .is_err());
+        assert!(store
+            .reembed_base(base, "wrong", "other-model", &embeddings)
+            .is_err());
+        assert!(store
+            .reembed_base(base, "bge-m3", "other-model", &[vec![1.0f32, 0.0], vec![]])
+            .is_err());
+        assert_eq!(store.list_bases().unwrap()[0].embedding_model, "bge-m3");
+        assert_eq!(
+            store.search(base, "bge-m3", &[1.0, 0.0], 2).unwrap()[0].text,
+            "hello"
+        );
+
+        // A successful re-embed swaps vectors and model name while keeping chunks.
+        let reembedded = vec![vec![0.0f32, 1.0], vec![1.0, 0.0]];
+        assert_eq!(
+            store
+                .reembed_base(base, "bge-m3", "other-model", &reembedded)
+                .unwrap(),
+            2
+        );
         assert_eq!(
             store.list_bases().unwrap()[0].embedding_model,
             "other-model"
         );
+        assert_eq!(store.list_files(base).unwrap()[0].chunks, 2);
+        assert_eq!(
+            store.base_chunk_texts(base).unwrap(),
+            vec!["hello".to_string(), "world".to_string()]
+        );
+        assert!(store.search(base, "bge-m3", &[1.0, 0.0], 2).is_err());
+        let swapped = store.search(base, "other-model", &[1.0, 0.0], 2).unwrap();
+        assert_eq!(swapped[0].text, "world");
+        assert!(swapped[0].score > 0.9);
 
         // A later message save must not revert a title set by the background job.
         store

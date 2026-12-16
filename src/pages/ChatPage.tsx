@@ -62,6 +62,8 @@ export function ChatPage({
   onCompact,
   canCompact,
   compacting,
+  suggestions,
+  onSuggestionClick,
 }: {
   title: string
   titleKey: string
@@ -114,6 +116,8 @@ export function ChatPage({
   onCompact: () => void
   canCompact: boolean
   compacting: boolean
+  suggestions: string[]
+  onSuggestionClick: (text: string) => void
 }) {
   const ime = useImeGuard()
   return (
@@ -231,18 +235,8 @@ export function ChatPage({
                   <h1>今天想聊点什么？</h1>
                   <p>模型、MCP 工具、知识库和长期记忆都已就位。</p>
                   <div className="suggestions">
-                    {[
-                      '帮我把这个需求拆成任务清单',
-                      '解释一下 MCP 和普通 API 的区别',
-                      '用三句话总结今天的会议记录',
-                    ].map((s) => (
-                      <button
-                        key={s}
-                        onClick={() => {
-                          setInput(s)
-                          inputRef.current?.focus()
-                        }}
-                      >
+                    {suggestions.map((s, index) => (
+                      <button key={`${index}:${s}`} onClick={() => onSuggestionClick(s)}>
                         <Icon name="spark" size={14} />
                         {s}
                       </button>

@@ -39,6 +39,8 @@ export interface Settings {
   historyImageTurns: number
   /** Tell the model a rough city derived from the system time zone (off by default). */
   autoLocation: boolean
+  /** Pre-generate new-chat starter suggestions from recent conversations while idle. */
+  enableStarterSuggestions: boolean
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -56,6 +58,7 @@ export const DEFAULT_SETTINGS: Settings = {
   compactThreshold: 0.7,
   historyImageTurns: 2,
   autoLocation: false,
+  enableStarterSuggestions: true,
 }
 
 export const STORAGE_KEY = 'besides.settings.v1'
@@ -173,6 +176,10 @@ export function migrateSettings(raw: Record<string, unknown>): Settings {
     enableHistoryTool:
       typeof raw.enableHistoryTool === 'boolean' ? raw.enableHistoryTool : true,
     autoLocation: typeof raw.autoLocation === 'boolean' ? raw.autoLocation : false,
+    enableStarterSuggestions:
+      typeof raw.enableStarterSuggestions === 'boolean'
+        ? raw.enableStarterSuggestions
+        : DEFAULT_SETTINGS.enableStarterSuggestions,
     autoCompact:
       typeof raw.autoCompact === 'boolean' ? raw.autoCompact : DEFAULT_SETTINGS.autoCompact,
     compactThreshold:
@@ -194,5 +201,11 @@ export function findModelSelection(
     if (model) return { provider, model }
   }
   return null
+}
+
+/** Keep a valid current model, fall back to the first configured model, or report none. */
+export function resolveActiveModelId(settings: Settings): string | null {
+  if (findModelSelection(settings, settings.activeModelId)) return settings.activeModelId
+  return settings.providers.flatMap((provider) => provider.models)[0]?.id ?? null
 }
 

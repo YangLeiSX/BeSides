@@ -28,6 +28,11 @@ export function KbPage({
   pendingName,
   importStage,
   importElapsed,
+  reembeddingBase,
+  reembedStage,
+  reembedCancellable,
+  reembedBase,
+  cancelReembed,
   setPendingFile,
   pendingPath,
   setPendingPath,
@@ -61,6 +66,11 @@ export function KbPage({
   importName: string
   importStage: string
   importElapsed: number
+  reembeddingBase: number | null
+  reembedStage: string
+  reembedCancellable: boolean
+  reembedBase: (baseId: number, model: string) => Promise<void>
+  cancelReembed: () => void
   pendingName: string
   setPendingFile: Dispatch<SetStateAction<File | null>>
   pendingPath: string
@@ -77,6 +87,7 @@ export function KbPage({
   settings: Settings
 }) {
   const ime = useImeGuard()
+  const selectedBusy = selectedBase > 0 && reembeddingBase === selectedBase
   return (
           <div className="page-wrap">
             <div className="page">
@@ -105,7 +116,7 @@ export function KbPage({
                       placeholder="例如 产品文档"
                     />
                   </Field>
-                  <Field label="嵌入模型" hint="创建后固定；更换会清空该库分块">
+                  <Field label="嵌入模型" hint="创建后作为该库索引模型；可在知识库列表中重新计算向量后切换。">
                     <input
                       value={newBaseModel}
                       onChange={(e) => setNewBaseModel(e.target.value)}
@@ -152,17 +163,37 @@ export function KbPage({
                       if (activeBase === b.id) setActiveBase(0)
                       await refreshAll()
                     }}
-                    onChanged={refreshAll}
-                    onNotice={setNotice}
+                    busy={reembeddingBase === b.id}
+                    onReembed={reembedBase}
                   />
                 ))}
+                {reembeddingBase !== null && (
+                  <div className="import-progress">
+                    <span className="spinner" />
+                    <div className="import-progress-text">
+                      <strong>
+                        {bases.find((b) => b.id === reembeddingBase)?.name ?? '知识库'} · 重建索引
+                      </strong>
+                      <span>{reembedStage}</span>
+                    </div>
+                    <button
+                      className="btn small"
+                      disabled={!reembedCancellable}
+                      onClick={cancelReembed}
+                    >
+                      {reembedCancellable ? '取消' : '提交中'}
+                    </button>
+                  </div>
+                )}
                 {bases.length === 0 && <div className="empty-inline">还没有知识库，先创建一个。</div>}
               </Section>
 
               <Section title="导入文档" desc="文本直接切块；PDF 与扫描件交给 MinerU">
                 <div className="field-hint">
                   {selectedBase
-                    ? `导入到：${bases.find((b) => b.id === selectedBase)?.name ?? selectedBase}。不需要绑定到对话。`
+                    ? selectedBusy
+                      ? '导入目标正在重建索引，完成后再导入文档。'
+                      : `导入到：${bases.find((b) => b.id === selectedBase)?.name ?? selectedBase}。不需要绑定到对话。`
                     : '先在“全部知识库”里创建或选择导入目标。'}
                 </div>
                 {embeddingIssue && (
@@ -211,14 +242,20 @@ export function KbPage({
                   <div className="import-actions">
                     <button
                       className="btn"
-                      disabled={!pendingName || !selectedBase || importing}
+                      disabled={!pendingName || !selectedBase || importing || selectedBusy}
                       onClick={() => void addDocument(false)}
                     >
                       <Icon name="upload" size={15} /> 文本 / Markdown
                     </button>
                     <button
                       className="btn"
-                      disabled={!pendingName || !selectedBase || importing || !settings.mineruBaseUrl.trim()}
+                      disabled={
+                        !pendingName ||
+                        !selectedBase ||
+                        importing ||
+                        selectedBusy ||
+                        !settings.mineruBaseUrl.trim()
+                      }
                       title={
                         settings.mineruBaseUrl.trim()
                           ? undefined

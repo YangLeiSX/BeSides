@@ -56,6 +56,20 @@ import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-
 import { adapters } from './core/providers'
 import { cleanManualTitle, generateTitle } from './core/title'
 import {
+  applyGeneratedStarters,
+  consumeStarter,
+  displayStarters,
+  generateStarterCandidates,
+  loadStarters,
+  needsStarterGeneration,
+  saveStarters,
+  starterFingerprint,
+  starterRetryDelay,
+  STARTERS_IDLE_MS,
+  STARTERS_RETRY_MS,
+  type StarterState,
+} from './core/starters'
+import {
   describeMetaDetection,
   detectModelMeta,
   fetchModelList,
@@ -111,6 +125,7 @@ const NAV: Array<{ id: Page; label: string; icon: IconName }> = [
 import {
   findModelSelection,
   loadSettings,
+  resolveActiveModelId,
   STORAGE_KEY,
   uid,
   type ModelSetting,
@@ -256,6 +271,17 @@ export default function App() {
   const [importStarted, setImportStarted] = useState(0)
   const [importElapsed, setImportElapsed] = useState(0)
   const importCancelled = useRef(false)
+  const [reembeddingBase, setReembeddingBase] = useState<number | null>(null)
+  const [reembedStage, setReembedStage] = useState('')
+  const reembedCancelled = useRef(false)
+  const reembedCommitStarted = useRef(false)
+  const [reembedCancellable, setReembedCancellable] = useState(false)
+  const [starterState, setStarterState] = useState<StarterState>(() => loadStarters())
+  const starterStateRef = useRef(starterState)
+  const starterFailureRef = useRef<{ fingerprint: string; at: number } | null>(null)
+  const starterJobRef = useRef<(signal: AbortSignal) => Promise<number | null>>(
+    async () => null,
+  )
   const titledRef = useRef<Set<string>>(new Set())
   /** Manually renamed titles win over a title job that was already in flight. */
   const manualTitlesRef = useRef<Set<string>>(new Set())
@@ -332,6 +358,15 @@ export default function App() {
     ? findModelSelection(settings, settings.utilityModelId)
     : null
   const utilityModel = utilitySelection?.model ?? activeModel
+  const starterProvider =
+    (utilitySelection ? hydrateProvider(utilitySelection.provider) : undefined) ?? activeProvider
+  const starterModel = (utilityModel?.model ?? activeModel?.model ?? '').trim()
+
+  const commitStarters = (next: StarterState) => {
+    starterStateRef.current = next
+    setStarterState(next)
+    saveStarters(next)
+  }
 
   /** Keep the ref and the rendered "回到底部" hint in sync. */
   const markFollowing = (next: boolean) => {
@@ -391,6 +426,10 @@ export default function App() {
   // `keysReady` gates the dev auto-send: with a persisted sentinel provider,
   // sending before the cache resolves would put an empty key on the wire.
   const [keysReady, setKeysReady] = useState(false)
+  const starterReady = Boolean(
+    keysReady && settings.enableStarterSuggestions && starterProvider && starterModel,
+  )
+  const starterBlocked = runningIds.size > 0 || compactingIds.size > 0 || importing
   useEffect(() => {
     const plain =
       settings.providers.some((p) => p.apiKey && p.apiKey !== KEYCHAIN_SENTINEL) ||
@@ -425,6 +464,118 @@ export default function App() {
     void testEmbedding()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [keysReady, embeddingConfigured])
+
+  // Refresh the closure on every render so a timer armed earlier always runs
+  // against the latest settings; the timer itself only depends on ready/idle.
+  useEffect(() => {
+    starterJobRef.current = async (signal) => {
+      const provider = starterProvider
+      const model = starterModel
+      if (!provider || !model) return null
+      let attemptedFingerprint = ''
+      try {
+        const [active, memories] = await Promise.all([
+          api.listConversations('active'),
+          api.listMemories(),
+        ])
+        if (signal.aborted) return null
+        const activeMemories = settings.enableMemory
+          ? memories.filter((entry) => (entry.status ?? 'active') === 'active')
+          : []
+        if (active.length === 0 && activeMemories.length === 0) return null
+        const fingerprint = starterFingerprint(active, activeMemories)
+        attemptedFingerprint = fingerprint
+        const now = Date.now()
+        const state = starterStateRef.current
+        if (!needsStarterGeneration(state, fingerprint, now)) return null
+        const retryDelay = starterRetryDelay(starterFailureRef.current, fingerprint, now)
+        if (retryDelay !== null) return retryDelay
+        const recent = [...active].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 6)
+        const detailed = await Promise.all(
+          recent.map(async (conversation) => {
+            try {
+              const raw = await api.getConversation(conversation.id)
+              const parsed = raw ? (JSON.parse(raw) as unknown) : []
+              return {
+                id: conversation.id,
+                title: conversation.title,
+                updatedAt: conversation.updatedAt,
+                messages: Array.isArray(parsed) ? (parsed as Message[]) : [],
+              }
+            } catch {
+              return {
+                id: conversation.id,
+                title: conversation.title,
+                updatedAt: conversation.updatedAt,
+                messages: [] as Message[],
+              }
+            }
+          }),
+        )
+        if (signal.aborted) return null
+        const avoid = [...state.queue.map((item) => item.text), ...state.consumed]
+        const candidates = await generateStarterCandidates(
+          { now: Date.now(), memories: activeMemories, conversations: detailed, avoid },
+          provider,
+          model,
+          { signal },
+        )
+        if (signal.aborted) return null
+        // Re-read after the network call: the user may have consumed a
+        // candidate while it was in flight, and that must survive the batch.
+        const next = applyGeneratedStarters(starterStateRef.current, candidates, {
+          fingerprint,
+          now: Date.now(),
+          makeId: () => uid(),
+        })
+        if (!next) throw new Error('模型没有返回可用的开场白候选')
+        commitStarters(next)
+        starterFailureRef.current = null
+        return null
+      } catch (e) {
+        if (signal.aborted) return null
+        starterFailureRef.current = { fingerprint: attemptedFingerprint, at: Date.now() }
+        console.warn(`[starters] 生成失败：${String(e).slice(0, 200)}`)
+        return STARTERS_RETRY_MS
+      }
+    }
+  })
+
+  // Idle prefetch: 60s after launch or after the last turn/compaction/import
+  // settles, generate a fresh batch if the recent context changed. Starting or
+  // finishing any foreground work tears the timer (or in-flight call) down.
+  useEffect(() => {
+    if (!starterReady || starterBlocked) return
+    const controller = new AbortController()
+    let timer = 0
+    const schedule = (delay: number) => {
+      timer = window.setTimeout(() => {
+        void starterJobRef.current(controller.signal).then(
+          (nextDelay) => {
+            if (!controller.signal.aborted && nextDelay !== null) schedule(nextDelay)
+          },
+          () => {
+            if (!controller.signal.aborted) schedule(STARTERS_RETRY_MS)
+          },
+        )
+      }, delay)
+    }
+    schedule(STARTERS_IDLE_MS)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [starterReady, starterBlocked, starterState])
+
+  const pickStarter = (text: string) => {
+    if (settings.enableStarterSuggestions) {
+      const current = starterStateRef.current
+      const next = consumeStarter(current, text)
+      if (next !== current) commitStarters(next)
+    }
+    setInput(text)
+    inputRef.current?.focus()
+  }
 
   useEffect(() => {
     localStorage.setItem(THEME_KEY, theme)
@@ -1954,9 +2105,21 @@ export default function App() {
 
   // Keep a valid active model when providers or models change.
   useEffect(() => {
-    if (findModelSelection(settings, settings.activeModelId)) return
-    const firstModel = settings.providers.flatMap((p) => p.models)[0]
-    setSettings((s) => ({ ...s, activeModelId: firstModel?.id ?? '' }))
+    const modelId = resolveActiveModelId(settings)
+    if (modelId === null) {
+      setError((current) =>
+        current === '请先在设置中添加供应商和模型'
+          ? current
+          : '请先在设置中添加供应商和模型',
+      )
+      return
+    }
+    if (modelId !== settings.activeModelId) {
+      setSettings((current) => ({ ...current, activeModelId: modelId }))
+    }
+    setError((current) =>
+      current === '请先在设置中添加供应商和模型' ? '' : current,
+    )
   }, [settings])
 
   // Dev-only: the self-test still needs a real endpoint, while the product UI
@@ -2087,9 +2250,88 @@ export default function App() {
     }
   }
 
+  const reembedBase = async (baseId: number, nextModelRaw: string) => {
+    const kb = bases.find((b) => b.id === baseId)
+    if (!kb) {
+      setError('知识库不存在')
+      return
+    }
+    const nextModel = nextModelRaw.trim()
+    if (!nextModel) {
+      setError('请填写嵌入模型，例如 bge-m3')
+      return
+    }
+    if (nextModel === kb.embeddingModel) {
+      setNotice(`嵌入模型已经是 ${nextModel}`)
+      return
+    }
+    if (reembeddingBase !== null) return
+    if (importing) {
+      setError('正在导入文档，请稍后再更换嵌入模型')
+      return
+    }
+    if (!embeddingConfigured) {
+      setError('未配置嵌入服务，无法重新计算向量')
+      return
+    }
+    reembedCancelled.current = false
+    reembedCommitStarted.current = false
+    setReembedCancellable(true)
+    setReembeddingBase(baseId)
+    setReembedStage('读取分块文本')
+    setError('')
+    setNotice('')
+    const guard = () => {
+      if (reembedCancelled.current) throw new Error('__cancelled__')
+    }
+    try {
+      const texts = await api.listBaseChunkTexts(baseId)
+      guard()
+      await keychainReady()
+      guard()
+      const cfg = { ...hydrateEmbedding(settings.embedding), model: nextModel }
+      const vectors: number[][] = []
+      const batchSize = 50
+      for (let start = 0; start < texts.length; start += batchSize) {
+        guard()
+        setReembedStage(
+          `重新生成向量 ${Math.min(start + batchSize, texts.length)} / ${texts.length}`,
+        )
+        const part = await embedTexts(texts.slice(start, start + batchSize), cfg)
+        guard()
+        vectors.push(...part)
+      }
+      guard()
+      reembedCommitStarted.current = true
+      setReembedCancellable(false)
+      setReembedStage('写入知识库（提交中，无法取消）')
+      const count = await api.reembedBase(baseId, kb.embeddingModel, nextModel, vectors)
+      await refreshAll()
+      setNotice(`已将「${kb.name}」的嵌入模型改为 ${nextModel}，重新计算 ${count} 个分块`)
+    } catch (e) {
+      if (String(e).includes('__cancelled__')) setNotice('已取消重建，原索引保持不变')
+      else setError(`重建索引失败，原索引保持不变：${String(e)}`)
+    } finally {
+      reembedCommitStarted.current = false
+      setReembedCancellable(false)
+      setReembeddingBase(null)
+      setReembedStage('')
+    }
+  }
+
+  const cancelReembed = () => {
+    if (reembedCommitStarted.current) return
+    reembedCancelled.current = true
+    setReembedStage('正在取消…')
+  }
+
   const addDocument = async (mineru: boolean) => {
     if (!selectedBase) {
       setError('请先在“全部知识库”里选择或创建一个知识库')
+      return
+    }
+    if (reembeddingBase === selectedBase) {
+      setError('该知识库正在重建索引，请稍候')
       return
     }
     if (mineru && !settings.mineruBaseUrl.trim()) {
@@ -2804,6 +3046,8 @@ export default function App() {
             onCompact={() => void compactActive()}
             canCompact={messages.length > 0 && !busy && !compacting && !loadingConversation}
             compacting={compacting}
+            suggestions={displayStarters(starterState, settings.enableStarterSuggestions)}
+            onSuggestionClick={pickStarter}
           />
         )}
 
@@ -2902,6 +3146,11 @@ export default function App() {
             importName={importName}
             importStage={importStage}
             importElapsed={importElapsed}
+            reembeddingBase={reembeddingBase}
+            reembedStage={reembedStage}
+            reembedCancellable={reembedCancellable}
+            reembedBase={reembedBase}
+            cancelReembed={cancelReembed}
             pendingName={pendingName}
             setPendingFile={setPendingFile}
             pendingPath={pendingPath}

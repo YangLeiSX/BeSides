@@ -1924,6 +1924,18 @@ select {
   color: var(--warn);
 }
 
+.kb-mismatch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.kb-mismatch em {
+  margin-top: 0;
+}
+
 .kb-model-edit {
   flex-basis: 100%;
   display: flex;

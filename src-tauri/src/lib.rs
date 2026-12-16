@@ -357,15 +357,31 @@ async fn kb_delete_base(base_id: i64, store: State<'_, Arc<Store>>) -> Result<()
 }
 
 #[tauri::command]
-async fn kb_update_embedding_model(
+async fn kb_base_chunk_texts(
     base_id: i64,
-    model: String,
     store: State<'_, Arc<Store>>,
-) -> Result<i64, String> {
+) -> Result<Vec<String>, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.base_chunk_texts(base_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Recompute a base's vectors in place for a new embedding model; chunks are kept.
+#[tauri::command]
+async fn kb_reembed_base(
+    base_id: i64,
+    from_model: String,
+    to_model: String,
+    embeddings: Vec<Vec<f32>>,
+    store: State<'_, Arc<Store>>,
+) -> Result<usize, String> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         store
-            .update_base_embedding_model(base_id, &model)
+            .reembed_base(base_id, &from_model, &to_model, &embeddings)
             .map_err(|e| e.to_string())
     })
     .await
@@ -712,7 +728,8 @@ pub fn run() {
             kb_search,
             kb_search_text,
             kb_delete_base,
-            kb_update_embedding_model,
+            kb_base_chunk_texts,
+            kb_reembed_base,
             upload_dir,
             write_debug_log,
             write_upload_file_base64,

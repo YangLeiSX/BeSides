@@ -4,6 +4,7 @@ import {
   DEFAULT_SETTINGS,
   findModelSelection,
   migrateSettings,
+  resolveActiveModelId,
   type Settings,
 } from '../src/core/settings'
 
@@ -85,6 +86,38 @@ describe('migrateSettings', () => {
       utilityProviderId: 'p2',
     })
     expect(s.utilityModelId).toBe(s.providers[0].models[0].id)
+  })
+
+  it('enables starter suggestions by default and preserves an explicit opt-out', () => {
+    expect(migrateSettings({}).enableStarterSuggestions).toBe(true)
+    expect(migrateSettings({ enableStarterSuggestions: false }).enableStarterSuggestions).toBe(false)
+    expect(migrateSettings({ enableStarterSuggestions: 'x' }).enableStarterSuggestions).toBe(true)
+  })
+
+  it('resolves a valid active model without manufacturing an empty model id', () => {
+    expect(resolveActiveModelId(migrateSettings({}))).toBeNull()
+
+    const configured = migrateSettings({
+      providers: [
+        {
+          id: 'p1',
+          name: '网关',
+          protocol: 'openai-chat',
+          baseUrl: 'https://gw.test/v1',
+          apiKey: 'k',
+          models: ['model-a', 'model-b'],
+        },
+      ],
+    })
+    expect(resolveActiveModelId({ ...configured, activeModelId: 'stale-id' })).toBe(
+      configured.providers[0].models[0].id,
+    )
+    expect(
+      resolveActiveModelId({
+        ...configured,
+        activeModelId: configured.providers[0].models[1].id,
+      }),
+    ).toBe(configured.providers[0].models[1].id)
   })
 
   it('clamps the image resend budget into 1..5', () => {

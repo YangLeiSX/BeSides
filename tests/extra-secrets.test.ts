@@ -53,6 +53,7 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   compactThreshold: 0.7,
   historyImageTurns: 2,
   autoLocation: false,
+  enableStarterSuggestions: true,
   ...over,
 })
 

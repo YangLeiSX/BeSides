@@ -512,6 +512,28 @@ export function SettingsPage({
                 </div>
                 <div className="switch-row">
                   <div>
+                    <div className="switch-title">根据最近对话预生成开场白</div>
+                    <div className="field-hint">
+                      空闲约 60 秒后由 utility
+                      模型在后台结合近期对话与长期记忆生成候选，保存在本机；新对话页显示 3 条，点击后填入输入框。
+                    </div>
+                  </div>
+                  <button
+                    className={`switch${settings.enableStarterSuggestions ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={settings.enableStarterSuggestions}
+                    onClick={() =>
+                      setSettings({
+                        ...settings,
+                        enableStarterSuggestions: !settings.enableStarterSuggestions,
+                      })
+                    }
+                  >
+                    <span />
+                  </button>
+                </div>
+                <div className="switch-row">
+                  <div>
                     <div className="switch-title">告知模型大致所在地</div>
                     <div className="field-hint">
                       {settings.autoLocation
@@ -611,7 +633,7 @@ export function SettingsPage({
                       }}
                     />
                   </Field>
-                  <Field label="模型" hint="新建知识库默认使用此模型；每个库创建后固定。可手填或从下拉里选。">
+                  <Field label="模型" hint="新建知识库默认使用此模型；已创建的知识库可在知识库页重新计算向量后切换。可手填或从下拉里选。">
                     <input
                       value={settings.embedding.model}
                       list="embedding-models"

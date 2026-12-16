@@ -341,6 +341,8 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
     case 'kb_create_base':
     case 'kb_delete_base':
     case 'kb_update_embedding_model':
+    case 'kb_base_chunk_texts':
+    case 'kb_reembed_base':
     case 'kb_add_document':
     case 'kb_search':
       throw new Error('预览模式不支持知识库写入与检索；请用 npm run tauri dev 验证真实行为')
@@ -459,8 +461,10 @@ export const api = {
   createBase: (name: string, embeddingModel: string) =>
     call<number>('kb_create_base', { name, embeddingModel }),
   deleteBase: (baseId: number) => call<void>('kb_delete_base', { baseId }),
-  updateBaseModel: (baseId: number, model: string) =>
-    call<number>('kb_update_embedding_model', { baseId, model }),
+  listBaseChunkTexts: (baseId: number) =>
+    call<string[]>('kb_base_chunk_texts', { baseId }),
+  reembedBase: (baseId: number, fromModel: string, toModel: string, embeddings: number[][]) =>
+    call<number>('kb_reembed_base', { baseId, fromModel, toModel, embeddings }),
   addDocument: (
     baseId: number,
     filename: string,
