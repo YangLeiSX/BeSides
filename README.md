@@ -1,5 +1,7 @@
 # BeSides
 
+![BeSides — 本地优先的个人桌面 AI 助手](design/banner.svg)
+
 本地优先的个人桌面 AI 助手。Tauri v2 + React 19 + TypeScript + Rust，使用系统 WebView（Windows WebView2 / macOS WKWebView），无 Electron、无内置 Chromium。
 
 ## 功能
