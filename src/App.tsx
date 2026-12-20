@@ -2910,39 +2910,43 @@ export default function App() {
                   className="conv-title"
                   title={c.title || ''}
                   onSave={(next) => renameTitle(c.id, next)}
+                  actions={
+                    <>
+                      <button
+                        type="button"
+                        className="icon-btn conv-del"
+                        disabled={runningIds.has(c.id) || compactingIds.has(c.id)}
+                        aria-label="归档对话"
+                        title={
+                          compactingIds.has(c.id)
+                            ? '压缩期间不可归档'
+                            : runningIds.has(c.id)
+                              ? '生成期间不可归档'
+                              : '归档'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void archiveConversation(c.id)
+                        }}
+                      >
+                        <Icon name="archive" size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn conv-del"
+                        disabled={runningIds.has(c.id)}
+                        aria-label="移入回收站"
+                        title="移入回收站"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void trashConversation(c.id)
+                        }}
+                      >
+                        <Icon name="trash" size={14} />
+                      </button>
+                    </>
+                  }
                 />
-                <span className="conv-actions">
-                  <button
-                    className="icon-btn conv-del"
-                    disabled={runningIds.has(c.id) || compactingIds.has(c.id)}
-                    aria-label="归档对话"
-                    title={
-                      compactingIds.has(c.id)
-                        ? '压缩期间不可归档'
-                        : runningIds.has(c.id)
-                          ? '生成期间不可归档'
-                          : '归档'
-                    }
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void archiveConversation(c.id)
-                    }}
-                  >
-                    <Icon name="archive" size={14} />
-                  </button>
-                  <button
-                    className="icon-btn conv-del"
-                    disabled={runningIds.has(c.id)}
-                    aria-label="移入回收站"
-                    title="移入回收站"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void trashConversation(c.id)
-                    }}
-                  >
-                    <Icon name="trash" size={14} />
-                  </button>
-                </span>
               </div>
             ))}
             {conversations.length === 0 && <div className="conv-empty">还没有对话</div>}

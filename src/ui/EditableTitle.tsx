@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useImeGuard } from '../core/ime'
 import { cleanManualTitle } from '../core/title'
 import { Icon } from './Icon'
@@ -7,10 +7,12 @@ interface EditableTitleProps {
   title: string
   onSave: (next: string) => void | Promise<void>
   className?: string
+  /** Extra row actions shown beside the edit pencil in the hover cluster. */
+  actions?: ReactNode
 }
 
 /** Click the pencil to rename. Enter saves, Escape cancels, IME Enter is ignored. */
-export function EditableTitle({ title, onSave, className = '' }: EditableTitleProps) {
+export function EditableTitle({ title, onSave, className = '', actions }: EditableTitleProps) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(title)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -78,23 +80,28 @@ export function EditableTitle({ title, onSave, className = '' }: EditableTitlePr
     )
   }
 
+  // Row actions render in the display state only: while renaming, the input
+  // owns the row and the overlay buttons must not sit on top of it.
   return (
     <span className={`editable-title ${className}`.trim()}>
       <span className="editable-title-text" title={display}>
         {display}
       </span>
-      <button
-        type="button"
-        className="icon-btn editable-edit"
-        aria-label="编辑标题"
-        title="编辑标题"
-        onClick={(e) => {
-          e.stopPropagation()
-          start()
-        }}
-      >
-        <Icon name="edit" size={14} />
-      </button>
+      <span className="editable-title-actions">
+        <button
+          type="button"
+          className="icon-btn editable-edit"
+          aria-label="编辑标题"
+          title="编辑标题"
+          onClick={(e) => {
+            e.stopPropagation()
+            start()
+          }}
+        >
+          <Icon name="edit" size={14} />
+        </button>
+        {actions}
+      </span>
     </span>
   )
 }

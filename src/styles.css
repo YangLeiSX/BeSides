@@ -316,6 +316,8 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 6px;
+  /* Preserve the old content-driven row height now that actions are out of flow. */
+  min-height: 46px;
   padding: 8px 10px;
   border-radius: 8px;
   color: var(--text-2);
@@ -324,7 +326,8 @@ button:disabled {
   transition: background 0.14s ease, color 0.14s ease;
 }
 
-.conv-item:hover {
+.conv-item:hover,
+.conv-item:focus-within {
   background: var(--surface-2);
   color: var(--text);
 }
@@ -336,11 +339,9 @@ button:disabled {
 }
 
 .conv-title {
-  flex: 1;
+  position: relative;
+  flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .editable-title {
@@ -351,10 +352,43 @@ button:disabled {
 }
 
 .editable-title-text {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.editable-title-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+/* Row actions float over the title tail on hover/focus: no reserved gutter. */
+.conv-title .editable-title-actions {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  padding-left: 20px;
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--surface-2) 32%);
+}
+
+.conv-item:hover .editable-title-actions,
+.conv-item:focus-within .editable-title-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.conv-title .editable-title-actions .icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
 }
 
 .editable-input {
@@ -368,18 +402,6 @@ button:disabled {
   padding: 3px 7px;
 }
 
-.editable-edit {
-  opacity: 0;
-  flex: 0 0 auto;
-}
-
-.editable-title:hover .editable-edit,
-.editable-title:focus-within .editable-edit,
-.conv-item:hover .editable-edit,
-.conv-item:focus-within .editable-edit {
-  opacity: 1;
-}
-
 .conv-running {
   flex: 0 0 auto;
   width: 6px;
@@ -387,15 +409,6 @@ button:disabled {
   border-radius: 50%;
   background: var(--accent);
   animation: pulse 1.2s ease-in-out infinite;
-}
-
-.conv-del {
-  opacity: 0;
-}
-
-.conv-item:hover .conv-del,
-.conv-item:focus-within .conv-del {
-  opacity: 1;
 }
 
 .conv-empty {
@@ -720,25 +733,53 @@ select {
 
 .chat-header {
   flex: 0 0 auto;
-  height: 66px;
-  padding: 0 22px;
+  min-height: 66px;
+  padding: 10px 22px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
+  gap: 8px 16px;
   border-bottom: 1px solid var(--line);
 }
 
 .chat-heading {
+  flex: 1 1 220px;
   min-width: 0;
-  flex: 1;
 }
 
 .chat-title {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
   font-size: 14.5px;
   font-weight: 600;
-  white-space: nowrap;
+}
+
+/* Plain fallback when there is no editable title (no active conversation). */
+.chat-title:not(.editable-title) {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-title .editable-title-actions {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  padding-left: 16px;
+  background: linear-gradient(to right, transparent, var(--page) 35%);
+}
+
+.chat-title:hover .editable-title-actions,
+.chat-title:focus-within .editable-title-actions {
+  opacity: 1;
+}
+
+.chat-title .editable-title-actions .icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
 }
 
 .chat-sub {
@@ -753,8 +794,16 @@ select {
 .chat-controls {
   margin-left: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-controls > * {
+  flex: 0 0 auto;
 }
 
 .control {
@@ -768,6 +817,7 @@ select {
   background: var(--surface);
   color: var(--text-3);
   max-width: 240px;
+  white-space: nowrap;
 }
 
 .control select {
@@ -2323,33 +2373,28 @@ select {
 
 @media (max-width: 600px) {
   .chat-header {
-    height: auto;
     padding: 10px 14px;
-    flex-wrap: wrap;
-    gap: 8px;
   }
 
   .chat-heading {
-    width: 100%;
-  }
-
-  .chat-sub {
-    display: none;
+    flex-basis: 100%;
   }
 
   .chat-controls {
     margin-left: 0;
     width: 100%;
+    justify-content: flex-start;
     gap: 6px;
   }
 
-  .chat-controls .control {
-    flex: 1 1 0;
-    max-width: none;
+  .chat-controls label.control {
+    flex: 1 1 140px;
     min-width: 0;
+    max-width: none;
   }
 
   .chat-controls .control select {
+    flex: 1 1 auto;
     max-width: none;
     width: 100%;
   }
@@ -2465,11 +2510,6 @@ select {
   }
 }
 /* ---- Conversation history, archive and trash ---- */
-
-.conv-actions {
-  display: flex;
-  align-items: center;
-}
 
 .conv-links {
   display: flex;

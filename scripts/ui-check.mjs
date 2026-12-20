@@ -303,6 +303,144 @@ const checkSidebarRowHeights = async (label) => {
   }
 }
 
+/** Regression guard: sidebar actions float on hover instead of reserving a gutter. */
+const checkSidebarOverlay = async (label) => {
+  const m = await page.evaluate(() => {
+    const item = document.querySelector('.conv-item')
+    const title = item?.querySelector('.editable-title.conv-title')
+    const actions = item?.querySelector('.editable-title-actions')
+    if (!item || !title || !actions) return null
+    const style = getComputedStyle(actions)
+    const itemStyle = getComputedStyle(item)
+    const running = item.querySelector('.conv-running')
+    // A live run puts its dot plus the row gap before the title; derive the
+    // expected title width from padding and that leading indicator instead of
+    // hard-coding a gutter.
+    const leading = running
+      ? running.getBoundingClientRect().width + (parseFloat(itemStyle.columnGap) || 0)
+      : 0
+    const expectedTitle =
+      item.getBoundingClientRect().width -
+      parseFloat(itemStyle.paddingLeft) -
+      parseFloat(itemStyle.paddingRight) -
+      leading
+    return {
+      expectedTitle,
+      titleWidth: title.getBoundingClientRect().width,
+      position: style.position,
+      opacity: Number(style.opacity),
+      pointerEvents: style.pointerEvents,
+    }
+  })
+  if (!m) {
+    errors.push(`LAYOUT ${label}: sidebar title or actions missing`)
+    return
+  }
+  if (m.position !== 'absolute') {
+    errors.push(`LAYOUT ${label}: sidebar actions position=${m.position}`)
+  }
+  if (m.titleWidth < m.expectedTitle - 1.5) {
+    errors.push(
+      `LAYOUT ${label}: sidebar title ${m.titleWidth.toFixed(1)}/${m.expectedTitle.toFixed(1)}px`,
+    )
+  }
+  if (m.opacity !== 0 || m.pointerEvents !== 'none') {
+    errors.push(
+      `LAYOUT ${label}: idle sidebar actions opacity=${m.opacity} pointer-events=${m.pointerEvents}`,
+    )
+  }
+}
+
+/** Hovering a conversation row must reveal edit + archive + trash over the title. */
+const checkSidebarHover = async (label) => {
+  await page.locator('.conv-item').first().hover()
+  await page.waitForTimeout(250)
+  const m = await page.evaluate(() => {
+    const actions = document.querySelector('.conv-item .editable-title-actions')
+    if (!actions) return null
+    const style = getComputedStyle(actions)
+    return {
+      opacity: Number(style.opacity),
+      pointerEvents: style.pointerEvents,
+      buttons: actions.querySelectorAll('button').length,
+    }
+  })
+  if (!m) {
+    errors.push(`LAYOUT ${label}: sidebar actions missing on hover`)
+    return
+  }
+  if (m.opacity < 0.99 || m.pointerEvents !== 'auto' || m.buttons !== 3) {
+    errors.push(
+      `LAYOUT ${label}: hover sidebar actions opacity=${m.opacity} pointer-events=${m.pointerEvents} buttons=${m.buttons}`,
+    )
+  }
+}
+
+/** Chat header controls must wrap below the heading instead of covering it. */
+const checkChatHeader = async (label) => {
+  const m = await page.evaluate(() => {
+    const box = (el) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
+    }
+    const headerEl = document.querySelector('.chat-header')
+    const headingEl = document.querySelector('.chat-heading')
+    const controlsEl = document.querySelector('.chat-controls')
+    if (!headerEl || !headingEl || !controlsEl) return null
+    return {
+      header: box(headerEl),
+      heading: box(headingEl),
+      controls: box(controlsEl),
+      title: box(headingEl.querySelector('.chat-title')),
+      sub: box(headingEl.querySelector('.chat-sub')),
+      padRight: parseFloat(getComputedStyle(headerEl).paddingRight),
+      controlsOverflow: controlsEl.scrollWidth - controlsEl.clientWidth,
+    }
+  })
+  if (!m) {
+    errors.push(`LAYOUT ${label}: chat header missing`)
+    return
+  }
+  const { header, heading, controls, title, sub } = m
+  const overlap =
+    heading.left < controls.right - 1 &&
+    controls.left < heading.right - 1 &&
+    heading.top < controls.bottom - 1 &&
+    controls.top < heading.bottom - 1
+  if (overlap) {
+    errors.push(
+      `LAYOUT ${label}: chat controls overlap heading (heading ${heading.left.toFixed(0)},${heading.top.toFixed(0)}-${heading.right.toFixed(0)},${heading.bottom.toFixed(0)} controls ${controls.left.toFixed(0)},${controls.top.toFixed(0)}-${controls.right.toFixed(0)},${controls.bottom.toFixed(0)})`,
+    )
+  }
+  const limit = header.right - m.padRight + 1
+  if (controls.right > limit || controls.left < header.left - 1) {
+    errors.push(
+      `LAYOUT ${label}: chat controls spill out of header (${controls.left.toFixed(1)}..${controls.right.toFixed(1)} vs ${header.left.toFixed(1)}..${limit.toFixed(1)})`,
+    )
+  }
+  if (controls.top < header.top - 1 || controls.bottom > header.bottom + 1) {
+    errors.push(`LAYOUT ${label}: chat controls exceed header height`)
+  }
+  if (heading.width < 180) {
+    errors.push(`LAYOUT ${label}: chat heading too narrow ${heading.width.toFixed(1)}px`)
+  }
+  // Do not tie this to the seeded title's text width: an editable title is
+  // inline-flex (shrink-to-fit), so only require it to be rendered and inside
+  // the heading box.
+  if (!title || title.width <= 0 || title.height <= 0) {
+    errors.push(`LAYOUT ${label}: chat title collapsed`)
+  } else if (title.left < heading.left - 1 || title.right > heading.right + 1) {
+    errors.push(`LAYOUT ${label}: chat title exceeds heading`)
+  }
+  if (!sub || sub.width < Math.min(120, heading.width) || sub.height <= 0) {
+    errors.push(`LAYOUT ${label}: chat stats hidden or collapsed`)
+  }
+  if (m.controlsOverflow > 1) {
+    errors.push(`LAYOUT ${label}: chat controls overflow by ${m.controlsOverflow}px`)
+  }
+}
+
 await page.goto('http://localhost:5173', { waitUntil: 'networkidle' })
 await page.waitForSelector('.chat')
 await page.waitForTimeout(700)
@@ -310,6 +448,21 @@ await checkSidebarRowHeights('full')
 await page.locator('.conv-item').first().click()
 await page.waitForTimeout(500)
 await shot('01-chat-dark')
+await page.mouse.move(2, 2)
+await page.waitForTimeout(250)
+await checkSidebarOverlay('sidebar-rest-full')
+await checkSidebarHover('sidebar-hover-full')
+await shot('01h-sidebar-hover-dark')
+await page.mouse.move(2, 2)
+await page.waitForTimeout(250)
+for (const width of [1280, 1100, 1000, 900, 861, 860, 760, 601, 600, 480, 420]) {
+  await page.setViewportSize({ width, height: 820 })
+  await page.waitForTimeout(180)
+  await checkChatHeader(`header-${width}`)
+  if (width === 1000) await shot('01i-header-1000-dark')
+}
+await page.setViewportSize({ width: 1280, height: 820 })
+await page.waitForTimeout(300)
 const mapBlocks = await page.locator('.map-block').count()
 if (mapBlocks < 2) errors.push(`PAGEERROR chat map has ${mapBlocks} blocks`)
 const toolBlocks = await page.locator('.map-block.tool').count()
@@ -430,9 +583,11 @@ await page.locator('.nav-item').nth(0).click()
 await page.setViewportSize({ width: 760, height: 800 })
 await page.waitForTimeout(400)
 await checkSidebarRowHeights('narrow')
+await checkChatHeader('header-760-light')
 await shot('08-narrow-light')
 await page.setViewportSize({ width: 420, height: 800 })
 await page.waitForTimeout(400)
+await checkChatHeader('header-420-light')
 await shot('09-phone-light')
 await page.locator('.nav-item').nth(1).click()
 await page.waitForTimeout(300)
