@@ -9,6 +9,7 @@ import { ChatMap } from '../ui/ChatMap'
 import { EditableTitle } from '../ui/EditableTitle'
 import { Icon } from '../ui/Icon'
 import { MessageRow } from '../ui/Message'
+import { useHeartspeech } from '../ui/useHeartspeech'
 
 export function ChatPage({
   title,
@@ -120,6 +121,26 @@ export function ChatPage({
   onSuggestionClick: (text: string) => void
 }) {
   const ime = useImeGuard()
+  const hs = useHeartspeech()
+  const thread = (
+    <div className="thread">
+      {messages.map((m, index) => (
+        <MessageRow
+          key={m.id}
+          message={m}
+          streaming={m.id === 'streaming'}
+          focus={m.id === focusMessageId}
+          copied={copiedId === m.id}
+          isLast={index === messages.length - 1}
+          follow={following}
+          onCopy={() => void copyMessage(m)}
+          onRegenerate={() => void regenerate()}
+          onEdit={(text) => void editAndRerun(m.id, text)}
+          onBranch={() => void branchFrom(m.id)}
+        />
+      ))}
+    </div>
+  )
   return (
           <div className="chat">
             <header className="chat-header">
@@ -178,6 +199,19 @@ export function ChatPage({
                 </label>
                 <button className="icon-btn" title="刷新工具" onClick={() => void refreshAll()}>
                   <Icon name="refresh" size={16} />
+                </button>
+                <button
+                  className={`icon-btn${hs.flags.layer ? ' active' : ''}`}
+                  title={
+                    hs.flags.layer
+                      ? '心声流：开（点击切回旧版对话页）'
+                      : '心声流：关（点击启用）'
+                  }
+                  aria-label={hs.flags.layer ? '切换回旧版对话页' : '启用心声流对话页'}
+                  aria-pressed={hs.flags.layer}
+                  onClick={hs.toggleLayer}
+                >
+                  <Icon name="brain" size={16} />
                 </button>
                 <button
                   className={`icon-btn${mapOpen ? ' active' : ''}`}
@@ -243,24 +277,10 @@ export function ChatPage({
                     ))}
                   </div>
                 </div>
+              ) : hs.flags.layer ? (
+                <div className="thread-shell">{thread}</div>
               ) : (
-                <div className="thread">
-                  {messages.map((m, index) => (
-                    <MessageRow
-                      key={m.id}
-                      message={m}
-                      streaming={m.id === 'streaming'}
-                      focus={m.id === focusMessageId}
-                      copied={copiedId === m.id}
-                      isLast={index === messages.length - 1}
-                      follow={following}
-                      onCopy={() => void copyMessage(m)}
-                      onRegenerate={() => void regenerate()}
-                      onEdit={(text) => void editAndRerun(m.id, text)}
-                      onBranch={() => void branchFrom(m.id)}
-                    />
-                  ))}
-                </div>
+                thread
               )}
               </div>
               {!following && messages.length > 0 && (

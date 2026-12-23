@@ -3312,3 +3312,267 @@ select {
     height: 64px;
   }
 }
+
+/* ---- Heartspeech voice stream (chat page only) ---- */
+
+html[data-hs-layer="on"] .messages {
+  padding-top: 24px;
+}
+
+html[data-hs-layer="on"] .thread-shell {
+  max-width: 780px;
+  margin-inline-start: 0;
+  margin-inline-end: auto;
+}
+
+html[data-hs-layer="on"] .thread {
+  max-width: none;
+  margin: 0;
+  gap: 18px;
+  padding-bottom: 24px;
+}
+
+html[data-hs-layer="on"] .msg {
+  display: block;
+}
+
+html[data-hs-layer="on"] .avatar {
+  display: none;
+}
+
+html[data-hs-layer="on"] .msg-main {
+  max-width: 100%;
+  gap: 6px;
+}
+
+html[data-hs-layer="on"] .msg.user .msg-main {
+  align-items: flex-end;
+}
+
+html[data-hs-layer="on"] .msg-meta {
+  gap: 7px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+html[data-hs-layer="on"] .msg-label {
+  display: none;
+}
+
+html[data-hs-layer="on"] .msg.user .msg-meta {
+  flex-direction: row-reverse;
+}
+
+html[data-hs-layer="on"] .msg-body {
+  font-size: 14.5px;
+  line-height: 1.8;
+  color: var(--voice-body);
+}
+
+html[data-hs-layer="on"] .msg-body > .markdown {
+  font-family: var(--font-serif);
+  line-height: 1.8;
+  letter-spacing: 0.005em;
+}
+
+html[data-hs-layer="on"] .msg-body > .markdown p {
+  margin: 0 0 10px;
+}
+
+html[data-hs-layer="on"] .msg-body > .markdown p:last-child {
+  margin-bottom: 0;
+}
+
+html[data-hs-layer="on"] .msg-body > .markdown strong {
+  font-weight: 700;
+}
+
+html[data-hs-layer="on"] .msg.user .msg-body {
+  max-width: 78%;
+  margin-left: auto;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  text-align: right;
+}
+
+html[data-hs-layer="on"] .msg.user .msg-body > .markdown ul,
+html[data-hs-layer="on"] .msg.user .msg-body > .markdown ol {
+  text-align: left;
+}
+
+html[data-hs-layer="on"] .typing {
+  display: none;
+}
+
+/* reasoning = model-generated thought, kept visually separate from whisper */
+
+html[data-hs-layer="on"] .reasoning {
+  --reasoning-cap: 280px;
+  margin: 2px 0 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+html[data-hs-layer="on"] .reasoning-head {
+  gap: 7px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  letter-spacing: 0.03em;
+  color: var(--text-3);
+}
+
+html[data-hs-layer="on"] .reasoning-head svg {
+  display: none;
+}
+
+html[data-hs-layer="on"] .reasoning-head::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  flex: 0 0 auto;
+  border: 1px solid currentColor;
+  border-radius: 1px;
+  transform: rotate(45deg);
+  opacity: 0.8;
+}
+
+html[data-hs-layer="on"] .reasoning-head em {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-style: normal;
+  color: var(--text-3);
+}
+
+html[data-hs-layer="on"] .reasoning-head::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  margin-top: -2px;
+  flex: 0 0 auto;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 0.12s ease;
+}
+
+html[data-hs-layer="on"] .reasoning.open .reasoning-head::after {
+  margin-top: 2px;
+  transform: rotate(-135deg);
+}
+
+html[data-hs-layer="on"] .reasoning-body {
+  padding: 10px 12px 11px;
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.68;
+}
+
+html[data-hs-layer="on"] .reasoning-body p {
+  margin: 0 0 8px;
+}
+
+html[data-hs-layer="on"] .reasoning-body p:last-child {
+  margin-bottom: 0;
+}
+
+/* tool rows keep their amber semantic color but become compact mono evidence */
+
+html[data-hs-layer="on"] .tool-block {
+  margin: 6px 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  overflow: visible;
+}
+
+html[data-hs-layer="on"] .tool-block summary {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 3px 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+html[data-hs-layer="on"] .tool-block summary svg {
+  display: none;
+}
+
+html[data-hs-layer="on"] .tool-block summary::before {
+  content: '▸';
+  flex: 0 0 auto;
+  width: 10px;
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+html[data-hs-layer="on"] .tool-block[open] summary::before {
+  content: '▾';
+}
+
+html[data-hs-layer="on"] .tool-block summary b {
+  color: var(--tool);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+html[data-hs-layer="on"] .tool-block pre {
+  margin: 5px 0 9px 20px;
+  padding: 8px 10px;
+  max-width: min(100%, 680px);
+  border-top: none;
+  border-left: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+html[data-hs-layer="on"] .tool-running {
+  margin: 6px 0;
+  padding: 3px 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* composer aligns with the reading column */
+
+html[data-hs-layer="on"] .composer {
+  max-width: 780px;
+  margin-inline: 0 auto;
+}
+
+html[data-hs-layer="on"] .composer-hint {
+  max-width: 780px;
+  margin-inline: 0 auto;
+}
+
+@media (max-width: 600px) {
+  html[data-hs-layer="on"] .messages {
+    padding-top: 18px;
+  }
+
+  html[data-hs-layer="on"] .msg.user .msg-body {
+    max-width: 92%;
+  }
+}
