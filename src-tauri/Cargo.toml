@@ -1,6 +1,6 @@
 [package]
 name = "besides"
-version = "0.1.16"
+version = "0.1.17"
 description = "BeSides - personal AI assistant"
 authors = ["yanglei <yangleisx@sjtu.edu.cn>"]
 license = "MIT"
