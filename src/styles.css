@@ -3576,3 +3576,82 @@ html[data-hs-layer="on"] .composer-hint {
     max-width: 92%;
   }
 }
+
+/* B. low whisper — optional evidence-backed layer, separate from reasoning */
+
+html[data-hs-layer="on"] .whisper-group {
+  margin: 6px 0 12px;
+}
+
+html[data-hs-layer="on"] .whisper {
+  border-left: 1px solid var(--whisper-rule);
+  padding-left: 16px;
+}
+
+html[data-hs-layer="on"] .whisper summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  list-style: none;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  letter-spacing: 0.03em;
+  color: var(--voice-whisper);
+}
+
+html[data-hs-layer="on"] .whisper summary::-webkit-details-marker {
+  display: none;
+}
+
+html[data-hs-layer="on"] .whisper summary::before {
+  content: '▸';
+  display: inline-block;
+  width: 9px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-3);
+  transition: transform 0.12s ease;
+  transform-origin: 40% 50%;
+}
+
+html[data-hs-layer="on"] .whisper[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+html[data-hs-layer="on"] .whisper-body {
+  margin: 7px 0 2px;
+}
+
+html[data-hs-layer="on"] .whisper-item + .whisper-item {
+  margin-top: 9px;
+}
+
+html[data-hs-layer="on"] .whisper-item p {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 12.5px;
+  line-height: 1.68;
+  color: var(--voice-whisper);
+}
+
+html[data-hs-layer="on"] .whisper-evidence {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.5;
+  letter-spacing: 0.01em;
+  color: var(--text-3);
+}
+
+html[data-hs-layer="on"] .whisper-evidence b {
+  font-weight: 500;
+  color: var(--voice-whisper);
+}
+
+/* whisper mute is purely a display switch; main text is unaffected */
+html[data-hs-layer="off"] .whisper-group,
+html[data-hs-whisper="off"] .whisper-group {
+  display: none;
+}

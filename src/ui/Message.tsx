@@ -1,5 +1,20 @@
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { textOf, type ImagePart, type Message } from '../core/types'
+import {
+  Fragment,
+  memo,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
+import {
+  textOf,
+  type ImagePart,
+  type Message,
+  type WhisperEvidence,
+  type WhisperItem,
+} from '../core/types'
 import { Icon } from './Icon'
 import { RichText } from './RichText'
 import { formatTime } from './format'
@@ -42,6 +57,41 @@ export function MessageImage({ part }: { part: ImagePart }) {
   )
 }
 
+function whisperEvidenceText(ref: WhisperEvidence): string {
+  const kind = ref.kind === 'user' ? '用户原话' : ref.kind === 'tool' ? '工具' : '记忆'
+  const id = ref.id ? ref.id.slice(0, 8) : ''
+  return [kind, ref.label, id].filter(Boolean).join(' · ')
+}
+
+/** Collapsed evidence-backed whisper layer; independent from model reasoning. */
+function WhisperGroup({ items }: { items: WhisperItem[] }) {
+  if (items.length === 0) return null
+  return (
+    <section className="whisper-group" aria-label="低语">
+      <details className="whisper">
+        <summary>低语 · {items.length} 条</summary>
+        <div className="whisper-body">
+          {items.map((item, index) => (
+            <div className="whisper-item" key={`${index}:${item.text.slice(0, 12)}`}>
+              <p>{item.text}</p>
+              {item.evidence && item.evidence.length > 0 && (
+                <div className="whisper-evidence">
+                  {item.evidence.map((ref, refIndex) => (
+                    <span key={refIndex}>
+                      {refIndex > 0 ? '　' : ''}
+                      <b>证据</b> {whisperEvidenceText(ref)}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </details>
+    </section>
+  )
+}
+
 function MessageRowImpl({
   message,
   streaming,
@@ -70,6 +120,17 @@ function MessageRowImpl({
   const isSummary = message.kind === 'summary'
   const label = isSummary ? '摘要' : isUser ? '你' : isTool ? '工具' : 'BeSides'
   const hasAnswer = message.parts.some((p) => p.type === 'text' && p.text.trim().length > 0)
+  const whisperItems =
+    !isUser && !isTool && !isSummary ? (message.whispers ?? []) : []
+  const hasWhispers = whisperItems.length > 0
+  // Whispers sit after model reasoning but before the outward reply/tool rows.
+  const whisperIndex = hasWhispers
+    ? message.parts.findIndex((p) =>
+        p.type === 'text'
+          ? p.text.length > 0
+          : p.type === 'image' || p.type === 'tool_call' || p.type === 'tool_result',
+      )
+    : -1
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   return (
@@ -152,40 +213,36 @@ function MessageRowImpl({
         ) : (
           <div className="msg-body">
             {message.parts.map((p, i) => {
+              let content: ReactNode = null
               if (isSummary && p.type === 'text') {
-                if (!p.text) return null
-                return (
-                  <details className="summary-block" key={i}>
-                    <summary>
-                      <Icon name="spark" size={13} />
-                      <span>已压缩的历史摘要</span>
-                      <Icon name="chevron" size={13} />
-                    </summary>
-                    <RichText text={p.text} />
-                  </details>
-                )
-              }
-              if (p.type === 'text') {
-                if (!p.text) return null
-                return <RichText key={i} text={p.text} />
-              }
-              if (p.type === 'image') {
-                return <MessageImage key={i} part={p} />
-              }
-              if (p.type === 'reasoning') {
-                return (
+                if (p.text) {
+                  content = (
+                    <details className="summary-block">
+                      <summary>
+                        <Icon name="spark" size={13} />
+                        <span>已压缩的历史摘要</span>
+                        <Icon name="chevron" size={13} />
+                      </summary>
+                      <RichText text={p.text} />
+                    </details>
+                  )
+                }
+              } else if (p.type === 'text') {
+                if (p.text) content = <RichText text={p.text} />
+              } else if (p.type === 'image') {
+                content = <MessageImage part={p} />
+              } else if (p.type === 'reasoning') {
+                content = (
                   <ReasoningBlock
-                    key={i}
                     text={p.text}
                     streaming={streaming}
                     hasAnswer={hasAnswer}
                     follow={follow}
                   />
                 )
-              }
-              if (p.type === 'tool_call') {
-                return (
-                  <details className="tool-block" key={i}>
+              } else if (p.type === 'tool_call') {
+                content = (
+                  <details className="tool-block">
                     <summary>
                       <Icon name="plug" size={13} />
                       <span>
@@ -196,33 +253,38 @@ function MessageRowImpl({
                     <pre>{JSON.stringify(p.args ?? {}, null, 2)}</pre>
                   </details>
                 )
-              }
-              if (p.type === 'tool_result') {
-                if (p.status === 'running') {
-                  return (
-                    <div className="tool-running" key={i}>
+              } else if (p.type === 'tool_result') {
+                content =
+                  p.status === 'running' ? (
+                    <div className="tool-running">
                       <span className="spinner" />
                       <span>
                         正在调用 <b>{p.name}</b>…
                       </span>
                     </div>
+                  ) : (
+                    <details className="tool-block">
+                      <summary>
+                        <Icon name="tool" size={13} />
+                        <span>
+                          工具结果 <b>{p.name}</b>
+                        </span>
+                        {p.isError && <span className="badge danger-badge">错误</span>}
+                        <Icon name="chevron" size={13} />
+                      </summary>
+                      <pre>{p.content}</pre>
+                    </details>
                   )
-                }
-                return (
-                  <details className="tool-block" key={i}>
-                    <summary>
-                      <Icon name="tool" size={13} />
-                      <span>
-                        工具结果 <b>{p.name}</b>
-                      </span>
-                      {p.isError && <span className="badge danger-badge">错误</span>}
-                      <Icon name="chevron" size={13} />
-                    </summary>
-                    <pre>{p.content}</pre>
-                  </details>
-                )
               }
+              if (content === null) return null
+              return (
+                <Fragment key={i}>
+                  {hasWhispers && i === whisperIndex && <WhisperGroup items={whisperItems} />}
+                  {content}
+                </Fragment>
+              )
             })}
+            {hasWhispers && whisperIndex === -1 && <WhisperGroup items={whisperItems} />}
           </div>
         )}
       </div>

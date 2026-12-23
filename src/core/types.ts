@@ -31,6 +31,24 @@ export interface ImagePart {
   mimeType: string
   name?: string
 }
+/** Display-only evidence reference attached to a low whisper. */
+export interface WhisperEvidence {
+  kind: 'user' | 'tool' | 'memory'
+  /** Source message / tool call / memory id. */
+  id?: string
+  /** Optional human label such as a tool name or the referenced user phrase. */
+  label?: string
+}
+
+/**
+ * Optional, evidence-backed low whisper. Display-only: it is never sent to a
+ * provider and reasoning parts are a separate model-thought layer.
+ */
+export interface WhisperItem {
+  text: string
+  evidence?: WhisperEvidence[]
+}
+
 export type MessagePart = TextPart | ReasoningPart | ToolCallPart | ToolResultPart | ImagePart
 
 export interface Message {
@@ -40,6 +58,8 @@ export interface Message {
   createdAt: number
   /** A model-written summary that replaces older turns; sent back like normal text. */
   kind?: 'summary'
+  /** Display-only whisper layer; never part of requests. */
+  whispers?: WhisperItem[]
 }
 
 export interface ToolSchema {
