@@ -115,13 +115,12 @@
 ## D17 — 记忆的写入、并发与助手权限？
 
 - 问：后台记忆管道和用户下一轮对话并发时会不会互相破坏？助手能不能改/删记忆？冲突了谁优先？
-- 决定：所有记忆写入收敛到 `memory_apply`，每条记忆带 `updated_at`（毫秒）版本。写入来源分三级：**手动 > 助手（tool）> 后台管道（extracted）**。管道只能改自己抽出来的行；助手凭当前版本可以改任何行；手动永远可以。版本不匹配返回 `conflict`，来源越权返回 `forbidden`，内容规范化后重复返回 `duplicate`。
-- 并发：后台管道用模块级 promise 队列串行化，两轮对话不会同时对着同一份快照跑；写之前重新读取版本，任何过期决策只跳过，**绝不降级成新增**——这正是之前“错误记忆和正确记忆并存”的根因。
-- 助手权限：只提供 `memory_save`（带 id/expectedUpdatedAt 更新）和 `memory_archive`（软删除），物理删除只留在 UI。注入的 `<user_memory>` 每条带 `id` 和 `v`，工具只能使用这些 id。
-- 管道动作：新增 DELETE（只归档）和显式 MERGE/CONFLICT；target 不在列表里一律 SKIP。归档的记忆进入「历史与归档 → 记忆归档」，可恢复或彻底删除。
-- 本轮助手用过记忆工具时，后台只跑 Gatekeeper，不再跑第二遍抽取，避免和工具写同一份事实。
-- 后台模型可能比聊天模型弱，所以“手动 > 助手 > 管道”的优先级是安全的：弱模型只能补自己的行，不能覆盖更强的判断。
-- 性能：记忆、标题等后台 `complete` 一律 `reasoning: 'off'`（Qwen 发 `enable_thinking: false`，OpenAI reasoning 模型降到 minimal/low）。
+- 决定（已更新为嵌入式账本）：记忆写入收敛到 `memory-ledger` crate 的公开 API，再由 `src-tauri/src/memory.rs` 的 Tauri 命令桥接给 UI、助手工具与后台管道。来源优先级为 **user > agent_tool > extracted > system**；记忆带版本号与追加式事件账本，投影可重放，全部存于独立 `memory-ledger.db`。
+- 助手权限：工具提供 `memory_save`（新增或带 id 更正）、`memory_expire`、`memory_forget`、`memory_archive`、`memory_restore`；物理隐私清除 `purge` 只留给宿主。注入的 `<user_memory>` 每条带 `id` 和 `v`，工具只能使用这些 id，并须带 `expectedVersion`（来自 `v`）做乐观并发检查，过期返回 `conflict` 且不重试；助手工具写入记录 `actor=agent_tool` 而不是冒充用户。`memory_restore` 只在当前对话已给出隐藏条目 id/版本时可用，否则引导用户到「历史与归档 → 记忆归档」恢复。自动抽取的候选不能自动 active，必须由用户确认或更正。
+- 后台管道：模块级 promise 队列串行化，仅处理最新一轮对话；Gatekeeper → Extract → Smart Add 的输出只通过 `propose_memory` 落为 `candidate`，支持 `supports`/`contradicts` 关系，不接受 Archive/Delete 等破坏性动作；Smart Add 的 `index`/`target` 明确为 0-based。本轮助手用过记忆工具时跳过后台抽取。
+- 冲突与遗忘：`recall` 只返回 active 条目，未确认候选与冲突进入 `conflicts` 单独展示；只要开启记忆就注入画像/冲突理解规则，工具调用规则只在开启记忆工具时追加（`buildMemoryRules`）。`forget` 是软遗忘且建立抽取屏障（`propose_memory` 返回 `outcome=forgotten`），显式用户反馈可重新记住。永久删除对话会同步清理账本中的消息证据。
+- 写入校验与提示词安全：共享边界 `validate_memory_content` 限制长度并拒绝控制字符/不可见字符/`<`/`>`/反引号；XML 构建时转义全部记忆内容。旧 `memories` 表在启动时一次性迁移进账本（保留来源与旧秒/毫秒时间戳，完成后清除旧表；无效内容/未知状态计为失败并保留旧表，下次启动重试）。
+- 性能：记忆、标题等后台 `complete` 一律 `reasoning: 'off'`（Qwen 发 `enable_thinking: false`，OpenAI reasoning 模型降到 minimal/low）；账本 Tauri 命令通过 `spawn_blocking` 执行，打开账本失败不阻断应用启动。
 
 ## D18 — 图片输入怎么存、怎么发？
 

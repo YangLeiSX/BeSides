@@ -58,19 +58,109 @@ export interface HistoryIndexStats {
   indexed: number
 }
 
-export type MemoryOpStatus =
-  | 'applied'
-  | 'duplicate'
-  | 'conflict'
-  | 'forbidden'
-  | 'missing'
-  | 'invalid'
+export type MemoryStatus =
+  | 'candidate'
+  | 'active'
+  | 'uncertain'
+  | 'superseded'
+  | 'archived'
+  | 'forgotten'
 
-export interface MemoryOpResult {
+export type LedgerScope =
+  | { kind: 'global' }
+  | { kind: 'project' | 'conversation' | 'topic'; id: string }
+
+export interface LedgerMemorySummary {
+  memory_id: string
+  content: string
+  status: MemoryStatus
+  scope: LedgerScope
+  valid_from: string | null
+  valid_to: string | null
+  confidence: number
+  user_explicit: boolean
+  established_actor: string
+  version: number
+  created_at: string
+  updated_at: string
+  evidence_ids: string[]
+}
+
+export interface LedgerContextItem {
+  memory_id: string
+  content: string
+  scope: LedgerScope
+  valid_from: string | null
+  valid_to: string | null
+  confidence: number
+  user_explicit: boolean
+  evidence_ids: string[]
+  version: number
+  updated_at: string
+  score: number
+}
+
+export interface LedgerConflictItem {
+  memory_id: string
+  content: string
+  status: MemoryStatus
+  opposing_memory_id?: string
+  opposing_content?: string
+  opposing_status?: MemoryStatus
+  evidence_ids: string[]
+  opposing_evidence_ids: string[]
+}
+
+export interface LedgerEvidenceRef {
+  message_id: string
+  conversation_id: string
+  turn_id: string
+  role: string
+  content: string
+  created_at: string
+}
+
+export interface LedgerContextView {
+  as_of: string
+  items: LedgerContextItem[]
+  conflicts: LedgerConflictItem[]
+  evidence: LedgerEvidenceRef[]
+}
+
+export interface LedgerMemoryDetail {
+  memory: LedgerMemorySummary
+  versions: Array<{
+    memory_id: string
+    version: number
+    content: string
+    superseded: boolean
+    created_at: string
+    created_event_seq: number
+  }>
+  evidence: LedgerEvidenceRef[]
+  relations: Array<{
+    from_memory_id: string
+    to_memory_id: string
+    kind: string
+    created_at: string
+  }>
+  events: Array<Record<string, unknown>>
+}
+
+export interface LedgerFeedbackResult {
+  memory_id: string
   action: string
-  status: MemoryOpStatus
-  id?: string | null
-  entry?: Record<string, unknown> | null
+  status: MemoryStatus
+  version: number
+  archived_candidate_id?: string
+  source_ids_remaining?: string[]
+}
+
+export interface LedgerProposeOutcome {
+  outcome: 'created' | 'reinforced' | 'duplicate' | 'forgotten'
+  memory_id?: string
+  memory_ids?: string[]
+  existing_memory_id?: string
 }
 
 export interface KnowledgeBase {
@@ -392,14 +482,26 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       throw new Error('浏览器模式下无法读取本地文件；请用 npm run tauri dev 测试')
     case 'mineru_convert':
       throw new Error('浏览器模式下无法调用 MinerU；请用 npm run tauri dev 测试')
-    case 'memory_list':
-      return db.memories as T
-    case 'memory_apply':
-    case 'memory_delete':
+    case 'memory_ledger_list':
+      return [] as T
+    case 'memory_ledger_recall':
+      return {
+        as_of: new Date().toISOString(),
+        items: [],
+        conflicts: [],
+        evidence: [],
+      } as T
+    case 'memory_ledger_detail':
+    case 'memory_ledger_propose':
+    case 'memory_ledger_feedback':
+    case 'memory_ledger_archive':
+    case 'memory_ledger_restore':
+    case 'memory_ledger_purge':
+    case 'memory_ledger_ingest_turn':
     case 'secret_put':
     case 'secret_get':
     case 'secret_delete':
-      throw new Error('预览模式不支持修改记忆与系统凭据；请用 npm run tauri dev 验证真实行为')
+      throw new Error('预览模式不支持记忆账本写入与系统凭据；请用 npm run tauri dev 验证真实行为')
     default:
       throw new Error(`unknown command in browser mode: ${cmd}`)
   }
@@ -503,10 +605,62 @@ export const api = {
     pageRange: string,
     forceOcr: boolean,
   ) => call<string>('mineru_convert', { filePath, baseUrl, tier, pageRange, forceOcr }),
-  listMemories: () => call<Array<Record<string, unknown>>>('memory_list'),
-  applyMemories: (ops: Array<Record<string, unknown>>) =>
-    call<MemoryOpResult[]>('memory_apply', { ops }),
-  deleteMemory: (id: string) => call<void>('memory_delete', { id }),
+  memoryLedgerList: (query: Record<string, unknown> = {}) =>
+    call<LedgerMemorySummary[]>('memory_ledger_list', { query }),
+  /** Page through the ledger until every matching memory is collected. */
+  memoryLedgerListAll: async (query: Record<string, unknown> = {}) => {
+    const pageSize = 200
+    const out: LedgerMemorySummary[] = []
+    for (let offset = 0; ; offset += pageSize) {
+      const page = await call<LedgerMemorySummary[]>('memory_ledger_list', {
+        query: { ...query, limit: pageSize, offset },
+      })
+      out.push(...page)
+      if (page.length < pageSize) return out
+    }
+  },
+  memoryLedgerDetail: (memoryId: string) =>
+    call<LedgerMemoryDetail>('memory_ledger_detail', { memoryId }),
+  memoryLedgerRecall: (query: Record<string, unknown>) =>
+    call<LedgerContextView>('memory_ledger_recall', { query }),
+  memoryLedgerPropose: (input: Record<string, unknown>) =>
+    call<LedgerProposeOutcome>('memory_ledger_propose', { input }),
+  memoryLedgerFeedback: (
+    input: Record<string, unknown>,
+    actor: 'user' | 'agent_tool' = 'user',
+    expectedVersion?: number,
+  ) =>
+    call<LedgerFeedbackResult>('memory_ledger_feedback', {
+      input,
+      actor,
+      expectedVersion: expectedVersion ?? null,
+    }),
+  memoryLedgerArchive: (
+    memoryId: string,
+    reason?: string,
+    actor: 'user' | 'agent_tool' = 'user',
+    expectedVersion?: number,
+  ) =>
+    call<LedgerFeedbackResult>('memory_ledger_archive', {
+      memoryId,
+      reason: reason ?? null,
+      actor,
+      expectedVersion: expectedVersion ?? null,
+    }),
+  memoryLedgerRestore: (
+    memoryId: string,
+    actor: 'user' | 'agent_tool' = 'user',
+    expectedVersion?: number,
+  ) =>
+    call<LedgerFeedbackResult>('memory_ledger_restore', {
+      memoryId,
+      actor,
+      expectedVersion: expectedVersion ?? null,
+    }),
+  memoryLedgerPurge: (memoryId: string, reason?: string) =>
+    call<string[]>('memory_ledger_purge', { memoryId, reason: reason ?? null }),
+  memoryLedgerIngestTurn: (input: Record<string, unknown>) =>
+    call<Record<string, unknown>>('memory_ledger_ingest_turn', { input }),
   secretPut: (key: string, value: string) => call<void>('secret_put', { key, value }),
   secretGet: (key: string) => call<string | null>('secret_get', { key }),
   secretDelete: (key: string) => call<void>('secret_delete', { key }),

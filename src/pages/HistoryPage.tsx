@@ -1,8 +1,7 @@
 import type { Dispatch, RefObject, SetStateAction } from 'react'
 import { groupHistoryHits, highlightParts, type MergedHistoryHit } from '../core/history'
-import { api, type Conversation } from '../core/ipc'
+import { api, type Conversation, type LedgerMemorySummary } from '../core/ipc'
 import type { HistoryTab } from '../core/nav'
-import { MEMORY_LABEL } from '../core/memory'
 import { Section } from '../ui/Form'
 import { Icon } from '../ui/Icon'
 import { formatDate, trashDaysLeft } from '../ui/format'
@@ -39,7 +38,7 @@ export function HistoryPage({
   setHistoryTab: Dispatch<SetStateAction<HistoryTab>>
   archivedConversations: Conversation[]
   trashedConversations: Conversation[]
-  archivedMemories: Array<Record<string, unknown>>
+  archivedMemories: LedgerMemorySummary[]
   historyInputRef: RefObject<HTMLInputElement | null>
   historyQuery: string
   setHistoryQuery: Dispatch<SetStateAction<string>>
@@ -314,7 +313,7 @@ export function HistoryPage({
               {historyTab === 'memory' && (
                 <Section
                   title="记忆归档"
-                  desc="被冲突归档或由助手删除的记忆；恢复后会重新注入对话"
+                  desc="被归档或用户遗忘的记忆；恢复后按进入前状态回到记忆账本，彻底清除会留下不可恢复的删除记录"
                   actions={
                     <button className="btn" onClick={() => void refreshAll()}>
                       <Icon name="refresh" size={14} /> 刷新
@@ -323,35 +322,29 @@ export function HistoryPage({
                 >
                   <div className="manage-list">
                     {archivedMemories.map((entry) => (
-                      <div className="manage-row" key={String(entry.id)}>
-                        <span className={`badge mem-${String(entry.type)}`}>
-                          {MEMORY_LABEL[String(entry.type)] ?? String(entry.type)}
+                      <div className="manage-row" key={entry.memory_id}>
+                        <span className="badge mem-identity">
+                          {entry.status === 'forgotten' ? '已遗忘' : '已归档'}
                         </span>
-                        <span className="memory-archived-text" title={String(entry.content)}>
-                          {String(entry.content)}
-                        </span>
-                        <span className="manage-meta">
-                          {String(entry.source) === 'manual'
-                            ? '手动'
-                            : String(entry.source) === 'tool'
-                              ? '助手'
-                              : '自动'}
+                        <span className="memory-archived-text" title={entry.content}>
+                          {entry.content}
                         </span>
                         <span className="manage-meta">
-                          {formatDate(Number(entry.updatedAt ?? entry.createdAt ?? 0))}
+                          {entry.user_explicit ? '用户明确' : '自动抽取'}
+                        </span>
+                        <span className="manage-meta">
+                          {formatDate(Date.parse(entry.updated_at))}
                         </span>
                         <button
                           className="btn small"
                           onClick={async () => {
-                            const [result] = await api.applyMemories([
-                              { action: 'restore', id: String(entry.id), source: 'manual' },
-                            ])
+                            try {
+                              await api.memoryLedgerRestore(entry.memory_id)
+                              setNotice('已恢复记忆')
+                            } catch (e) {
+                              setNotice(String(e))
+                            }
                             await refreshAll()
-                            setNotice(
-                              result?.status === 'applied'
-                                ? '已恢复记忆'
-                                : '恢复失败，记忆可能已被修改',
-                            )
                           }}
                         >
                           恢复
@@ -359,12 +352,16 @@ export function HistoryPage({
                         <button
                           className="btn small danger"
                           onClick={async () => {
-                            await api.deleteMemory(String(entry.id))
+                            try {
+                              await api.memoryLedgerPurge(entry.memory_id, 'manual')
+                              setNotice('已彻底清除记忆')
+                            } catch (e) {
+                              setNotice(String(e))
+                            }
                             await refreshAll()
-                            setNotice('已彻底删除记忆')
                           }}
                         >
-                          删除
+                          彻底删除
                         </button>
                       </div>
                     ))}

@@ -31,9 +31,9 @@ src/                    React UI + TypeScript core
     kb.ts               chunking, embeddings, cosine search helpers
     chat-map.ts         minimap/outline model (user/assistant/tool rows)
     images.ts           image downscale/re-encode, data-URL helpers, trimHistoryImages
-    memory.ts           memory types, XML injection, pipeline prompts, MEMORY_LABEL
-    memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add orchestration (serialized queue)
-    memory-tools.ts     model-facing memory_save / memory_archive tools
+    memory.ts           ledger XML builders, extraction/smart-add prompts, MEMORY_RULES_ZH
+    memory-pipeline.ts  Gatekeeper -> Extract -> Smart Add -> propose_memory (serialized queue)
+    memory-tools.ts     model-facing memory_save / expire / forget / archive / restore tools
     model-meta.ts       local model catalog + /models metadata detection
     title.ts            background conversation title generation
     history.ts          hybrid conversation search: RRF merge + embedding backfill
@@ -48,7 +48,11 @@ src-tauri/
   src/mcp.rs            MCP client: Streamable HTTP + STDIO, JSON-RPC, tool registry
   src/mineru.rs         native Gradio upload + convert, document -> Markdown
   src/store.rs          SQLite: schema migrations (PRAGMA user_version), conversations
-                        (states), FTS5 search index, vectors, servers, KB, memories
+                        (states), FTS5 search index, vectors, servers, KB, legacy memories
+  src/memory.rs         embedded memory-ledger bridge: Tauri commands, content validation,
+                        legacy import, conversation evidence ingest/purge
+  crates/memory-ledger/ vendored memory ledger crate (own memory-ledger.db, events,
+                        versions, provenance, evidence, conflicts, recall)
   src/lib.rs            command handlers + app bootstrap (Store is Arc-managed; heavy
                         commands run in spawn_blocking)
   capabilities/         Tauri ACL (http scope is required or every fetch is denied)
@@ -127,10 +131,12 @@ import inside the flag, so a normal build never even bundles them. Omit the vari
 - The chat system message is composed by `composeSystemPrompt` in `src/core/identity.ts`: built-in BeSides identity (`buildIdentityPrompt`, which injects the active provider name — or the protocol label when the provider is still named `供应商`/`新供应商` — plus the model ID at `runChat` time) → the user's system prompt → memory rules → memory XML. The identity is intentionally hidden from settings, must never include API keys or base URLs, and is never sent on background `complete` jobs. Keep the header context estimate on the same composition.
 - Memory and conversation titles run on the optional **utility model** (`utilityProviderId` / `utilityModel`), falling back to the active chat provider only when unset. Never hardcode the chat model for background jobs. Background `complete` calls pass `{ reasoning: 'off' }` so a reasoning model does not spend seconds thinking.
 - Title updates must use `rename_conversation`, never `save_conversation`, so a slow title job cannot overwrite newer messages.
-- All memory mutations (manual UI, agent tools, background pipeline) go through `memory_apply`; never call `save_memory` from new code. Ops carry `source` and `expectedUpdatedAt`, and the returned `conflict` / `forbidden` / `duplicate` statuses must be honored — a failed update is never retried as an add, which is what used to create parallel, contradictory memories.
-- Memory writes are versioned by `updatedAt` (ms). Source priority is manual > tool (agent) > extracted (pipeline): the pipeline may only rewrite rows it owns, the agent may rewrite anything with the current version, and the UI can always write.
-- The background pipeline is serialized through `enqueueMemoryPipeline`; two quick turns must not run against the same snapshot. If the agent used a memory tool in the turn, only `runMemoryGatekeeper` runs afterwards.
-- `buildMemoryXml` emits `<item id="..." v="..." date="YYYY-MM-DD">`; the agent tools must use those ids/versions. Archived memories are injected nowhere and are managed in 历史与归档 → 记忆归档 (restore / permanent delete). Memory timestamps may be legacy Unix seconds or JavaScript milliseconds; normalize through `toMillis` before formatting dates. `MEMORY_RULES_ZH` tells the model that time-sensitive facts follow the current time rather than an older `date`.
+- Memories live in the embedded `memory-ledger` crate (`src-tauri/crates/memory-ledger`, bridged by `src-tauri/src/memory.rs`, separate `memory-ledger.db`); all memory mutations go through its Tauri commands (`memory_ledger_feedback` / `archive` / `restore` / `purge` / `propose`). The ledger owns versions, provenance (`user > agent_tool > extracted > system`), evidence links, conflicts and the append-only event history — do not write memory rows directly into `besides.sqlite`.
+- Explicit user intent maps to `memory_ledger_feedback` kinds: `remember` (add user fact or confirm a candidate), `correct` (new version of an existing memory), `expire` (valid_to = now), `once` (session-scoped memory or archive), `forget` (soft forget, restorable). Agent tools `memory_save` / `memory_expire` / `memory_forget` / `memory_archive` / `memory_restore` call the same commands with `actor='agent_tool'` so events and new memories keep `agent_tool` provenance; `purge` is host-only. Every tool operation on an existing memory requires `expectedVersion` from `<item v="...">` and fails with `conflict` when stale.
+- The background pipeline is serialized through `enqueueMemoryPipeline`; two quick turns must not run against the same snapshot. It extracts only the latest turn, proposes `candidate` memories via `propose_memory`, and never auto-activates them. If the agent used a memory tool in the turn, skip background extraction entirely.
+- `buildLedgerRecallXml` / `buildLedgerMemoriesXml` emit `<item id="..." v="..." date="YYYY-MM-DD" confidence="...">` and a separate `<memory_conflicts>` block; escape all memory content before interpolation in prompt XML. Conflicts and candidates are never treated as facts until the user confirms. `MEMORY_CONTEXT_RULES_ZH` (always sent when memory is enabled) explains profile/conflict handling; `MEMORY_TOOL_RULES_ZH` is appended only when memory tools are enabled via `buildMemoryRules`. `memory_restore` only works when the current conversation supplies id + version; otherwise tell the user to restore in 历史与归档 → 记忆归档.
+- Memory content is validated at the shared Tauri write boundary (`validate_memory_content`): 2–1000 characters, no control/invisible characters, no `<`/`>`/backtick markup. Background extraction additionally filters secrets, paths, emails and transient task state via `isMemoryContentAllowed`; a forgotten memory blocks automatic re-extraction (`outcome=forgotten`) until the user explicitly remembers again.
+- Legacy `memories` rows in `besides.sqlite` are imported once at startup (`legacy_memories_migrated` flag) preserving status, source provenance and legacy second/ms timestamps, then cleared from `besides.sqlite`; invalid/unknown-status rows count as failures, so row failures leave the source table and flag intact for the next start to retry. Permanent conversation purge also removes ledger evidence for those messages (skipped only while the ledger is unavailable so trash can still be emptied).
 - Model limits come from `src/core/model-meta.ts`: local catalog first, provider `/models` metadata when it exposes limits. Most gateways do not, so the catalog is the primary source.
 - A provider is one endpoint plus a `models` array. Never duplicate a provider just to add a model; model selection is by `activeModelId`, background work by `utilityModelId`.
 - Model IDs can be pulled from the provider's `/models` into an editable datalist. Manual entry must keep working.

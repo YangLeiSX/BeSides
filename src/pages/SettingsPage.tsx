@@ -477,7 +477,7 @@ export function SettingsPage({
                   <div>
                     <div className="switch-title">允许助手修改记忆</div>
                     <div className="field-hint">
-                      提供 memory_save / memory_archive；删除只归档，可在「历史与归档」恢复。
+                      提供 memory_save / memory_expire / memory_forget / memory_archive / memory_restore；候选需用户确认，归档/遗忘可在「历史与归档」恢复。
                     </div>
                   </div>
                   <button

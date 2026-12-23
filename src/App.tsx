@@ -18,6 +18,7 @@ import {
   resultText,
   type Conversation,
   type KnowledgeBase,
+  type LedgerMemorySummary,
   type McpServerConfig,
   type McpToolInfo,
 } from './core/ipc'
@@ -47,11 +48,11 @@ import {
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
 import { buildIdentityPrompt, composeSystemPrompt } from './core/identity'
 import {
-  buildMemoryXml,
-  MEMORY_RULES_ZH,
-  type MemoryEntry,
+  buildLedgerMemoriesXml,
+  buildLedgerRecallXml,
+  buildMemoryRules,
 } from './core/memory'
-import { enqueueMemoryPipeline, runMemoryGatekeeper } from './core/memory-pipeline'
+import { enqueueMemoryPipeline } from './core/memory-pipeline'
 import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
 import { adapters } from './core/providers'
 import { cleanManualTitle, generateTitle } from './core/title'
@@ -255,7 +256,9 @@ export default function App() {
   const [notice, setNotice] = useState('')
   const [tools, setTools] = useState<McpToolInfo[]>([])
   const [toolErrors, setToolErrors] = useState<Record<string, string>>({})
-  const [memories, setMemories] = useState<Array<Record<string, unknown>>>([])
+  const [memories, setMemories] = useState<LedgerMemorySummary[]>([])
+  /** Prompt XML for the active conversation, refreshed like `runChat` fetches it. */
+  const [recallXml, setRecallXml] = useState('')
   const [bases, setBases] = useState<KnowledgeBase[]>([])
   const [activeBase, setActiveBase] = useState(0)
   const [selectedBase, setSelectedBase] = useState(0)
@@ -476,11 +479,20 @@ export default function App() {
       try {
         const [active, memories] = await Promise.all([
           api.listConversations('active'),
-          api.listMemories(),
+          api.memoryLedgerListAll({}).catch(() => [] as LedgerMemorySummary[]),
         ])
         if (signal.aborted) return null
         const activeMemories = settings.enableMemory
-          ? memories.filter((entry) => (entry.status ?? 'active') === 'active')
+          ? memories
+              .filter((entry) => entry.status === 'active')
+              .map((entry) => ({
+                id: entry.memory_id,
+                type: 'identity',
+                content: entry.content,
+                status: entry.status,
+                createdAt: Date.parse(entry.created_at),
+                updatedAt: Date.parse(entry.updated_at),
+              }))
           : []
         if (active.length === 0 && activeMemories.length === 0) return null
         const fingerprint = starterFingerprint(active, activeMemories)
@@ -701,7 +713,12 @@ export default function App() {
           api.listConversations('archived'),
           api.listConversations('trash'),
           api.listTools(),
-          api.listMemories(),
+          // A broken/unavailable memory ledger must not blank conversations,
+          // tools or KB state on boot; the memory page stays empty until fixed.
+          api.memoryLedgerListAll({}).catch((e) => {
+            console.warn(`[memory-ledger] list failed: ${String(e)}`)
+            return [] as LedgerMemorySummary[]
+          }),
           api.listBases(),
           api.listServers(),
         ])
@@ -1329,8 +1346,23 @@ export default function App() {
     // `conversations` state may not have re-rendered yet when the drain is
     // immediate, and the first user text would otherwise overwrite a good title.
     const saveTitle = options.title || existingTitle || initialTitle
-    const memoryXml = buildMemoryXml(memories as unknown as MemoryEntry[])
-    const memoryRules = settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : ''
+    // Query the ledger for the current conversation scope: the projection
+    // returns active items only plus an explicit conflicts list that the model
+    // must treat as unresolved.
+    let memoryXml = ''
+    if (settings.enableMemory) {
+      try {
+        const view = await api.memoryLedgerRecall({
+          query: '',
+          context: { conversation_id: targetId },
+          limit: 30,
+        })
+        memoryXml = buildLedgerRecallXml(view)
+      } catch {
+        memoryXml = buildLedgerMemoriesXml(memories)
+      }
+    }
+    const memoryRules = settings.enableMemory ? buildMemoryRules(settings.enableMemoryTools) : ''
     // The identity block is implicit: it names the app and the active
     // provider/model, and must stay ahead of what the user can edit.
     const systemText = composeSystemPrompt(
@@ -1829,14 +1861,17 @@ export default function App() {
       }
       try {
         if (!aborted && ok && shouldPersistRun(lifecycle)) {
+          if (settings.enableMemory && usedMemoryTool) {
+            // The agent changed memories through tools; publish the ledger view
+            // now instead of waiting for the next manual refresh.
+            void refreshAll()
+          }
           if (settings.enableMemory && bgModel) {
-            if (usedMemoryTool) {
-              // The agent already wrote memory this turn. Keep the cheap gate as a
-              // signal, but do not run a second extraction that can race the tools.
-              void runMemoryGatekeeper(convo, bgProvider, bgModel).catch(() => undefined)
-            } else {
+            if (!usedMemoryTool) {
               // Serialized: two quick turns must not run two pipelines against the
               // same memory snapshot. Failures are best-effort, never a chat banner.
+              // If a memory tool already ran this turn, skip extraction entirely so
+              // it cannot race the explicit tool writes.
               void enqueueMemoryPipeline(convo, bgProvider, bgModel)
                 .then(() => refreshAll())
                 .catch(() => undefined)
@@ -1981,7 +2016,8 @@ export default function App() {
 
   const regenerate = async () => {
     if (loadingConversation) return
-    const targetId = activeIdRef.current || uid()
+    const existingId = activeIdRef.current
+    const targetId = existingId || uid()
     if (runsRef.current.has(targetId) || startingRef.current.has(targetId)) return
     if (compactingRef.current.has(targetId)) {
       setNotice('正在压缩，稍后再试')
@@ -1989,7 +2025,11 @@ export default function App() {
     }
     const idx = messages.map((m) => m.role).lastIndexOf('user')
     if (idx < 0) return
-    const base = messages.slice(0, idx + 1)
+    // Reusing history in a brand-new conversation requires fresh message ids
+    // so the ledger does not reject them as foreign evidence.
+    const base = existingId
+      ? messages.slice(0, idx + 1)
+      : messages.slice(0, idx + 1).map((m) => ({ ...m, id: uid() }))
     activeIdRef.current = targetId
     setActiveId(targetId)
     setMessages(base)
@@ -2012,6 +2052,9 @@ export default function App() {
       i === idx
         ? {
             ...m,
+            // A new id keeps the immutable evidence layer from treating the
+            // edited text as the old message (and reusing stale evidence).
+            id: uid(),
             parts: [{ type: 'text' as const, text: text.trim() }, ...images],
           }
         : m,
@@ -2031,7 +2074,10 @@ export default function App() {
       return
     const idx = messages.findIndex((m) => m.id === id)
     if (idx < 0) return
-    const slice = messages.slice(0, idx + 1)
+    // Copied messages need fresh ids: ledger message ids are global, so
+    // reusing the originals would make ingesting the branch fail and leave
+    // proposals citing the original conversation's evidence.
+    const slice = messages.slice(0, idx + 1).map((m) => ({ ...m, id: uid() }))
     const newId = uid()
     const title = messageText(slice[idx]).slice(0, 30) || '分支对话'
     await persistConversation(newId, title, JSON.stringify(slice), true)
@@ -2495,12 +2541,40 @@ export default function App() {
   const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色' : '深色'
   const themeIcon: IconName = theme === 'system' ? 'monitor' : theme === 'light' ? 'sun' : 'moon'
   const historyRows = historyTab === 'archived' ? archivedConversations : trashedConversations
-  const activeMemories = memories.filter((m) => String(m.status ?? 'active') === 'active')
-  const archivedMemories = memories.filter((m) => String(m.status) === 'archived')
+  const activeMemories = memories.filter((m) => m.status === 'active')
+  const archivedMemories = memories.filter(
+    (m) => m.status === 'archived' || m.status === 'forgotten',
+  )
+  const candidateMemories = memories.filter((m) => m.status === 'candidate')
+  const uncertainMemories = memories.filter((m) => m.status === 'uncertain')
   const contextWindow = activeModel
     ? activeModel.contextWindow ??
       inferModelMeta(activeModel.model, activeProvider?.protocol ?? 'openai-chat').contextWindow
     : 0
+  // Mirror runChat's recall query for the header estimate; the ledger returns
+  // active items in scope plus unresolved conflicts (never all statuses).
+  useEffect(() => {
+    if (!settings.enableMemory) {
+      setRecallXml('')
+      return
+    }
+    let cancelled = false
+    api
+      .memoryLedgerRecall({
+        query: '',
+        context: activeId ? { conversation_id: activeId } : {},
+        limit: 30,
+      })
+      .then((view) => {
+        if (!cancelled) setRecallXml(buildLedgerRecallXml(view))
+      })
+      .catch(() => {
+        if (!cancelled) setRecallXml(buildLedgerMemoriesXml(memories))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeId, memories, settings.enableMemory])
   const contextUsed = useMemo(() => {
     if (!activeModel) return 0
     // Same system prompt, images and tool schemas as runChat. Image and schema
@@ -2510,8 +2584,8 @@ export default function App() {
         buildIdentityPrompt(activeProviderName, activeModel.model, activeProviderProtocol),
         settings.systemPrompt,
         settings.autoLocation ? buildLocationPrompt(approximateCity(systemTimeZone())) : '',
-        settings.enableMemory && settings.enableMemoryTools ? MEMORY_RULES_ZH : '',
-        buildMemoryXml(memories as unknown as MemoryEntry[]),
+        settings.enableMemory ? buildMemoryRules(settings.enableMemoryTools) : '',
+        recallXml,
       ),
     )
     // The `streaming` placeholder is this round's output, not the input that
@@ -2538,7 +2612,7 @@ export default function App() {
     settings.historyImageTurns,
     settings.enableMemory,
     settings.enableMemoryTools,
-    memories,
+    recallXml,
   ])
   const contextLabel =
     contextWindow > 0
@@ -3182,6 +3256,8 @@ export default function App() {
           <MemoryPage
             activeMemories={activeMemories}
             archivedMemories={archivedMemories}
+            candidateMemories={candidateMemories}
+            uncertainMemories={uncertainMemories}
             refreshAll={refreshAll}
             setNotice={setNotice}
             onOpenArchive={() => {

@@ -238,28 +238,23 @@ export async function runHistoryProbe(embedding: Settings['embedding']): Promise
     const gone = !(await api.listConversations('active')).some((c) => c.id === id)
     lines.push(`purged=${gone}`)
 
-    // Real memory write path: add -> duplicate -> versioned archive -> delete.
+    // Real memory ledger write path: remember -> duplicate -> archive -> purge.
     const content = `自测记忆 ${Date.now()}`
-    const [addedMemory] = await api.applyMemories([
-      { action: 'add', type: 'workflow', content, source: 'tool', scope: 'global' },
-    ])
-    lines.push(`memoryAdd=${addedMemory?.status ?? 'missing'}`)
-    if (addedMemory?.id) {
-      const [duplicate] = await api.applyMemories([
-        { action: 'add', type: 'workflow', content: `${content}。`, source: 'extracted' },
-      ])
-      lines.push(`memoryDuplicate=${duplicate?.status ?? 'missing'}`)
-      const [archived] = await api.applyMemories([
-        {
-          action: 'archive',
-          id: addedMemory.id,
-          source: 'tool',
-          expectedUpdatedAt: Number(addedMemory.entry?.updatedAt ?? 0),
-        },
-      ])
-      lines.push(`memoryArchive=${archived?.status ?? 'missing'}`)
-      await api.deleteMemory(addedMemory.id)
+    const addedMemory = await api.memoryLedgerFeedback({
+      kind: 'remember',
+      content,
+      evidence_ids: [],
+    })
+    lines.push(`memoryAdd=${addedMemory.status}`)
+    try {
+      await api.memoryLedgerFeedback({ kind: 'remember', content, evidence_ids: [] })
+      lines.push('memoryDuplicate=missing')
+    } catch (e) {
+      lines.push(`memoryDuplicate=${String(e).includes('duplicate') ? 'duplicate' : String(e)}`)
     }
+    const archived = await api.memoryLedgerArchive(addedMemory.memory_id, 'selftest')
+    lines.push(`memoryArchive=${archived.status}`)
+    await api.memoryLedgerPurge(addedMemory.memory_id, 'selftest')
   } catch (e) {
     lines.push(`exception=${String(e)}`)
   }

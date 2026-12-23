@@ -27,7 +27,7 @@ export interface Settings {
   mineruBaseUrl: string
   providerTools: string[]
   enableMemory: boolean
-  /** Let the model call memory_save / memory_archive. */
+  /** Let the model call the memory ledger tools (save/expire/forget/archive/restore). */
   enableMemoryTools: boolean
   /** Let the model call search_conversations / read_conversation. */
   enableHistoryTool: boolean

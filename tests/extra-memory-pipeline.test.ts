@@ -8,20 +8,21 @@ describe('memory pipeline parsers', () => {
     expect(parseGatekeeper('garbage')).toBe(false)
   })
 
-  it('extracts typed items and ignores unknown types', () => {
+  it('extracts untyped ledger candidates and tolerates legacy type attributes', () => {
     const text =
-      '<extracted><item type="identity">用户叫 Bob</item><item type="unknown">x</item><item type="workflow">偏好简洁</item></extracted>'
+      '<extracted><item>用户叫 Bob</item><item type="workflow">偏好简洁</item><item>  </item></extracted>'
     expect(parseExtracted(text)).toEqual([
-      { type: 'identity', content: '用户叫 Bob' },
-      { type: 'workflow', content: '偏好简洁' },
+      { content: '用户叫 Bob' },
+      { content: '偏好简洁' },
     ])
   })
 
   it('parses smart-add JSON decisions', () => {
-    const text = '```json\n[{"index":0,"action":"NEW"},{"index":1,"action":"MERGE","targetId":"mem_1"}]\n```'
+    const text =
+      '```json\n[{"index":0,"action":"NEW"},{"index":1,"action":"SUPPORT","targetId":"mem_1"}]\n```'
     expect(parseActions(text)).toEqual([
       { index: 0, action: 'NEW' },
-      { index: 1, action: 'MERGE', targetId: 'mem_1' },
+      { index: 1, action: 'SUPPORT', targetId: 'mem_1' },
     ])
     expect(parseActions('no json')).toEqual([])
   })
