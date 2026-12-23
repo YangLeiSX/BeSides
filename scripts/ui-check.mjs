@@ -56,11 +56,46 @@ await context.addInitScript(() => {
             '```ts\nconst layout = { sidebar: 268, thread: 800 }\nconst gutter = layout.sidebar > 240 ? 24 : 14\nconsole.log(`gutter: ${gutter}px`)\n```',
         },
       ],
+      whispers: [
+        {
+          text: '他要的是评审总结，不是设计原理论述；先把结论放前面，别铺开讲历史。',
+          evidence: [{ kind: 'user', id: 'u1', label: '帮我总结今天的设计评审' }],
+        },
+        {
+          text: '表格和代码只保留和布局相关的常量，避免把主声部挤满。',
+          evidence: [{ kind: 'tool', id: 'call_1', label: 'query_knowledge_base' }],
+        },
+      ],
+      memoryRefs: [
+        {
+          memoryId: 'demo-mem-1',
+          content: '用户是前端工程师，偏好中文回答',
+          version: 2,
+          date: '2026-12-23',
+          validFrom: '2026-12-20',
+          validTo: null,
+        },
+      ],
+      sources: [
+        { kind: 'verified', note: '工具 query_knowledge_base 返回支撑' },
+        { kind: 'inferred', note: '未在本轮工具或记忆中核实的判断' },
+      ],
       createdAt: now - 590000,
     },
     {
       id: 'a2',
       role: 'assistant',
+      memoryRefs: [
+        {
+          memoryId: 'demo-mem-old',
+          content: '用户只用 VS Code 写前端',
+          version: 1,
+          date: '2026-12-01',
+          validFrom: '2026-12-01',
+          validTo: '2026-12-20',
+          expired: true,
+        },
+      ],
       parts: [
         { type: 'text', text: '' },
         { type: 'tool_call', id: 'call_1', name: 'query_knowledge_base', args: { query: '导航规范' } },
@@ -595,7 +630,264 @@ await page.locator('.history-search input').fill('部署')
 await page.waitForTimeout(600)
 await shot('10-phone-history-light')
 
+// ---- Heartspeech voice-layer checks ----
+await page.setViewportSize({ width: 1280, height: 980 })
+await page.locator('.nav-item').nth(0).click()
+await page.waitForTimeout(300)
+await page.locator('.conv-item').first().click()
+await page.waitForTimeout(450)
+await shot('11-heartspeech-chat-light')
+
+const hs = await page.evaluate(() => {
+  const shell = document.querySelector('.thread-shell')
+  const msgs = document.querySelector('.messages')
+  const title = document.querySelector('.chat-title')
+  const whisper = document.querySelector('details.whisper')
+  const whisperGroup = whisper?.closest('.whisper-group')
+  const memory = document.querySelector('.memory-voice')
+  const expired = document.querySelector('.memory-voice.is-expired')
+  const verified = document.querySelector('.source.verified')
+  const inferred = document.querySelector('.source.inferred')
+  const styleOf = (el) => (el ? getComputedStyle(el) : null)
+  const verifyRect = verifyRectIn(shell, msgs, title)
+  return {
+    flags: {
+      layer: document.documentElement.dataset.hsLayer,
+      whisper: document.documentElement.dataset.hsWhisper,
+      memory: document.documentElement.dataset.hsMemory,
+    },
+    layout: verifyRect,
+    whisper: whisper && whisperGroup
+      ? {
+          open: whisper.open,
+          summary: whisper.querySelector('summary')?.textContent ?? '',
+          items: whisper.querySelectorAll('.whisper-item').length,
+          evidence: Array.from(whisper.querySelectorAll('.whisper-evidence'))
+            .map((node) => node.textContent ?? '')
+            .join(' | '),
+          display: getComputedStyle(whisperGroup).display,
+        }
+      : null,
+    memory: memory
+      ? {
+          badge: memory.querySelector('.memory-badge')?.textContent ?? '',
+          tipVisibility: styleOf(memory.querySelector('.mem-tip'))?.visibility,
+        }
+      : null,
+    expiredText: expired?.textContent ?? '',
+    sources: {
+      verified: verified
+        ? {
+            text: verified.textContent ?? '',
+            fontStyle: styleOf(verified)?.fontStyle,
+            borderBottom: styleOf(verified)?.borderBottomWidth,
+          }
+        : null,
+      inferred: inferred
+        ? {
+            text: inferred.textContent ?? '',
+            fontStyle: styleOf(inferred)?.fontStyle,
+            borderBottom: styleOf(inferred)?.borderBottomWidth,
+          }
+        : null,
+    },
+  }
+  function verifyRectIn(threadShell, messagesEl, titleEl) {
+    if (!threadShell || !messagesEl || !titleEl) return null
+    const shellRect = threadShell.getBoundingClientRect()
+    const titleRect = titleEl.getBoundingClientRect()
+    return {
+      maxWidth: getComputedStyle(threadShell).maxWidth,
+      leftDelta: Math.round((shellRect.left - titleRect.left) * 10) / 10,
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }
+  }
+})
+if (hs.flags.layer !== 'on' || hs.flags.whisper !== 'on' || hs.flags.memory !== 'on') {
+  errors.push(`HEARTSPEECH unexpected default flags ${JSON.stringify(hs.flags)}`)
+}
+if (
+  !hs.layout ||
+  hs.layout.maxWidth !== '780px' ||
+  Math.abs(hs.layout.leftDelta) > 6 ||
+  hs.layout.docOverflow > 0
+) {
+  errors.push(`HEARTSPEECH reading column geometry ${JSON.stringify(hs.layout)}`)
+}
+if (
+  !hs.whisper ||
+  hs.whisper.open !== false ||
+  !hs.whisper.summary.includes('低语 · 2 条') ||
+  hs.whisper.items !== 2 ||
+  !hs.whisper.evidence.includes('用户原话') ||
+  hs.whisper.evidence.includes('工具') === false
+) {
+  errors.push(`HEARTSPEECH whisper summary ${JSON.stringify(hs.whisper)}`)
+}
+if (!hs.memory || !/ledger.*v2/.test(hs.memory.badge) || !hs.memory.badge.includes('2026-12-23')) {
+  errors.push(`HEARTSPEECH memory badge ${JSON.stringify(hs.memory)}`)
+}
+if (!hs.expiredText.includes('已失效')) {
+  errors.push(`HEARTSPEECH expired memory missing 已失效: ${JSON.stringify(hs.expiredText)}`)
+}
+if (
+  !hs.sources.verified ||
+  !hs.sources.inferred ||
+  !hs.sources.verified.text.includes('有出处') ||
+  !hs.sources.inferred.text.includes('未核实') ||
+  (hs.sources.verified.fontStyle === hs.sources.inferred.fontStyle &&
+    hs.sources.verified.borderBottom === hs.sources.inferred.borderBottom)
+) {
+  errors.push(`HEARTSPEECH source badges not distinguishable ${JSON.stringify(hs.sources)}`)
+}
+
+// Expand whisper: collapsed -> open; focus memory interjection: tooltip appears.
+await page.locator('details.whisper summary').first().click()
+await page.waitForTimeout(250)
+const whisperOpened = await page.locator('details.whisper').first().evaluate((el) => el.open)
+if (!whisperOpened) errors.push('HEARTSPEECH whisper did not open on click')
+await page.locator('.memory-voice').first().focus()
+await page.waitForTimeout(200)
+const tipVisible = await page
+  .locator('.memory-voice .mem-tip')
+  .first()
+  .evaluate((el) => getComputedStyle(el).visibility === 'visible' && Number(getComputedStyle(el).opacity) > 0.9)
+if (!tipVisible) errors.push('HEARTSPEECH memory tooltip did not show on focus')
+await shot('12-heartspeech-whisper-open-light')
+
+// Mute is display-only: main-text set is unchanged and the flag persists.
+const mainBefore = await page.evaluate(() =>
+  Array.from(document.querySelectorAll('.msg.assistant .msg-body > .markdown')).map(
+    (node) => node.textContent,
+  ),
+)
+const muteKey = process.platform === 'darwin' ? 'Meta+Shift+L' : 'Control+Shift+L'
+await page.keyboard.press(muteKey)
+await page.waitForTimeout(200)
+const muted = await page.evaluate(() => ({
+  attr: document.documentElement.dataset.hsWhisper,
+  stored: JSON.parse(localStorage.getItem('besides.heartspeech.v1') ?? '{}').whisper,
+  display: getComputedStyle(document.querySelector('.whisper-group')).display,
+}))
+const mainAfter = await page.evaluate(() =>
+  Array.from(document.querySelectorAll('.msg.assistant .msg-body > .markdown')).map(
+    (node) => node.textContent,
+  ),
+)
+if (muted.attr !== 'off' || muted.stored !== false || muted.display !== 'none') {
+  errors.push(`HEARTSPEECH mute failed ${JSON.stringify(muted)}`)
+}
+if (JSON.stringify(mainBefore) !== JSON.stringify(mainAfter)) {
+  errors.push('HEARTSPEECH muting changed main voice text')
+}
+await shot('13-heartspeech-whisper-muted-light')
+await page.keyboard.press(muteKey)
+await page.waitForTimeout(150)
+
+// Layer off: original direct .messages > .thread DOM, optional layers hidden.
+await page.locator('[aria-label="切换回旧版对话页"]').click()
+await page.waitForTimeout(250)
+const off = await page.evaluate(() => ({
+  attr: document.documentElement.dataset.hsLayer,
+  stored: JSON.parse(localStorage.getItem('besides.heartspeech.v1') ?? '{}').layer,
+  wrapper: Boolean(document.querySelector('.thread-shell')),
+  directThread: document
+    .querySelector('.messages')
+    ?.firstElementChild?.classList.contains('thread'),
+  whisper: getComputedStyle(document.querySelector('.whisper-group')).display,
+  memory: getComputedStyle(document.querySelector('.memory-voice')).display,
+  sources: getComputedStyle(document.querySelector('.source-row')).display,
+}))
+if (
+  off.attr !== 'off' ||
+  off.stored !== false ||
+  off.wrapper ||
+  off.directThread !== true ||
+  off.whisper !== 'none' ||
+  off.memory !== 'none' ||
+  off.sources !== 'none'
+) {
+  errors.push(`HEARTSPEECH layer-off fallback ${JSON.stringify(off)}`)
+}
+await shot('14-heartspeech-layer-off-light')
+
+// Persistence across reload, then restore on for the remaining checks.
+await page.reload({ waitUntil: 'networkidle' })
+await page.waitForTimeout(500)
+await page.locator('.conv-item').first().click()
+await page.waitForTimeout(400)
+const persistedOff = await page.evaluate(() => ({
+  attr: document.documentElement.dataset.hsLayer,
+  wrapper: Boolean(document.querySelector('.thread-shell')),
+}))
+if (persistedOff.attr !== 'off' || persistedOff.wrapper) {
+  errors.push(`HEARTSPEECH layer-off did not persist ${JSON.stringify(persistedOff)}`)
+}
+await page.locator('[aria-label="启用心声流对话页"]').click()
+await page.waitForTimeout(250)
+const restored = await page.evaluate(() => ({
+  attr: document.documentElement.dataset.hsLayer,
+  wrapper: Boolean(document.querySelector('.thread-shell')),
+  stored: JSON.parse(localStorage.getItem('besides.heartspeech.v1') ?? '{}').layer,
+}))
+if (restored.attr !== 'on' || !restored.wrapper || restored.stored !== true) {
+  errors.push(`HEARTSPEECH layer restore failed ${JSON.stringify(restored)}`)
+}
+
+// Narrow layouts: reading column stays left-aligned, no horizontal overflow.
+for (const width of [760, 420]) {
+  await page.setViewportSize({ width, height: 900 })
+  await page.waitForTimeout(250)
+  const narrow = await page.evaluate(() => {
+    const shell = document.querySelector('.thread-shell')
+    const msgs = document.querySelector('.messages')
+    const shellRect = shell?.getBoundingClientRect()
+    const msgRect = msgs?.getBoundingClientRect()
+    return {
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      shellOverflow: shell && msgs ? shell.scrollWidth - msgs.clientWidth : 0,
+      rightOverflow: shellRect && msgRect ? Math.round(shellRect.right - msgRect.right) : 0,
+      leftOffset: shellRect && msgRect ? Math.round(shellRect.left - msgRect.left) : -1,
+      maxWidth: shell ? getComputedStyle(shell).maxWidth : '',
+    }
+  })
+  if (
+    narrow.docOverflow > 0 ||
+    narrow.shellOverflow > 1 ||
+    narrow.rightOverflow > 1 ||
+    narrow.leftOffset < 10 ||
+    narrow.leftOffset > 30 ||
+    narrow.maxWidth !== '780px'
+  ) {
+    errors.push(`HEARTSPEECH responsive ${width}px ${JSON.stringify(narrow)}`)
+  }
+  await shot(`15-heartspeech-${width}-light.png`)
+}
+await page.emulateMedia({ reducedMotion: 'reduce' })
+await page.waitForTimeout(100)
+const reducedOk = await page.evaluate(() => {
+  const el = document.querySelector('.whisper summary')
+  const raw = el ? getComputedStyle(el, '::before').transitionDuration : ''
+  if (!raw) return true
+  const seconds = raw.split(',').map((part) => {
+    const value = part.trim()
+    return value.endsWith('ms') ? parseFloat(value) / 1000 : parseFloat(value)
+  })
+  return seconds.every((value) => Number.isFinite(value) && value <= 0.01)
+})
+if (!reducedOk) errors.push('HEARTSPEECH reduced-motion transition not suppressed')
+
 console.log(`shots: ${out}`)
 console.log('errors:', errors.length ? JSON.stringify(errors.slice(0, 10), null, 2) : 'none')
 await browser.close()
-if (errors.some((e) => e.startsWith('LAYOUT') || e.startsWith('SETTINGS'))) process.exitCode = 1
+if (
+  errors.some(
+    (e) =>
+      e.startsWith('LAYOUT') ||
+      e.startsWith('SETTINGS') ||
+      e.startsWith('HEARTSPEECH') ||
+      e.startsWith('PAGEERROR'),
+  )
+) {
+  process.exitCode = 1
+}

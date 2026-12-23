@@ -3317,6 +3317,7 @@ select {
 
 html[data-hs-layer="on"] .messages {
   padding-top: 24px;
+  padding-left: 0;
 }
 
 html[data-hs-layer="on"] .thread-shell {
@@ -3567,9 +3568,16 @@ html[data-hs-layer="on"] .composer-hint {
   margin-inline: 0 auto;
 }
 
+@media (max-width: 900px) {
+  html[data-hs-layer="on"] .messages {
+    padding-left: 24px;
+  }
+}
+
 @media (max-width: 600px) {
   html[data-hs-layer="on"] .messages {
     padding-top: 18px;
+    padding-left: 14px;
   }
 
   html[data-hs-layer="on"] .msg.user .msg-body {
