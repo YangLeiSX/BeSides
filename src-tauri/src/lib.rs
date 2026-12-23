@@ -125,6 +125,26 @@ async fn save_conversation(
     .map_err(|e| e.to_string())?
 }
 
+/// Persist display-only heartspeech annotations (whispers, memory refs, source
+/// badges) on one message. Never restamps the conversation, renames it, or
+/// triggers search indexing.
+#[tauri::command]
+async fn annotate_message(
+    conversation_id: String,
+    message_id: String,
+    annotations: Value,
+    store: State<'_, Arc<Store>>,
+) -> Result<bool, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .annotate_message(&conversation_id, &message_id, &annotations)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn load_active_conversation(store: State<'_, Arc<Store>>) -> Result<Option<String>, String> {
     store.load_active_conversation().map_err(|e| e.to_string())
@@ -752,6 +772,7 @@ pub fn run() {
             list_conversations,
             get_conversation,
             save_conversation,
+            annotate_message,
             load_active_conversation,
             set_last_active_conversation,
             rename_conversation,

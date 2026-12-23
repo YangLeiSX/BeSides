@@ -36,6 +36,8 @@ src/                    React UI + TypeScript core
     memory-tools.ts     model-facing memory_save / expire / forget / archive / restore tools
     model-meta.ts       local model catalog + /models metadata detection
     title.ts            background conversation title generation
+    heartspeech.ts      chat voice-layer flags (localStorage + html data attrs)
+    heartspeech-annotations.ts  evidence-annotation prompt, validation and utility job
     history.ts          hybrid conversation search: RRF merge + embedding backfill
     history-tools.ts    model-facing search_conversations / read_conversation tools
     time-context.ts     stable message time labels, gap/coverage formatting, rough time-zone city
@@ -174,6 +176,7 @@ import inside the flag, so a normal build never even bundles them. Omit the vari
 - On Windows, `run()` also sets the main window icon from the embedded app icon resource. Without it the declarative window has no `WM_GETICON`, and Explorer can keep showing a cached old exe icon in the taskbar even after the binary is replaced. If the taskbar still shows the old mark after a rebuild, run `ie4uinit.exe -show` or restart Explorer.
 - Chat page heartspeech layout (`src/core/heartspeech.ts`, `src/ui/useHeartspeech.ts`, `html[data-hs-layer="on"]` styles, `MessageRow` voice components): model reasoning stays the model's own thought ("思考过程"), low whispers are a separate optional evidence-backed layer (`低语 · N 条`, default collapsed, Ctrl/Cmd+Shift+L mute, never the only carrier of information), and memory interjections render only from ledger refs (expired `valid_to` entries are `已失效`, never active facts). Flags live in `besides.heartspeech.v1` and mirror to `data-hs-layer` / `data-hs-whisper` / `data-hs-memory`; `data-hs-layer="off"` must keep the original chat DOM path intact. Never add named sub-personas, dual avatars, bubbles or "who said" labels to the voice stream; the user's own turns are right-aligned without a bubble.
 - Accent budget: `--accent-warm` is the single exception to the one-accent rule and may only mark memory interjection rules, source badges and pending actions — never selection, primary buttons or focus rings (those stay `--accent`). On the chat page, `--accent` + `--accent-warm` occurrences per screen are capped at 6; `--tool` amber rows keep their own semantic status and do not count.
+- Evidence annotations (`src/core/heartspeech-annotations.ts`) run after a successful reply on the utility model (`complete`, `reasoning: 'off'`, label `heartspeech`, 512 tokens), separate from the main chat request and never fed model `reasoning` parts. Evidence is only the latest user original, the visible reply, tool calls/results and the recalled ledger memory snapshot. Output JSON is validated: whispers need at least one evidence id from that bundle, filler/untraceable items are dropped, memory refs are resolved from the snapshot (never model-written memory text), max 3 whispers / 2 memory refs / 2 sources. The result is persisted only on that message through `annotate_message` (display-only `whispers`/`memoryRefs`/`sources`; never provider requests, titles, search or memory extraction). `save_conversation` merges these display fields forward from the prior row so a late annotation finishing after the next turn cannot be lost.
 
 ## Notes
 

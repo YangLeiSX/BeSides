@@ -101,6 +101,81 @@ pub struct LegacyMemory {
 }
 
 const LEGACY_MEMORY_MIGRATED_KEY: &str = "legacy_memories_migrated";
+const DISPLAY_ANNOTATION_KEYS: [&str; 3] = ["whispers", "memoryRefs", "sources"];
+
+/// Keep display-only annotation fields from the previous stored transcript when
+/// an incoming save omitted them (a background annotation can finish after the
+/// next turn was already composed from an older client snapshot).
+fn merge_display_annotations(previous_json: Option<&str>, incoming_json: &str) -> String {
+    let Some(previous_raw) = previous_json else {
+        return incoming_json.to_string();
+    };
+    let Ok(Value::Array(mut incoming)) = serde_json::from_str::<Value>(incoming_json) else {
+        return incoming_json.to_string();
+    };
+    let Ok(Value::Array(previous)) = serde_json::from_str::<Value>(previous_raw) else {
+        return incoming_json.to_string();
+    };
+    let mut prior: std::collections::HashMap<String, Vec<(String, Value)>> =
+        std::collections::HashMap::new();
+    for message in previous {
+        let Some(obj) = message.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        for key in DISPLAY_ANNOTATION_KEYS {
+            if let Some(value) = obj.get(key) {
+                if value
+                    .as_array()
+                    .map(|items| !items.is_empty())
+                    .unwrap_or(false)
+                {
+                    prior
+                        .entry(id.to_string())
+                        .or_default()
+                        .push((key.to_string(), value.clone()));
+                }
+            }
+        }
+    }
+    if prior.is_empty() {
+        return incoming_json.to_string();
+    }
+    let mut changed = false;
+    for message in &mut incoming {
+        let Some(obj) = message.as_object_mut() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let Some(entries) = prior.get(&id) else {
+            continue;
+        };
+        for (key, value) in entries {
+            let has_incoming = obj
+                .get(key)
+                .map(|existing| {
+                    existing
+                        .as_array()
+                        .map(|items| !items.is_empty())
+                        .unwrap_or(true)
+                })
+                .unwrap_or(false);
+            if !has_incoming {
+                obj.insert(key.clone(), value.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Value::Array(incoming).to_string()
+    } else {
+        incoming_json.to_string()
+    }
+}
 
 /// Ordered schema migrations keyed on `PRAGMA user_version`.
 ///
@@ -397,12 +472,23 @@ impl Store {
         let mut conn = self.conn()?;
         let now = Self::now();
         let tx = conn.transaction()?;
+        // A background annotation job for an older message may finish after a
+        // newer turn was composed from a stale client snapshot. Preserve those
+        // display-only annotations instead of dropping them on the next save.
+        let prior_json: Option<String> = tx
+            .query_row(
+                "SELECT json FROM conversations WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let merged_json = merge_display_annotations(prior_json.as_deref(), json);
         tx.execute(
             "INSERT INTO conversations (id,title,created_at,updated_at,json,indexed_at)
              VALUES (?1,?2,?3,?4,?5,?4)
              ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, json=excluded.json,
                 indexed_at=excluded.indexed_at, archived_at=NULL",
-            params![id, title, now, now, json],
+            params![id, title, now, now, merged_json],
         )?;
         // A focused message just landed: remember it in the same transaction so
         // a crash between send and save cannot lose the pointer. Background
@@ -421,9 +507,67 @@ impl Store {
             params![id],
             |row| row.get(0),
         )?;
-        index_conversation(&tx, id, &stored_title, json)?;
+        index_conversation(&tx, id, &stored_title, &merged_json)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Attach display-only heartspeech annotations to one message without
+    /// touching title, timestamps, search indexes or any other message.
+    pub fn annotate_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        annotations: &Value,
+    ) -> Result<bool> {
+        let Some(annotation_obj) = annotations.as_object() else {
+            return Ok(false);
+        };
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT json FROM conversations WHERE id = ?1 AND deleted_at IS NULL",
+                params![conversation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let Ok(Value::Array(mut messages)) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(false);
+        };
+        let Some(message) = messages
+            .iter_mut()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(message_id))
+        else {
+            return Ok(false);
+        };
+        let Some(target) = message.as_object_mut() else {
+            return Ok(false);
+        };
+        for key in DISPLAY_ANNOTATION_KEYS {
+            let Some(value) = annotation_obj.get(key) else {
+                continue;
+            };
+            let non_empty = value
+                .as_array()
+                .map(|items| !items.is_empty())
+                .unwrap_or(false);
+            if non_empty {
+                target.insert(key.to_string(), value.clone());
+            } else if value.is_array() {
+                target.remove(key);
+            }
+        }
+        let updated = serde_json::to_string(&Value::Array(messages))?;
+        tx.execute(
+            "UPDATE conversations SET json = ?1 WHERE id = ?2",
+            params![updated, conversation_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Hard delete of one row plus its search artefacts. Internal only: `purge`
@@ -1257,6 +1401,39 @@ mod tests {
         assert_eq!(one_term.len(), 2);
         assert!(store.search_text(base, "不存在", 5).unwrap().is_empty());
         assert!(store.search_text(base, "   ", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn annotate_message_merges_display_fields_without_overwriting_turns() {
+        let dir = std::env::temp_dir().join(format!("besides-annotate-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = super::Store::open(&dir.join("annotate.sqlite")).unwrap();
+        let first = r#"[{"id":"u1","role":"user","parts":[{"type":"text","text":"hi"}]},{"id":"a1","role":"assistant","parts":[{"type":"text","text":"answer"}]}]"#;
+        store.save_conversation("c1", "title", first, true).unwrap();
+        let annotations = serde_json::json!({
+            "whispers": [{"text": "低语", "evidence": [{"kind": "user", "id": "u1"}]}],
+            "memoryRefs": [{"memoryId": "m1", "content": "事实", "version": 2, "date": "2026-12-23"}],
+            "sources": [{"kind": "verified"}]
+        });
+        assert!(store.annotate_message("c1", "a1", &annotations).unwrap());
+        assert!(!store
+            .annotate_message("c1", "missing", &annotations)
+            .unwrap());
+        let saved: serde_json::Value =
+            serde_json::from_str(&store.conversation_json("c1", true).unwrap().unwrap()).unwrap();
+        assert_eq!(saved[1]["whispers"][0]["text"], "低语");
+        assert_eq!(saved[1]["memoryRefs"][0]["memoryId"], "m1");
+        assert_eq!(saved[1]["sources"][0]["kind"], "verified");
+
+        // A newer turn saved from a stale client snapshot (no annotations on a1)
+        // must not drop the annotations that were persisted in between.
+        let next = r#"[{"id":"u1","role":"user","parts":[{"type":"text","text":"hi"}]},{"id":"a1","role":"assistant","parts":[{"type":"text","text":"answer"}]},{"id":"u2","role":"user","parts":[{"type":"text","text":"again"}]}]"#;
+        store.save_conversation("c1", "title", next, true).unwrap();
+        let merged: serde_json::Value =
+            serde_json::from_str(&store.conversation_json("c1", true).unwrap().unwrap()).unwrap();
+        assert_eq!(merged.as_array().unwrap().len(), 3);
+        assert_eq!(merged[1]["whispers"][0]["text"], "低语");
+        assert_eq!(merged[2]["role"], "user");
     }
 
     #[test]

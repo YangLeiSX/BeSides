@@ -152,9 +152,16 @@ import { normalizeUserTurns } from './core/messages'
 import {
   approximateCity,
   buildLocationPrompt,
+  formatDay,
   labelUserMessages,
   systemTimeZone,
 } from './core/time-context'
+import {
+  buildAnnotationInput,
+  generateAnnotations,
+  type AnnotationMemoryInput,
+  type MessageAnnotations,
+} from './core/heartspeech-annotations'
 import {
   cancelRunLifecycle,
   createRunLifecycle,
@@ -1198,6 +1205,41 @@ export default function App() {
     tools,
   ])
 
+  /** Persist display-only heartspeech annotations for a finished reply. */
+  const applyMessageAnnotations = async (
+    targetId: string,
+    messageId: string,
+    annotations: MessageAnnotations,
+  ) => {
+    if (
+      annotations.whispers.length === 0 &&
+      annotations.memoryRefs.length === 0 &&
+      annotations.sources.length === 0
+    ) {
+      return
+    }
+    try {
+      const saved = await api.annotateMessage(targetId, messageId, annotations)
+      if (!saved) return
+      if (activeIdRef.current === targetId) {
+        setMessages((prev) =>
+          prev.map((message) =>
+            message.id === messageId
+              ? {
+                  ...message,
+                  whispers: annotations.whispers,
+                  memoryRefs: annotations.memoryRefs,
+                  sources: annotations.sources,
+                }
+              : message,
+          ),
+        )
+      }
+    } catch {
+      // Evidence annotations are optional and never surface as a chat error.
+    }
+  }
+
   const runChat = async (
     base: Message[],
     targetId: string,
@@ -1350,6 +1392,7 @@ export default function App() {
     // returns active items only plus an explicit conflicts list that the model
     // must treat as unresolved.
     let memoryXml = ''
+    let annotationMemories: AnnotationMemoryInput[] = []
     if (settings.enableMemory) {
       try {
         const view = await api.memoryLedgerRecall({
@@ -1358,8 +1401,27 @@ export default function App() {
           limit: 30,
         })
         memoryXml = buildLedgerRecallXml(view)
+        annotationMemories = view.items.slice(0, 8).map((item) => ({
+          memoryId: item.memory_id,
+          content: item.content,
+          version: item.version,
+          date: item.updated_at ? formatDay(Date.parse(item.updated_at)) : undefined,
+          validFrom: item.valid_from,
+          validTo: item.valid_to,
+        }))
       } catch {
         memoryXml = buildLedgerMemoriesXml(memories)
+        annotationMemories = memories
+          .filter((entry) => entry.status === 'active')
+          .slice(0, 8)
+          .map((entry) => ({
+            memoryId: entry.memory_id,
+            content: entry.content,
+            version: entry.version,
+            date: entry.updated_at ? formatDay(Date.parse(entry.updated_at)) : undefined,
+            validFrom: entry.valid_from,
+            validTo: entry.valid_to,
+          }))
       }
     }
     const memoryRules = settings.enableMemory ? buildMemoryRules(settings.enableMemoryTools) : ''
@@ -1879,6 +1941,26 @@ export default function App() {
           }
           if (bgModel) {
             void maybeGenerateTitle(convo, targetId, bgProvider, bgModel)
+            const assistant = [...convo]
+              .reverse()
+              .find((m) => m.role === 'assistant' && messageText(m).trim().length > 0)
+            const alreadyAnnotated = Boolean(
+              assistant?.whispers?.length || assistant?.memoryRefs?.length || assistant?.sources?.length,
+            )
+            if (assistant && !alreadyAnnotated) {
+              const annotationInput = buildAnnotationInput(
+                convo,
+                assistant.id,
+                annotationMemories,
+              )
+              if (annotationInput) {
+                void generateAnnotations(annotationInput, bgProvider, bgModel)
+                  .then((annotations) =>
+                    applyMessageAnnotations(targetId, assistant.id, annotations),
+                  )
+                  .catch(() => undefined)
+              }
+            }
           }
         }
       } finally {

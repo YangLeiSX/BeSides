@@ -1,4 +1,11 @@
 import { invoke } from '@tauri-apps/api/core'
+import type { MemoryInterjection, SourceBadge, WhisperItem } from './types'
+
+export interface MessageAnnotationsPayload {
+  whispers?: WhisperItem[]
+  memoryRefs?: MemoryInterjection[]
+  sources?: SourceBadge[]
+}
 
 export interface McpServerConfig {
   id: string
@@ -319,6 +326,32 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       writeDb(db)
       return undefined as T
     }
+    case 'annotate_message': {
+      const convId = String(args.conversationId)
+      const messageId = String(args.messageId)
+      const conv = db.conversations.find((c) => c.id === convId)
+      if (!conv || conv.deletedAt) return false as T
+      const raw = db.conversationJson[convId]
+      if (!raw) return false as T
+      try {
+        const messages = JSON.parse(raw) as Array<Record<string, unknown>>
+        const message = messages.find((m) => m.id === messageId)
+        if (!message) return false as T
+        const annotations = (args.annotations ?? {}) as Record<string, unknown>
+        for (const key of ['whispers', 'memoryRefs', 'sources'] as const) {
+          const value = annotations[key]
+          if (Array.isArray(value)) {
+            if (value.length > 0) message[key] = value
+            else delete message[key]
+          }
+        }
+        db.conversationJson[convId] = JSON.stringify(messages)
+        writeDb(db)
+        return true as T
+      } catch {
+        return false as T
+      }
+    }
     case 'conversations_set_state': {
       const ids = (args.ids as string[]).map(String)
       const now = Date.now()
@@ -523,6 +556,12 @@ export const api = {
   setLastActiveConversation: (id: string | null) =>
     call<void>('set_last_active_conversation', { id }),
   renameConversation: (id: string, title: string) => call<void>('rename_conversation', { id, title }),
+  annotateMessage: (
+    conversationId: string,
+    messageId: string,
+    annotations: MessageAnnotationsPayload,
+  ) =>
+    call<boolean>('annotate_message', { conversationId, messageId, annotations }),
   setConversationState: (ids: string[], action: 'archive' | 'unarchive' | 'trash' | 'restore') =>
     call<number>('conversations_set_state', { ids, action }),
   purgeConversations: (ids: string[]) => call<number>('conversations_purge', { ids }),

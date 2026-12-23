@@ -149,3 +149,12 @@
 - 记忆：`<item>` 增加 `date`（由 `updatedAt`/`createdAt` 推导，兼容旧数据的秒级时间戳）；规则要求时间敏感内容以当前时间为准。记忆仍留在系统提示中，只有记忆实际变化时才让缓存失效。
 - 所在地：不依赖操作系统精确定位，只把系统 IANA 时区映射到粗略城市（如 `Asia/Shanghai → 上海`）；设置项 `autoLocation` 默认关闭，开启后以静态系统行发送给所有供应商，表里没有的时区不输出。这样普通聊天场景够用，也避免把精确位置发给模型。
 - 取舍：没有做 API 级缓存命中实测（Qwen / 豆包 / Strata 等）；DeepSeek 的 `latest_reminder` 格式未采用。
+
+## D21 — 心声流的低语、记忆插话与来源徽标从哪来？
+
+- 问：reasoning 不是低语；预览里的低语/记忆插话/来源徽标如果只是假数据，怎么在真实对话里成立？
+- 决定：新增后台**证据注释任务**（`src/core/heartspeech-annotations.ts`）。每一轮成功回复后，用 utility model（`reasoning: 'off'`，label `heartspeech`，512 tokens）读取证据包：本轮用户原话、可见回复、工具调用/结果、本轮召回的记忆快照（不传 reasoning）。模型只输出结构化 JSON：低语（每条必须带 user/tool/memory 证据 id）、记忆引用 id、来源徽标类型；输出逐条校验，无证据/填充句/未知 id 全部丢弃，记忆文本只从快照解析，不采用模型生成的记忆内容。
+- 存储：结果写入该助手消息的 display-only `whispers` / `memoryRefs` / `sources` 字段（`annotate_message` Tauri 命令，不更新标题/时间戳/搜索索引，不进 provider 请求、标题、记忆抽取或历史搜索）。`save_conversation` 合并旧行已有的这些字段，避免下一轮由旧前端快照保存时把刚完成的注释覆盖掉。
+- 语义：低语是可选证据注释层，与模型自己生成的 reasoning 保持分离；记忆插话按 ledger id/version/日期渲染，过期/失效条目显示已失效而不是现行事实；来源徽标以文字+下划线/斜体双编码，不靠颜色单独传义。
+- 理由：注入 reasoning 会把模型内部草稿伪装成可追溯证据，且内容无法校验；独立 utility 任务可以稳定约束引用范围、失败静默降级、不拖慢主回复，也不会把注释混进上下文缓存。
+- 验收：`parseMessageAnnotations` 丢弃无引用、填充、伪造来源；`buildAnnotationInput` 只收集本轮证据；`annotate_message` 与 `save_conversation` 的合并测试保护并发保存；`ui:check` 以 fixture 验证低语/记忆/来源渲染与回退。
