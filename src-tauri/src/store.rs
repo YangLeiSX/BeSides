@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -89,6 +89,18 @@ pub struct SearchHit {
 pub struct Store {
     conn: Mutex<Connection>,
 }
+
+/// One row from the pre-ledger `memories` table, read once on upgrade.
+#[derive(Debug, Clone)]
+pub struct LegacyMemory {
+    pub content: String,
+    pub status: String,
+    pub source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+const LEGACY_MEMORY_MIGRATED_KEY: &str = "legacy_memories_migrated";
 
 /// Ordered schema migrations keyed on `PRAGMA user_version`.
 ///
@@ -220,14 +232,6 @@ impl Store {
             .as_secs() as i64
     }
 
-    /// Millisecond clock for memory versions; conversation timestamps stay in seconds.
-    fn now_ms() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64
-    }
-
     pub fn list_conversations(&self, view: &str) -> Result<Vec<Conversation>> {
         let (filter, order) = match view {
             "archived" => (
@@ -329,6 +333,56 @@ impl Store {
             )
             .optional()?;
         Ok(latest)
+    }
+
+    /// Read the legacy `memories` table left over from the store-backed memory
+    /// implementation. Used once to import rows into the ledger.
+    pub fn legacy_memories(&self) -> Result<Vec<LegacyMemory>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT content, status, source, created_at, COALESCE(updated_at, created_at)
+             FROM memories ORDER BY COALESCE(updated_at, created_at) ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LegacyMemory {
+                content: row.get(0)?,
+                status: row.get(1)?,
+                source: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Drop the imported legacy rows once the ledger owns them, so permanent
+    /// memory purge/forget is not undone by a stale copy in `besides.sqlite`.
+    pub fn clear_legacy_memories(&self) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM memories", [])?;
+        Ok(())
+    }
+
+    pub fn legacy_memories_migrated(&self) -> Result<bool> {
+        let conn = self.conn()?;
+        let flag: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?1",
+                params![LEGACY_MEMORY_MIGRATED_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(flag.is_some())
+    }
+
+    pub fn mark_legacy_memories_migrated(&self) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO app_state (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![LEGACY_MEMORY_MIGRATED_KEY],
+        )?;
+        Ok(())
     }
 
     /// `remember` is false for background turns: a save landing after the user
@@ -437,17 +491,14 @@ impl Store {
     }
 
     /// Trash is emptied automatically after `days`; 0 or less means "everything in trash".
-    pub fn purge_expired(&self, days: i64) -> Result<usize> {
+    pub fn expired_trash_ids(&self, days: i64) -> Result<Vec<String>> {
         let cutoff = Self::now() - days.max(0) * 86_400;
-        let ids: Vec<String> = {
-            let conn = self.conn()?;
-            let mut stmt = conn.prepare(
-                "SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
-            )?;
-            let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        self.purge(&ids)
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Keyword search over titles and message bodies. Trashed conversations are excluded.
@@ -1029,272 +1080,6 @@ impl Store {
         hits.truncate(top_k.max(0) as usize);
         Ok(hits)
     }
-
-    pub fn delete_memory(&self, id: &str) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
-        Ok(())
-    }
-
-    /// Single write path for memories. Each op is applied in one transaction and
-    /// returns `applied` / `duplicate` / `conflict` / `forbidden` / `missing` /
-    /// `invalid`, plus the current row when the caller needs to reconcile.
-    pub fn apply_memories(&self, ops: &[Value]) -> Result<Vec<Value>> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-        let mut out = Vec::with_capacity(ops.len());
-        for op in ops {
-            out.push(apply_memory_op(&tx, op)?);
-        }
-        tx.commit()?;
-        Ok(out)
-    }
-
-    pub fn list_memories(&self) -> Result<Vec<Value>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id,type,content,source,scope,assistant_id,status,related,created_at,
-                    COALESCE(updated_at,created_at)
-             FROM memories ORDER BY COALESCE(updated_at,created_at) DESC",
-        )?;
-        let rows = stmt.query_map([], memory_value)?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-}
-
-fn related_json(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::Array(items)) => Value::Array(items.clone()).to_string(),
-        Some(Value::String(s)) if !s.is_empty() => json!([s]).to_string(),
-        _ => "[]".to_string(),
-    }
-}
-
-fn memory_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let related_raw: Option<String> = row.get(7)?;
-    let related_ids = match related_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-        Some(Value::Array(items)) => Value::Array(items),
-        Some(Value::String(s)) if !s.is_empty() => json!([s]),
-        _ => json!([]),
-    };
-    Ok(json!({
-        "id": row.get::<_, String>(0)?,
-        "type": row.get::<_, String>(1)?,
-        "content": row.get::<_, String>(2)?,
-        "source": row.get::<_, String>(3)?,
-        "scope": row.get::<_, String>(4)?,
-        "assistantId": row.get::<_, Option<String>>(5)?,
-        "status": row.get::<_, String>(6)?,
-        "relatedIds": related_ids,
-        "createdAt": row.get::<_, i64>(8)?,
-        "updatedAt": row.get::<_, i64>(9)?,
-    }))
-}
-
-fn load_memory(tx: &Connection, id: &str) -> Result<Option<Value>> {
-    let mut stmt = tx.prepare(
-        "SELECT id,type,content,source,scope,assistant_id,status,related,created_at,
-                COALESCE(updated_at,created_at)
-         FROM memories WHERE id = ?1",
-    )?;
-    let mut rows = stmt.query(params![id])?;
-    Ok(rows.next()?.map(memory_value).transpose()?)
-}
-
-/// Equality is punctuation- and whitespace-insensitive so "用户叫 Alice。" and
-/// "用户叫Alice" collapse into one memory.
-fn normalize_memory_text(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch.is_whitespace() || "，。、；：！？,.;:!?（）()【】[]「」\"'“”‘’".contains(ch)
-        {
-            continue;
-        }
-        out.extend(ch.to_lowercase());
-    }
-    out
-}
-
-fn find_active_by_content(tx: &Connection, content: &str) -> Result<Option<Value>> {
-    let target = normalize_memory_text(content);
-    if target.is_empty() {
-        return Ok(None);
-    }
-    let mut stmt = tx.prepare(
-        "SELECT id,type,content,source,scope,assistant_id,status,related,created_at,
-                COALESCE(updated_at,created_at)
-         FROM memories WHERE status = 'active'",
-    )?;
-    let rows = stmt.query_map([], memory_value)?;
-    for row in rows {
-        let entry = row?;
-        let candidate = entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        if normalize_memory_text(candidate) == target {
-            return Ok(Some(entry));
-        }
-    }
-    Ok(None)
-}
-
-/// The background pipeline may only rewrite its own extracted rows. The agent
-/// (`tool`) and the user (`manual`) can correct anything, but still need a
-/// matching version when they supply one.
-fn can_write_memory(source: &str, existing: &str) -> bool {
-    source != "extracted" || existing == "extracted"
-}
-
-fn memory_op_result(action: &str, status: &str, id: Option<&str>, entry: Option<Value>) -> Value {
-    json!({
-        "action": action,
-        "status": status,
-        "id": id,
-        "entry": entry,
-    })
-}
-
-fn apply_memory_op(tx: &Connection, op: &Value) -> Result<Value> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-
-    let action = op.get("action").and_then(|v| v.as_str()).unwrap_or("");
-    let source = op.get("source").and_then(|v| v.as_str()).unwrap_or("tool");
-    let requested_id = op
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let expected = op.get("expectedUpdatedAt").and_then(|v| v.as_i64());
-    let now = Store::now_ms();
-
-    match action {
-        "add" => {
-            let content = op
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if content.is_empty() {
-                return Ok(memory_op_result(action, "invalid", None, None));
-            }
-            if let Some(existing) = find_active_by_content(tx, &content)? {
-                let id = existing
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                return Ok(memory_op_result(
-                    action,
-                    "duplicate",
-                    Some(&id),
-                    Some(existing),
-                ));
-            }
-            let id = if requested_id.is_empty() {
-                format!("mem_{}_{}", now, SEQ.fetch_add(1, Ordering::Relaxed))
-            } else {
-                requested_id
-            };
-            let kind = op
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("identity");
-            let scope = op.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
-            let status = op
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("active");
-            let related = related_json(op.get("relatedIds"));
-            tx.execute(
-                "INSERT INTO memories (id,type,content,source,scope,assistant_id,status,related,created_at,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,NULL,?6,?7,?8,?8)",
-                params![id.as_str(), kind, content, source, scope, status, related, now],
-            )?;
-            let entry = load_memory(tx, &id)?;
-            Ok(memory_op_result(action, "applied", Some(&id), entry))
-        }
-        "update" | "archive" | "restore" => {
-            if requested_id.is_empty() {
-                return Ok(memory_op_result(action, "invalid", None, None));
-            }
-            let Some(current) = load_memory(tx, &requested_id)? else {
-                return Ok(memory_op_result(
-                    action,
-                    "missing",
-                    Some(&requested_id),
-                    None,
-                ));
-            };
-            let actual = current
-                .get("updatedAt")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            if let Some(expected) = expected {
-                if expected != actual {
-                    return Ok(memory_op_result(
-                        action,
-                        "conflict",
-                        Some(&requested_id),
-                        Some(current),
-                    ));
-                }
-            }
-            let existing_source = current.get("source").and_then(|v| v.as_str()).unwrap_or("");
-            if !can_write_memory(source, existing_source) {
-                return Ok(memory_op_result(
-                    action,
-                    "forbidden",
-                    Some(&requested_id),
-                    Some(current),
-                ));
-            }
-            if action == "update" {
-                let content = op
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let content = if content.is_empty() {
-                    current
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    content.to_string()
-                };
-                let kind = op.get("type").and_then(|v| v.as_str()).unwrap_or_else(|| {
-                    current
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("identity")
-                });
-                tx.execute(
-                    "UPDATE memories SET content=?1,type=?2,source=?3,updated_at=?4 WHERE id=?5",
-                    params![content, kind, source, now, requested_id.as_str()],
-                )?;
-            } else {
-                let status = if action == "archive" {
-                    "archived"
-                } else {
-                    "active"
-                };
-                tx.execute(
-                    "UPDATE memories SET status=?1,updated_at=?2 WHERE id=?3",
-                    params![status, now, requested_id.as_str()],
-                )?;
-            }
-            let entry = load_memory(tx, &requested_id)?;
-            Ok(memory_op_result(
-                action,
-                "applied",
-                Some(&requested_id),
-                entry,
-            ))
-        }
-        _ => Ok(memory_op_result(action, "invalid", None, None)),
-    }
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -1564,103 +1349,6 @@ mod tests {
             store.list_conversations("active").unwrap()[0].title,
             "新标题"
         );
-
-        let added = store
-            .apply_memories(&[serde_json::json!({
-                "action": "add", "id": "m1", "type": "identity", "content": "x",
-                "source": "extracted", "scope": "global", "relatedIds": ["m0"]
-            })])
-            .unwrap();
-        assert_eq!(added[0]["status"], "applied");
-        let memories = store.list_memories().unwrap();
-        assert_eq!(memories[0]["relatedIds"], serde_json::json!(["m0"]));
-    }
-
-    #[test]
-    fn memory_apply_dedupes_and_guards_versions() {
-        let dir = std::env::temp_dir().join(format!("besides-memory-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("memory.sqlite");
-        let _ = std::fs::remove_file(&path);
-        let store = super::Store::open(&path).unwrap();
-
-        let added = store
-            .apply_memories(&[serde_json::json!({
-                "action": "add", "content": "用户叫 Alice。", "type": "identity",
-                "source": "manual", "scope": "global"
-            })])
-            .unwrap();
-        assert_eq!(added[0]["status"], "applied");
-        let id = added[0]["id"].as_str().unwrap().to_string();
-        let version = added[0]["entry"]["updatedAt"].as_i64().unwrap();
-
-        // Same fact, different punctuation, written by the background pipeline.
-        let duplicate = store
-            .apply_memories(&[serde_json::json!({
-                "action": "add", "content": "用户叫Alice", "type": "identity", "source": "extracted"
-            })])
-            .unwrap();
-        assert_eq!(duplicate[0]["status"], "duplicate");
-        assert_eq!(duplicate[0]["id"], id);
-        assert_eq!(store.list_memories().unwrap().len(), 1);
-
-        // Stale version must not clobber the row.
-        let conflict = store
-            .apply_memories(&[serde_json::json!({
-                "action": "update", "id": id, "content": "用户叫 Bob",
-                "source": "tool", "expectedUpdatedAt": version - 1
-            })])
-            .unwrap();
-        assert_eq!(conflict[0]["status"], "conflict");
-        assert_eq!(conflict[0]["entry"]["content"], "用户叫 Alice。");
-
-        // The pipeline cannot rewrite a manual row, even with the right version.
-        let forbidden = store
-            .apply_memories(&[serde_json::json!({
-                "action": "archive", "id": id, "source": "extracted", "expectedUpdatedAt": version
-            })])
-            .unwrap();
-        assert_eq!(forbidden[0]["status"], "forbidden");
-
-        // The agent can, with the current version; the write bumps the version.
-        let updated = store
-            .apply_memories(&[serde_json::json!({
-                "action": "update", "id": id, "content": "用户叫 Bob",
-                "type": "identity", "source": "tool", "expectedUpdatedAt": version
-            })])
-            .unwrap();
-        assert_eq!(updated[0]["status"], "applied");
-        assert_eq!(updated[0]["entry"]["content"], "用户叫 Bob");
-        assert!(updated[0]["entry"]["updatedAt"].as_i64().unwrap() >= version);
-        assert_eq!(updated[0]["entry"]["source"], "tool");
-
-        let archived = store
-            .apply_memories(&[serde_json::json!({
-                "action": "archive", "id": id, "source": "tool"
-            })])
-            .unwrap();
-        assert_eq!(archived[0]["status"], "applied");
-        assert_eq!(archived[0]["entry"]["status"], "archived");
-        assert!(store
-            .list_memories()
-            .unwrap()
-            .iter()
-            .all(|m| m["updatedAt"].as_i64().unwrap_or(0) > 0));
-
-        let restored = store
-            .apply_memories(&[serde_json::json!({
-                "action": "restore", "id": id, "source": "manual"
-            })])
-            .unwrap();
-        assert_eq!(restored[0]["status"], "applied");
-        assert_eq!(restored[0]["entry"]["status"], "active");
-
-        let missing = store
-            .apply_memories(&[serde_json::json!({
-                "action": "archive", "id": "nope", "source": "tool"
-            })])
-            .unwrap();
-        assert_eq!(missing[0]["status"], "missing");
     }
 
     #[test]
@@ -1766,7 +1454,11 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(store.purge_expired(super::TRASH_RETENTION_DAYS).unwrap(), 1);
+        let expired = store
+            .expired_trash_ids(super::TRASH_RETENTION_DAYS)
+            .unwrap();
+        assert_eq!(expired, vec!["c1".to_string()]);
+        assert_eq!(store.purge(&expired).unwrap(), 1);
         assert!(store.conversation_json("c1", true).unwrap().is_none());
         assert!(store.list_conversations("trash").unwrap().is_empty());
 

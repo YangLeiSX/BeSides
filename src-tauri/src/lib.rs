@@ -1,8 +1,10 @@
 mod mcp;
+mod memory;
 mod mineru;
 mod store;
 
 use mcp::{McpState, ServerConfig};
+use memory::MemoryState;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -106,12 +108,18 @@ async fn save_conversation(
     json: String,
     remember: bool,
     store: State<'_, Arc<Store>>,
+    memory: State<'_, Arc<MemoryState>>,
 ) -> Result<(), String> {
     let store = store.inner().clone();
+    let memory = memory.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         store
             .save_conversation(&id, &title, &json, remember)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        // Best-effort evidence snapshot: the ledger ignores duplicate/edited
+        // messages and never blocks saving the conversation itself.
+        memory.ingest_conversation(&id, &json);
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -152,27 +160,53 @@ fn conversations_set_state(
     store.set_state(&ids, &action).map_err(|e| e.to_string())
 }
 
+/// Permanently delete conversations from both the app store and the memory
+/// ledger's evidence layer. Ledger evidence is removed first so a failure can
+/// be retried while the rows still exist; a broken/unavailable ledger must not
+/// block emptying the trash (it reports `unavailable` instead of touching data).
+fn purge_conversations_with_memory(
+    store: &Store,
+    memory: &MemoryState,
+    ids: &[String],
+) -> Result<usize, String> {
+    for id in ids {
+        if memory.is_available() {
+            memory.purge_conversation(id)?;
+        } else {
+            eprintln!("[memory-ledger] ledger unavailable; skipped evidence purge for {id}");
+        }
+    }
+    store.purge(ids).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn conversations_purge(
     ids: Vec<String>,
     store: State<'_, Arc<Store>>,
+    memory: State<'_, Arc<MemoryState>>,
 ) -> Result<usize, String> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || store.purge(&ids).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())?
+    let memory = memory.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        purge_conversations_with_memory(&store, &memory, &ids)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn conversations_purge_expired(
     days: Option<i64>,
     store: State<'_, Arc<Store>>,
+    memory: State<'_, Arc<MemoryState>>,
 ) -> Result<usize, String> {
     let store = store.inner().clone();
+    let memory = memory.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        store
-            .purge_expired(days.unwrap_or(store::TRASH_RETENTION_DAYS))
-            .map_err(|e| e.to_string())
+        let ids = store
+            .expired_trash_ids(days.unwrap_or(store::TRASH_RETENTION_DAYS))
+            .map_err(|e| e.to_string())?;
+        purge_conversations_with_memory(&store, &memory, &ids)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -570,21 +604,6 @@ async fn mineru_convert(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn memory_list(store: State<'_, Arc<Store>>) -> Result<Vec<Value>, String> {
-    store.list_memories().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn memory_apply(ops: Vec<Value>, store: State<'_, Arc<Store>>) -> Result<Vec<Value>, String> {
-    store.apply_memories(&ops).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn memory_delete(id: String, store: State<'_, Arc<Store>>) -> Result<(), String> {
-    store.delete_memory(&id).map_err(|e| e.to_string())
-}
-
 /// Credential-store service name; one entry per stored API key.
 #[cfg(any(windows, target_os = "macos"))]
 const SECRET_SERVICE: &str = "com.local.besides";
@@ -677,8 +696,35 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let store = Store::open(&dir.join("besides.sqlite"))?;
-            // Deleted conversations are only restorable for a limited window.
-            let _ = store.purge_expired(store::TRASH_RETENTION_DAYS);
+            let memory = MemoryState::open(&dir.join("memory-ledger.db"));
+            // Import pre-ledger memories once, then remember that the import ran
+            // so later deletions/forgets are never resurrected on restart. Only
+            // mark completion when every row migrated (unavailable ledger / row
+            // failures leave the flag clear so the next start retries).
+            if memory.is_available() && !store.legacy_memories_migrated()? {
+                let legacy = store.legacy_memories()?;
+                let outcome = memory.migrate_legacy_memories(&legacy);
+                if !legacy.is_empty() {
+                    eprintln!(
+                        "[memory-ledger] migrated {}/{} legacy memories ({} failed)",
+                        outcome.migrated,
+                        legacy.len(),
+                        outcome.failed
+                    );
+                }
+                if outcome.failed == 0 {
+                    // The ledger now owns these rows; remove the legacy copy so
+                    // forget/purge cannot leave readable text in besides.sqlite.
+                    store.clear_legacy_memories()?;
+                    store.mark_legacy_memories_migrated()?;
+                }
+            }
+            // Deleted conversations are only restorable for a limited window;
+            // expired trash must also drop its ledger evidence.
+            let expired = store.expired_trash_ids(store::TRASH_RETENTION_DAYS)?;
+            if let Err(err) = purge_conversations_with_memory(&store, &memory, &expired) {
+                eprintln!("[memory-ledger] purge expired conversations failed: {err}");
+            }
             let mut servers = HashMap::new();
             for raw in store.all_server_configs()? {
                 if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
@@ -690,6 +736,7 @@ pub fn run() {
                 ..Default::default()
             }));
             app.manage(Arc::new(store));
+            app.manage(Arc::new(memory));
             // Windows caches the exe icon by path; set the window icon explicitly
             // so the taskbar picks up a regenerated brand mark on launch.
             #[cfg(windows)]
@@ -736,9 +783,15 @@ pub fn run() {
             copy_upload_file,
             read_text_file,
             mineru_convert,
-            memory_list,
-            memory_apply,
-            memory_delete,
+            memory::memory_ledger_list,
+            memory::memory_ledger_detail,
+            memory::memory_ledger_recall,
+            memory::memory_ledger_propose,
+            memory::memory_ledger_feedback,
+            memory::memory_ledger_archive,
+            memory::memory_ledger_restore,
+            memory::memory_ledger_purge,
+            memory::memory_ledger_ingest_turn,
             secret_put,
             secret_get,
             secret_delete

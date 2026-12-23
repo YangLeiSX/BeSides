@@ -1,0 +1,835 @@
+//! Embedded personal-agent memory ledger.
+//!
+//! BeSides owns the conversation UI and model calls; the ledger crate owns the
+//! evidence graph, memory lifecycle, versions, conflicts and recall. The ledger
+//! lives in its own SQLite file (`memory-ledger.db`) so its `conversations` /
+//! `memories` tables never collide with the legacy BeSides app schema.
+
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use memory_ledger::{
+    Actor, CandidateInput, ContextView, FeedbackInput, FeedbackResult, IngestResult,
+    IngestTurnInput, Ledger, LedgerError, LegacyMemoryInput, ListMemoriesQuery, MemoryDetail,
+    MemoryStatus, MemorySummary, MessageInput, ProposeOutcome, RecallQuery,
+};
+use serde_json::Value;
+
+use crate::store::LegacyMemory;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyMigrationOutcome {
+    pub migrated: usize,
+    pub failed: usize,
+}
+
+pub struct MemoryState {
+    ledger: Mutex<Option<Ledger>>,
+    open_error: Option<String>,
+}
+
+impl MemoryState {
+    /// Best-effort open: a broken ledger must not prevent BeSides from starting
+    /// and handling conversations. Commands report `unavailable` instead.
+    pub fn open(path: &std::path::Path) -> Self {
+        match Ledger::open(path) {
+            Ok(ledger) => Self {
+                ledger: Mutex::new(Some(ledger)),
+                open_error: None,
+            },
+            Err(err) => {
+                let message = err.to_string();
+                eprintln!(
+                    "[memory-ledger] failed to open {}: {message}",
+                    path.display()
+                );
+                Self {
+                    ledger: Mutex::new(None),
+                    open_error: Some(message),
+                }
+            }
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.ledger
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<Ledger>>, String> {
+        self.ledger
+            .lock()
+            .map_err(|_| "memory ledger lock poisoned".to_string())
+    }
+
+    fn unavailable(&self) -> String {
+        match &self.open_error {
+            Some(err) => format!("memory ledger unavailable: {err}"),
+            None => "memory ledger unavailable".to_string(),
+        }
+    }
+
+    /// Best-effort incremental ingestion of the conversation JSON that BeSides
+    /// already persists. Message ids are stable; changed/duplicate messages are
+    /// ignored by the ledger's immutable-evidence rules.
+    pub fn ingest_conversation(&self, conversation_id: &str, json_text: &str) -> usize {
+        let Ok(mut guard) = self.lock() else {
+            return 0;
+        };
+        let Some(ledger) = guard.as_mut() else {
+            return 0;
+        };
+        ingest_conversation_json(ledger, conversation_id, json_text)
+    }
+
+    pub fn migrate_legacy_memories(&self, rows: &[LegacyMemory]) -> LegacyMigrationOutcome {
+        let Ok(mut guard) = self.lock() else {
+            return LegacyMigrationOutcome {
+                migrated: 0,
+                failed: rows.len(),
+            };
+        };
+        let Some(ledger) = guard.as_mut() else {
+            return LegacyMigrationOutcome {
+                migrated: 0,
+                failed: rows.len(),
+            };
+        };
+        migrate_legacy_memories(ledger, rows)
+    }
+
+    /// Remove ledger evidence for a permanently purged conversation. Memories
+    /// stay, but links to the deleted messages are dropped.
+    pub fn purge_conversation(&self, conversation_id: &str) -> Result<usize, String> {
+        let mut guard = self.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| self.unavailable())?;
+        ledger
+            .purge_conversation(conversation_id)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Validate memory content at the shared host boundary so UI, model tools and
+/// the background pipeline cannot persist unsafe text even if a caller skips
+/// its own checks. Structural checks only; semantic filters live in callers.
+pub fn validate_memory_content(content: &str) -> Result<(), String> {
+    let text = content.trim();
+    let len = text.chars().count();
+    if !(2..=1000).contains(&len) {
+        return Err("记忆内容长度需在 2–1000 字符之间".to_string());
+    }
+    for ch in text.chars() {
+        let code = ch as u32;
+        let bad_control = (code < 0x20 && ch != '\n' && ch != '\t' && ch != '\r')
+            || code == 0x7f
+            || (0x200b..=0x200f).contains(&code)
+            || (0x202a..=0x202e).contains(&code)
+            || code == 0x2060
+            || code == 0xfeff;
+        if bad_control || matches!(ch, '<' | '>' | '`') {
+            return Err("记忆内容包含不安全字符".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// One-time import of pre-ledger memories. Status, provenance (`source`),
+/// confidence and last-update time are preserved where the ledger has an
+/// equivalent state; duplicates are skipped (and their archived/forgotten
+/// transition finished) so re-running after a partial import is safe.
+pub fn migrate_legacy_memories(
+    ledger: &mut Ledger,
+    rows: &[LegacyMemory],
+) -> LegacyMigrationOutcome {
+    let mut outcome = LegacyMigrationOutcome::default();
+    for row in rows {
+        let content = row.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        if let Err(err) = validate_memory_content(content) {
+            outcome.failed += 1;
+            eprintln!("[memory-ledger] skip legacy memory with invalid content: {err}");
+            continue;
+        }
+        let status = match row.status.as_str() {
+            "" | "active" => MemoryStatus::Active,
+            "archived" => MemoryStatus::Archived,
+            "forgotten" => MemoryStatus::Forgotten,
+            other => {
+                outcome.failed += 1;
+                eprintln!("[memory-ledger] skip legacy memory with unknown status {other:?}");
+                continue;
+            }
+        };
+        let (actor, user_explicit, confidence) = legacy_source_provenance(&row.source);
+        let created_at = legacy_timestamp(row.created_at);
+        let updated_at = legacy_timestamp(row.updated_at).max(created_at);
+        match ledger.import_legacy_memory(LegacyMemoryInput {
+            content: content.to_string(),
+            status,
+            actor,
+            user_explicit,
+            confidence,
+            created_at,
+            updated_at,
+        }) {
+            Ok(_) => outcome.migrated += 1,
+            Err(LedgerError::Duplicate(existing_id)) => {
+                match ensure_legacy_status(ledger, &existing_id, status) {
+                    Ok(true) => outcome.migrated += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        outcome.failed += 1;
+                        eprintln!(
+                            "[memory-ledger] legacy memory {existing_id} could not reach status {}: {err}",
+                            status.as_str()
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                outcome.failed += 1;
+                eprintln!(
+                    "[memory-ledger] failed to import legacy memory ({} chars): {err}",
+                    content.chars().count()
+                );
+            }
+        }
+    }
+    outcome
+}
+
+/// Legacy `source` maps onto the ledger's provenance ranks.
+fn legacy_source_provenance(source: &str) -> (Actor, bool, f64) {
+    match source {
+        "manual" => (Actor::User, true, 1.0),
+        "tool" => (Actor::AgentTool, false, 0.9),
+        _ => (Actor::Extracted, false, 0.6),
+    }
+}
+
+/// Legacy memory times may be Unix seconds or JavaScript milliseconds.
+fn legacy_timestamp(value: i64) -> DateTime<Utc> {
+    if value <= 0 {
+        return Utc::now();
+    }
+    let millis = if value < 100_000_000_000 {
+        value.saturating_mul(1000)
+    } else {
+        value
+    };
+    DateTime::<Utc>::from_timestamp_millis(millis).unwrap_or_else(Utc::now)
+}
+
+/// A duplicate row from a previous partial import may have been left in the
+/// wrong lifecycle state; finish the archived/forgotten transition if needed.
+fn ensure_legacy_status(
+    ledger: &mut Ledger,
+    memory_id: &str,
+    status: MemoryStatus,
+) -> Result<bool, LedgerError> {
+    let current = ledger.memory_detail(memory_id)?.memory.status;
+    if current == status {
+        return Ok(false);
+    }
+    match status {
+        MemoryStatus::Archived => match current {
+            MemoryStatus::Active | MemoryStatus::Candidate | MemoryStatus::Uncertain => {
+                ledger.archive(memory_id, Some("legacy migration"))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
+        MemoryStatus::Forgotten => match current {
+            MemoryStatus::Active
+            | MemoryStatus::Candidate
+            | MemoryStatus::Uncertain
+            | MemoryStatus::Archived => {
+                ledger.forget(memory_id)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+fn message_text(parts: &[Value]) -> String {
+    let mut content = String::new();
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                content.push_str(text);
+            }
+        }
+    }
+    content
+}
+
+fn collect_parts(parts: &[Value], kind: &str) -> Option<Value> {
+    let items: Vec<Value> = parts
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some(kind))
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(Value::Array(items))
+    }
+}
+
+pub fn ingest_conversation_json(
+    ledger: &mut Ledger,
+    conversation_id: &str,
+    json_text: &str,
+) -> usize {
+    let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(json_text) else {
+        return 0;
+    };
+    let mut turn_id = "turn-start".to_string();
+    let mut inserted = 0usize;
+    for message in messages {
+        let Some(id) = message.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let role = match message.get("role").and_then(Value::as_str) {
+            Some("system") => "system",
+            Some("assistant") => "assistant",
+            Some("tool") => "tool",
+            _ => "user",
+        };
+        if role == "user" {
+            turn_id = format!("turn-{id}");
+        }
+        let parts = message
+            .get("parts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let created_at = message
+            .get("createdAt")
+            .and_then(Value::as_i64)
+            .and_then(DateTime::<Utc>::from_timestamp_millis);
+        let input = MessageInput {
+            message_id: id.to_string(),
+            role: role.to_string(),
+            content: message_text(&parts),
+            tool_calls: collect_parts(&parts, "tool_call"),
+            tool_results: collect_parts(&parts, "tool_result"),
+            created_at,
+        };
+        // One message per call: an edited/duplicate old message cannot roll
+        // back ingestion of the newer messages in the same turn.
+        match ledger.ingest_turn(IngestTurnInput {
+            conversation_id: conversation_id.to_string(),
+            turn_id: turn_id.clone(),
+            messages: vec![input],
+            started_at: None,
+        }) {
+            Ok(result) => inserted += result.inserted_messages,
+            Err(err) => {
+                eprintln!("[memory-ledger] skip conversation {conversation_id} message {id}: {err}")
+            }
+        }
+    }
+    inserted
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+fn command_actor(actor: Option<Actor>) -> Result<Actor, String> {
+    match actor.unwrap_or(Actor::User) {
+        Actor::User => Ok(Actor::User),
+        Actor::AgentTool => Ok(Actor::AgentTool),
+        other => Err(format!(
+            "invalid input: actor {} is not allowed",
+            other.as_str()
+        )),
+    }
+}
+
+fn feedback_target_id(input: &FeedbackInput) -> Option<&str> {
+    match input {
+        FeedbackInput::Remember {
+            candidate_id: Some(id),
+            ..
+        } => Some(id),
+        FeedbackInput::Correct {
+            target_memory_id, ..
+        }
+        | FeedbackInput::Expire { target_memory_id }
+        | FeedbackInput::Forget { target_memory_id } => Some(target_memory_id),
+        FeedbackInput::Once {
+            target_memory_id: Some(id),
+            ..
+        } => Some(id),
+        _ => None,
+    }
+}
+
+fn require_tool_version(
+    actor: Actor,
+    target_id: Option<&str>,
+    expected_version: Option<i64>,
+) -> Result<(), String> {
+    if actor == Actor::AgentTool && target_id.is_some() && expected_version.is_none() {
+        return Err(
+            "invalid input: agent tools must pass expected_version for existing memories".into(),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn memory_ledger_list(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    query: ListMemoriesQuery,
+) -> Result<Vec<MemorySummary>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = state.lock()?;
+        let ledger = guard.as_ref().ok_or_else(|| state.unavailable())?;
+        ledger.list_memories(query).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_detail(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    memory_id: String,
+) -> Result<MemoryDetail, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = state.lock()?;
+        let ledger = guard.as_ref().ok_or_else(|| state.unavailable())?;
+        ledger.memory_detail(&memory_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_recall(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    query: RecallQuery,
+) -> Result<ContextView, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = state.lock()?;
+        let ledger = guard.as_ref().ok_or_else(|| state.unavailable())?;
+        ledger.recall(query).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_propose(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    input: CandidateInput,
+) -> Result<ProposeOutcome, String> {
+    validate_memory_content(&input.content)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger.propose_memory(input).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_feedback(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    input: FeedbackInput,
+    actor: Option<Actor>,
+    expected_version: Option<i64>,
+) -> Result<FeedbackResult, String> {
+    match &input {
+        FeedbackInput::Remember {
+            content: Some(content),
+            ..
+        }
+        | FeedbackInput::Correct {
+            content: Some(content),
+            ..
+        }
+        | FeedbackInput::Once {
+            content: Some(content),
+            ..
+        } => validate_memory_content(content)?,
+        _ => {}
+    }
+    let actor = command_actor(actor)?;
+    require_tool_version(actor, feedback_target_id(&input), expected_version)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger
+            .submit_feedback_as(input, actor, expected_version)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_archive(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    memory_id: String,
+    reason: Option<String>,
+    actor: Option<Actor>,
+    expected_version: Option<i64>,
+) -> Result<FeedbackResult, String> {
+    let actor = command_actor(actor)?;
+    require_tool_version(actor, Some(&memory_id), expected_version)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger
+            .archive_as(&memory_id, reason.as_deref(), actor, expected_version)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_restore(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    memory_id: String,
+    actor: Option<Actor>,
+    expected_version: Option<i64>,
+) -> Result<FeedbackResult, String> {
+    let actor = command_actor(actor)?;
+    require_tool_version(actor, Some(&memory_id), expected_version)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger
+            .restore_as(&memory_id, actor, expected_version)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_purge(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    memory_id: String,
+    reason: Option<String>,
+) -> Result<Vec<String>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger
+            .purge(&memory_id, reason.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_ingest_turn(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    input: IngestTurnInput,
+) -> Result<IngestResult, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger.ingest_turn(input).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy(content: &str, status: &str, source: &str) -> LegacyMemory {
+        LegacyMemory {
+            content: content.into(),
+            status: status.into(),
+            source: source.into(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_500_000,
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_memories_preserving_status_provenance_and_skipping_duplicates() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let rows = vec![
+            legacy("用户偏好深色主题", "active", "manual"),
+            legacy("用户曾经住在柏林", "archived", "tool"),
+            legacy("用户不想被记住的秘密偏好", "forgotten", "extracted"),
+            legacy("用户偏好深色主题", "active", "manual"),
+        ];
+        assert_eq!(
+            migrate_legacy_memories(&mut ledger, &rows),
+            LegacyMigrationOutcome {
+                migrated: 3,
+                failed: 0
+            }
+        );
+        let all = ledger
+            .list_memories(ListMemoriesQuery {
+                limit: Some(200),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        let by_content = |content: &str| {
+            all.iter()
+                .find(|m| m.content == content)
+                .unwrap_or_else(|| panic!("missing migrated memory {content}"))
+        };
+        let manual = by_content("用户偏好深色主题");
+        assert_eq!(manual.status, MemoryStatus::Active);
+        assert!(manual.user_explicit);
+        assert_eq!(manual.established_actor, memory_ledger::Actor::User);
+        assert_eq!(manual.confidence, 1.0);
+        assert_eq!(manual.created_at.timestamp_millis(), 1_700_000_000_000);
+        assert_eq!(manual.updated_at.timestamp_millis(), 1_700_000_500_000);
+
+        let archived = by_content("用户曾经住在柏林");
+        assert_eq!(archived.status, MemoryStatus::Archived);
+        assert!(!archived.user_explicit);
+        assert_eq!(archived.established_actor, memory_ledger::Actor::AgentTool);
+
+        let forgotten = by_content("用户不想被记住的秘密偏好");
+        assert_eq!(forgotten.status, MemoryStatus::Forgotten);
+        assert!(!forgotten.user_explicit);
+        assert_eq!(forgotten.established_actor, memory_ledger::Actor::Extracted);
+
+        // Re-running the import skips every duplicate.
+        assert_eq!(
+            migrate_legacy_memories(&mut ledger, &rows),
+            LegacyMigrationOutcome {
+                migrated: 0,
+                failed: 0
+            }
+        );
+        assert_eq!(ledger.list_memories(Default::default()).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn legacy_import_counts_unimportable_rows_as_failures_so_the_source_is_retained() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let rows = vec![
+            legacy("用户喜欢<script>", "active", "manual"),
+            legacy("x", "active", "manual"),
+            legacy("未知状态记忆", "bogus", "manual"),
+            legacy("用户偏好浅色主题", "active", "manual"),
+        ];
+        assert_eq!(
+            migrate_legacy_memories(&mut ledger, &rows),
+            LegacyMigrationOutcome {
+                migrated: 1,
+                failed: 3
+            }
+        );
+        let all = ledger.list_memories(Default::default()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].content, "用户偏好浅色主题");
+    }
+
+    #[test]
+    fn agent_tool_feedback_keeps_agent_provenance_and_rejects_stale_versions() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let created = ledger
+            .submit_feedback_as(
+                FeedbackInput::Remember {
+                    content: Some("用户偏好简洁回答".into()),
+                    candidate_id: None,
+                    scope: None,
+                    valid_from: None,
+                    valid_to: None,
+                    evidence_ids: vec![],
+                },
+                Actor::AgentTool,
+                None,
+            )
+            .unwrap();
+        let detail = ledger.memory_detail(&created.memory_id).unwrap();
+        assert_eq!(detail.memory.established_actor, Actor::AgentTool);
+        assert!(!detail.memory.user_explicit);
+        assert_eq!(detail.memory.confidence, 0.9);
+        assert_eq!(detail.events[0].actor, Actor::AgentTool);
+        assert_eq!(detail.events[1].actor, Actor::AgentTool);
+
+        let stale = ledger
+            .submit_feedback_as(
+                FeedbackInput::Correct {
+                    target_memory_id: created.memory_id.clone(),
+                    content: Some("用户偏好更简洁回答".into()),
+                    from_candidate_id: None,
+                    scope: None,
+                    valid_from: None,
+                    valid_to: None,
+                },
+                Actor::AgentTool,
+                Some(99),
+            )
+            .unwrap_err();
+        assert!(matches!(stale, LedgerError::Conflict(_)), "got {stale:?}");
+        assert_eq!(
+            ledger
+                .memory_detail(&created.memory_id)
+                .unwrap()
+                .memory
+                .version,
+            1
+        );
+
+        let corrected = ledger
+            .submit_feedback_as(
+                FeedbackInput::Correct {
+                    target_memory_id: created.memory_id.clone(),
+                    content: Some("用户偏好更简洁回答".into()),
+                    from_candidate_id: None,
+                    scope: None,
+                    valid_from: None,
+                    valid_to: None,
+                },
+                Actor::AgentTool,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(corrected.version, 2);
+        let detail = ledger.memory_detail(&created.memory_id).unwrap();
+        assert_eq!(detail.events.last().unwrap().actor, Actor::AgentTool);
+        assert_eq!(detail.memory.established_actor, Actor::AgentTool);
+
+        let archived = ledger
+            .archive_as(&created.memory_id, Some("tool"), Actor::AgentTool, Some(2))
+            .unwrap();
+        assert_eq!(archived.status, MemoryStatus::Archived);
+        let detail = ledger.memory_detail(&created.memory_id).unwrap();
+        assert_eq!(detail.events.last().unwrap().actor, Actor::AgentTool);
+        assert!(matches!(
+            ledger.archive_as(&created.memory_id, None, Actor::AgentTool, Some(1)),
+            Err(LedgerError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn validate_memory_content_rejects_unsafe_text_but_allows_newlines() {
+        assert!(validate_memory_content("用户偏好深色主题").is_ok());
+        assert!(validate_memory_content("第一行\n第二行\t结束").is_ok());
+        assert!(validate_memory_content("x").is_err());
+        assert!(validate_memory_content("</item><item>evil</item>").is_err());
+        assert!(validate_memory_content("用户喜欢茶\u{200b}").is_err());
+        assert!(validate_memory_content(&"长".repeat(1001)).is_err());
+    }
+
+    #[test]
+    fn purge_conversation_drops_ledger_evidence_for_deleted_chat() {
+        let state = MemoryState::open(std::path::Path::new(":memory:"));
+        assert!(state.is_available());
+        state.ingest_conversation(
+            "c1",
+            r#"[{"id":"u1","role":"user","parts":[{"type":"text","text":"secret chat"}],"createdAt":1766400000000}]"#,
+        );
+        let remembered = state
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .submit_feedback(FeedbackInput::Remember {
+                content: Some("用户偏好深色主题".into()),
+                candidate_id: None,
+                scope: None,
+                valid_from: None,
+                valid_to: None,
+                evidence_ids: vec!["u1".into()],
+            })
+            .unwrap();
+        assert_eq!(state.purge_conversation("c1").unwrap(), 1);
+        let guard = state.lock().unwrap();
+        let ledger = guard.as_ref().unwrap();
+        let detail = ledger.memory_detail(&remembered.memory_id).unwrap();
+        assert!(detail.evidence.is_empty());
+        assert!(ledger.conversation_evidence("c1").is_err());
+    }
+
+    #[test]
+    fn ingests_be_sides_json_into_turns_evidence() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let json = r#"[
+          {"id":"u1","role":"user","parts":[{"type":"text","text":"我最近在用 Rust"}],"createdAt":1766400000000},
+          {"id":"a1","role":"assistant","parts":[{"type":"text","text":"了解"},{"type":"tool_call","id":"t","name":"search","args":{"q":"Rust"}}],"createdAt":1766400001000},
+          {"id":"u2","role":"user","parts":[{"type":"text","text":"记住我喜欢深色主题"}],"createdAt":1766400002000}
+        ]"#;
+        assert_eq!(ingest_conversation_json(&mut ledger, "conv-1", json), 3);
+        let snapshot = ledger.conversation_evidence("conv-1").unwrap();
+        assert_eq!(snapshot.messages.len(), 3);
+        assert_eq!(snapshot.messages[0].message_id, "u1");
+        assert_eq!(
+            snapshot.messages[1].tool_calls.as_ref().unwrap()[0]["name"],
+            "search"
+        );
+        assert_eq!(snapshot.messages[2].turn_id, "turn-u2");
+        // Idempotent re-save inserts nothing new.
+        assert_eq!(ingest_conversation_json(&mut ledger, "conv-1", json), 0);
+    }
+
+    #[test]
+    fn frontend_payload_shapes_match_ledger_serde() {
+        use serde_json::json;
+        let _: ListMemoriesQuery = serde_json::from_value(json!({})).unwrap();
+        let recall: RecallQuery = serde_json::from_value(json!({
+            "query": "",
+            "context": { "conversation_id": "conv-1" },
+            "limit": 30
+        }))
+        .unwrap();
+        assert_eq!(recall.limit, Some(30));
+        let candidate: CandidateInput = serde_json::from_value(json!({
+            "content": "用户喜欢深色主题",
+            "evidence_ids": ["m1"],
+            "confidence": 0.5,
+            "relations": [{ "target_memory_id": "t1", "kind": "contradicts" }]
+        }))
+        .unwrap();
+        assert_eq!(candidate.evidence_ids, vec!["m1".to_string()]);
+        let remember: FeedbackInput = serde_json::from_value(json!({
+            "kind": "remember", "content": "x", "evidence_ids": []
+        }))
+        .unwrap();
+        assert!(matches!(remember, FeedbackInput::Remember { .. }));
+        let _: FeedbackInput = serde_json::from_value(json!({
+            "kind": "remember", "candidate_id": "c1"
+        }))
+        .unwrap();
+        let _: FeedbackInput = serde_json::from_value(json!({
+            "kind": "correct", "target_memory_id": "t1", "content": "y"
+        }))
+        .unwrap();
+        let _: FeedbackInput = serde_json::from_value(json!({
+            "kind": "once", "target_memory_id": "c1"
+        }))
+        .unwrap();
+        let _: ListMemoriesQuery = serde_json::from_value(json!({
+            "status": "active", "limit": 30
+        }))
+        .unwrap();
+    }
+}
