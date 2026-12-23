@@ -42,6 +42,18 @@
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.025) inset;
   --shadow-float: 0 18px 44px -22px rgba(0, 0, 0, 0.85), 0 2px 8px rgba(0, 0, 0, 0.28);
 
+  /* Heartspeech voice layer (dark). --accent-warm is only for memory rules /
+     source badges / pending actions; selection and focus keep --accent. */
+  --voice-body: var(--text);
+  --voice-whisper: #9a9086;
+  --voice-memory: #b0a79b;
+  --whisper-rule: #3a3732;
+  --memory-rule: #8a5f39;
+  --accent-warm: #d9764a;
+  --hs-layer: on;
+  --hs-whisper: on;
+  --hs-memory: on;
+
   --sidebar-row: 36px;
 
   --radius-sm: 8px;
@@ -85,6 +97,15 @@
 
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.8) inset;
   --shadow-float: 0 18px 40px -26px rgba(46, 40, 28, 0.5), 0 2px 6px rgba(46, 40, 28, 0.08);
+
+  /* Heartspeech voice layer (light). Contrast verified against #f5f3ee /
+     #fffefa; keep values warm when tuning. */
+  --voice-body: var(--text);
+  --voice-whisper: #6b6255;
+  --voice-memory: #55493c;
+  --whisper-rule: #ded7ca;
+  --memory-rule: #b4552d;
+  --accent-warm: #b4552d;
 }
 
 * {
