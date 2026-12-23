@@ -49,6 +49,25 @@ export interface WhisperItem {
   evidence?: WhisperEvidence[]
 }
 
+/** Display-only memory interjection; expired entries never count as current facts. */
+export interface MemoryInterjection {
+  memoryId: string
+  content: string
+  version: number
+  /** YYYY-MM-DD shown in the trailing ledger badge. */
+  date?: string
+  validFrom?: string | null
+  validTo?: string | null
+  /** Explicit stale flag from the annotation source; validTo in the past also expires it. */
+  expired?: boolean
+}
+
+/** Display-only conclusion provenance: underlined verified vs italic inferred. */
+export interface SourceBadge {
+  kind: 'verified' | 'inferred'
+  note?: string
+}
+
 export type MessagePart = TextPart | ReasoningPart | ToolCallPart | ToolResultPart | ImagePart
 
 export interface Message {
@@ -60,6 +79,10 @@ export interface Message {
   kind?: 'summary'
   /** Display-only whisper layer; never part of requests. */
   whispers?: WhisperItem[]
+  /** Display-only memory interjections; rendered from ledger refs. */
+  memoryRefs?: MemoryInterjection[]
+  /** Display-only source badges attached to this turn's visible claims. */
+  sources?: SourceBadge[]
 }
 
 export interface ToolSchema {

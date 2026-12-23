@@ -11,6 +11,7 @@ import {
 import {
   textOf,
   type ImagePart,
+  type MemoryInterjection,
   type Message,
   type WhisperEvidence,
   type WhisperItem,
@@ -92,6 +93,55 @@ function WhisperGroup({ items }: { items: WhisperItem[] }) {
   )
 }
 
+function memoryExpired(item: MemoryInterjection): boolean {
+  if (item.expired) return true
+  if (!item.validTo) return false
+  const time = Date.parse(item.validTo)
+  return Number.isFinite(time) && time < Date.now()
+}
+
+/** Ledger rows are written in third person; the inner voice speaks as "我". */
+function firstPersonMemory(content: string): string {
+  return content.replace(/^用户/, '我')
+}
+
+function MemoryInterjectionBlock({ item }: { item: MemoryInterjection }) {
+  const expired = memoryExpired(item)
+  const date = item.date?.slice(0, 10) || item.validFrom?.slice(0, 10) || ''
+  const from = item.validFrom?.slice(0, 10) || date || '未知'
+  const to = expired ? item.validTo?.slice(0, 10) || date || '未知' : '至今'
+  const badge = `[ledger · v${item.version}${date ? ` · ${date}` : ''}${expired ? ' · 已失效' : ''}]`
+  return (
+    <aside
+      className={`memory-voice${expired ? ' is-expired' : ''}`}
+      tabIndex={0}
+      data-memory-id={item.memoryId}
+      data-version={item.version}
+      aria-label={`记忆插话，ledger v${item.version}，${expired ? '已失效' : '生效中'}`}
+    >
+      <span className="memory-text">{firstPersonMemory(item.content)}</span>
+      <span className="memory-badge">{badge}</span>
+      <div className="mem-tip" role="tooltip">
+        <div>
+          <b>id</b>
+          {item.memoryId}
+        </div>
+        <div>
+          <b>version</b>v{item.version}
+        </div>
+        <div>
+          <b>生效区间</b>
+          {from} → {to}
+        </div>
+        <div>
+          <b>状态</b>
+          {expired ? '已失效' : 'active'}
+        </div>
+      </div>
+    </aside>
+  )
+}
+
 function MessageRowImpl({
   message,
   streaming,
@@ -122,15 +172,27 @@ function MessageRowImpl({
   const hasAnswer = message.parts.some((p) => p.type === 'text' && p.text.trim().length > 0)
   const whisperItems =
     !isUser && !isTool && !isSummary ? (message.whispers ?? []) : []
+  const memoryRefs =
+    !isUser && !isTool && !isSummary ? (message.memoryRefs ?? []) : []
   const hasWhispers = whisperItems.length > 0
-  // Whispers sit after model reasoning but before the outward reply/tool rows.
-  const whisperIndex = hasWhispers
+  const hasMemoryRefs = memoryRefs.length > 0
+  const hasAnnotations = hasWhispers || hasMemoryRefs
+  // Thinking (reasoning) comes first; annotations sit before the outward reply.
+  const annotationIndex = hasAnnotations
     ? message.parts.findIndex((p) =>
         p.type === 'text'
           ? p.text.length > 0
           : p.type === 'image' || p.type === 'tool_call' || p.type === 'tool_result',
       )
     : -1
+  const annotations = (
+    <>
+      {hasWhispers && <WhisperGroup items={whisperItems} />}
+      {memoryRefs.map((item) => (
+        <MemoryInterjectionBlock key={item.memoryId} item={item} />
+      ))}
+    </>
+  )
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   return (
@@ -279,12 +341,21 @@ function MessageRowImpl({
               if (content === null) return null
               return (
                 <Fragment key={i}>
-                  {hasWhispers && i === whisperIndex && <WhisperGroup items={whisperItems} />}
+                  {hasAnnotations && i === annotationIndex && annotations}
                   {content}
                 </Fragment>
               )
             })}
-            {hasWhispers && whisperIndex === -1 && <WhisperGroup items={whisperItems} />}
+            {hasAnnotations && annotationIndex === -1 && annotations}
+            {!isUser && !isTool && !isSummary && (message.sources?.length ?? 0) > 0 && (
+              <div className="source-row">
+                {message.sources?.map((source, index) => (
+                  <span key={index} className={`source ${source.kind}`} title={source.note}>
+                    {source.kind === 'verified' ? '有出处' : '未核实'}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>

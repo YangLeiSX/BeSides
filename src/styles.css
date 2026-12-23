@@ -3655,3 +3655,109 @@ html[data-hs-layer="off"] .whisper-group,
 html[data-hs-whisper="off"] .whisper-group {
   display: none;
 }
+
+/* C. memory interjection — ledger reference with validity state */
+
+html[data-hs-layer="on"] .memory-voice {
+  position: relative;
+  margin: 12px 0 14px;
+  padding: 1px 0 1px 14px;
+  border-left: 2px solid var(--memory-rule);
+  max-width: 100%;
+  font-family: var(--font-serif);
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--voice-memory);
+}
+
+html[data-hs-layer="on"] .memory-badge {
+  margin-left: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.01em;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+html[data-hs-layer="on"] .mem-tip {
+  position: absolute;
+  z-index: 20;
+  left: 0;
+  top: calc(100% + 6px);
+  min-width: 240px;
+  max-width: min(320px, calc(100vw - 40px));
+  padding: 9px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.65;
+  box-shadow: var(--shadow-float);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+  overflow-wrap: anywhere;
+}
+
+html[data-hs-layer="on"] .memory-voice:hover .mem-tip,
+html[data-hs-layer="on"] .memory-voice:focus-visible .mem-tip,
+html[data-hs-layer="on"] .memory-voice:focus-within .mem-tip {
+  opacity: 1;
+  visibility: visible;
+}
+
+html[data-hs-layer="on"] .mem-tip b {
+  margin-right: 5px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+html[data-hs-layer="on"] .memory-voice.is-expired {
+  border-left: 2px dashed var(--line-strong);
+  color: var(--text-3);
+}
+
+html[data-hs-layer="on"] .memory-voice.is-expired .memory-badge {
+  color: var(--text-3);
+}
+
+html[data-hs-layer="off"] .memory-voice,
+html[data-hs-memory="off"] .memory-voice {
+  display: none;
+}
+
+/* D. source badges — underline = verified, italic = inferred */
+
+html[data-hs-layer="on"] .source-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.source {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
+  margin-left: 6px;
+  white-space: nowrap;
+}
+
+.source.verified {
+  color: var(--voice-memory);
+  font-style: normal;
+  border-bottom: 1px solid currentColor;
+  padding-bottom: 1px;
+}
+
+.source.inferred {
+  color: var(--text-3);
+  font-style: italic;
+}
+
+html[data-hs-layer="off"] .source-row {
+  display: none;
+}
