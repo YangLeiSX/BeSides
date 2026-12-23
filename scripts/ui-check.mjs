@@ -641,7 +641,8 @@ await shot('11-heartspeech-chat-light')
 const hs = await page.evaluate(() => {
   const shell = document.querySelector('.thread-shell')
   const msgs = document.querySelector('.messages')
-  const title = document.querySelector('.chat-title')
+  const composer = document.querySelector('.composer')
+  const main = document.querySelector('.main')
   const whisper = document.querySelector('details.whisper')
   const whisperGroup = whisper?.closest('.whisper-group')
   const memory = document.querySelector('.memory-voice')
@@ -649,7 +650,7 @@ const hs = await page.evaluate(() => {
   const verified = document.querySelector('.source.verified')
   const inferred = document.querySelector('.source.inferred')
   const styleOf = (el) => (el ? getComputedStyle(el) : null)
-  const verifyRect = verifyRectIn(shell, msgs, title)
+  const verifyRect = verifyRectIn(shell, msgs, composer, main)
   return {
     flags: {
       layer: document.documentElement.dataset.hsLayer,
@@ -692,13 +693,20 @@ const hs = await page.evaluate(() => {
         : null,
     },
   }
-  function verifyRectIn(threadShell, messagesEl, titleEl) {
-    if (!threadShell || !messagesEl || !titleEl) return null
+  function verifyRectIn(threadShell, messagesEl, composerEl, mainEl) {
+    if (!threadShell || !messagesEl || !composerEl || !mainEl) return null
+    const round = (value) => Math.round(value * 10) / 10
+    const center = (rect) => (rect.left + rect.right) / 2
     const shellRect = threadShell.getBoundingClientRect()
-    const titleRect = titleEl.getBoundingClientRect()
+    const composerRect = composerEl.getBoundingClientRect()
+    const mainRect = mainEl.getBoundingClientRect()
     return {
       maxWidth: getComputedStyle(threadShell).maxWidth,
-      leftDelta: Math.round((shellRect.left - titleRect.left) * 10) / 10,
+      composerMaxWidth: getComputedStyle(composerEl).maxWidth,
+      alignLeft: round(shellRect.left - composerRect.left),
+      alignRight: round(shellRect.right - composerRect.right),
+      shellCenterDelta: round(center(shellRect) - center(mainRect)),
+      composerCenterDelta: round(center(composerRect) - center(mainRect)),
       docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     }
   }
@@ -709,7 +717,11 @@ if (hs.flags.layer !== 'on' || hs.flags.whisper !== 'on' || hs.flags.memory !== 
 if (
   !hs.layout ||
   hs.layout.maxWidth !== '780px' ||
-  Math.abs(hs.layout.leftDelta) > 6 ||
+  hs.layout.composerMaxWidth !== '780px' ||
+  Math.abs(hs.layout.alignLeft) > 1 ||
+  Math.abs(hs.layout.alignRight) > 1 ||
+  Math.abs(hs.layout.shellCenterDelta) > 1 ||
+  Math.abs(hs.layout.composerCenterDelta) > 1 ||
   hs.layout.docOverflow > 0
 ) {
   errors.push(`HEARTSPEECH reading column geometry ${JSON.stringify(hs.layout)}`)
@@ -834,30 +846,49 @@ if (restored.attr !== 'on' || !restored.wrapper || restored.stored !== true) {
   errors.push(`HEARTSPEECH layer restore failed ${JSON.stringify(restored)}`)
 }
 
-// Narrow layouts: reading column stays left-aligned, no horizontal overflow.
+// Narrow layouts: centered reading column + composer stay aligned, no overflow.
 for (const width of [760, 420]) {
   await page.setViewportSize({ width, height: 900 })
   await page.waitForTimeout(250)
   const narrow = await page.evaluate(() => {
     const shell = document.querySelector('.thread-shell')
     const msgs = document.querySelector('.messages')
+    const composer = document.querySelector('.composer')
+    const main = document.querySelector('.main')
+    const round = (value) => Math.round(value * 10) / 10
+    const center = (rect) => (rect.left + rect.right) / 2
     const shellRect = shell?.getBoundingClientRect()
     const msgRect = msgs?.getBoundingClientRect()
+    const composerRect = composer?.getBoundingClientRect()
+    const mainRect = main?.getBoundingClientRect()
     return {
       docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       shellOverflow: shell && msgs ? shell.scrollWidth - msgs.clientWidth : 0,
       rightOverflow: shellRect && msgRect ? Math.round(shellRect.right - msgRect.right) : 0,
-      leftOffset: shellRect && msgRect ? Math.round(shellRect.left - msgRect.left) : -1,
+      alignLeft: shellRect && composerRect ? round(shellRect.left - composerRect.left) : 99,
+      alignRight: shellRect && composerRect ? round(shellRect.right - composerRect.right) : 99,
+      centerDelta:
+        shellRect && mainRect
+          ? round(center(shellRect) - center(mainRect))
+          : 99,
+      composerCenterDelta:
+        composerRect && mainRect
+          ? round(center(composerRect) - center(mainRect))
+          : 99,
       maxWidth: shell ? getComputedStyle(shell).maxWidth : '',
+      composerMaxWidth: composer ? getComputedStyle(composer).maxWidth : '',
     }
   })
   if (
     narrow.docOverflow > 0 ||
     narrow.shellOverflow > 1 ||
     narrow.rightOverflow > 1 ||
-    narrow.leftOffset < 10 ||
-    narrow.leftOffset > 30 ||
-    narrow.maxWidth !== '780px'
+    Math.abs(narrow.alignLeft) > 1 ||
+    Math.abs(narrow.alignRight) > 1 ||
+    Math.abs(narrow.centerDelta) > 1 ||
+    Math.abs(narrow.composerCenterDelta) > 1 ||
+    narrow.maxWidth !== '780px' ||
+    narrow.composerMaxWidth !== '780px'
   ) {
     errors.push(`HEARTSPEECH responsive ${width}px ${JSON.stringify(narrow)}`)
   }

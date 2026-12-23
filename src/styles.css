@@ -3322,8 +3322,7 @@ html[data-hs-layer="on"] .messages {
 
 html[data-hs-layer="on"] .thread-shell {
   max-width: 780px;
-  margin-inline-start: 0;
-  margin-inline-end: auto;
+  margin-inline: auto;
 }
 
 html[data-hs-layer="on"] .thread {
@@ -3560,12 +3559,21 @@ html[data-hs-layer="on"] .tool-running {
 
 html[data-hs-layer="on"] .composer {
   max-width: 780px;
-  margin-inline: 0 auto;
+  margin-inline: auto;
 }
 
 html[data-hs-layer="on"] .composer-hint {
   max-width: 780px;
-  margin-inline: 0 auto;
+  margin-inline: auto;
+}
+
+/* Legacy layout centers .thread in .messages (which sits after the 24px rail)
+   while the composer centers in .composer-wrap; without the same padding-left
+   base the two centers drift 12px apart on wide windows. */
+@media (min-width: 901px) {
+  html[data-hs-layer="off"] .messages {
+    padding-left: 0;
+  }
 }
 
 @media (max-width: 900px) {
@@ -3582,6 +3590,11 @@ html[data-hs-layer="on"] .composer-hint {
 
   html[data-hs-layer="on"] .msg.user .msg-body {
     max-width: 92%;
+  }
+
+  .composer-wrap {
+    padding-left: 14px;
+    padding-right: 14px;
   }
 }
 
