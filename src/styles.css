@@ -3328,78 +3328,12 @@ html[data-hs-layer="on"] .thread-shell {
 html[data-hs-layer="on"] .thread {
   max-width: none;
   margin: 0;
-  gap: 18px;
-  padding-bottom: 24px;
-}
-
-html[data-hs-layer="on"] .msg {
-  display: block;
-}
-
-html[data-hs-layer="on"] .avatar {
-  display: none;
-}
-
-html[data-hs-layer="on"] .msg-main {
-  max-width: 100%;
-  gap: 6px;
-}
-
-html[data-hs-layer="on"] .msg.user .msg-main {
-  align-items: flex-end;
-}
-
-html[data-hs-layer="on"] .msg-meta {
-  gap: 7px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-}
-
-html[data-hs-layer="on"] .msg-label {
-  display: none;
-}
-
-html[data-hs-layer="on"] .msg.user .msg-meta {
-  flex-direction: row-reverse;
+  gap: 26px;
+  padding-bottom: 12px;
 }
 
 html[data-hs-layer="on"] .msg-body {
-  font-size: 14.5px;
-  line-height: 1.8;
   color: var(--voice-body);
-}
-
-html[data-hs-layer="on"] .msg-body > .markdown {
-  font-family: var(--font-serif);
-  line-height: 1.8;
-  letter-spacing: 0.005em;
-}
-
-html[data-hs-layer="on"] .msg-body > .markdown p {
-  margin: 0 0 10px;
-}
-
-html[data-hs-layer="on"] .msg-body > .markdown p:last-child {
-  margin-bottom: 0;
-}
-
-html[data-hs-layer="on"] .msg-body > .markdown strong {
-  font-weight: 700;
-}
-
-html[data-hs-layer="on"] .msg.user .msg-body {
-  max-width: 78%;
-  margin-left: auto;
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: none;
-  text-align: right;
-}
-
-html[data-hs-layer="on"] .msg.user .msg-body > .markdown ul,
-html[data-hs-layer="on"] .msg.user .msg-body > .markdown ol {
-  text-align: left;
 }
 
 html[data-hs-layer="on"] .typing {
@@ -3588,10 +3522,6 @@ html[data-hs-layer="on"] .composer-hint {
     padding-left: 14px;
   }
 
-  html[data-hs-layer="on"] .msg.user .msg-body {
-    max-width: 92%;
-  }
-
   .composer-wrap {
     padding-left: 14px;
     padding-right: 14px;
@@ -3651,7 +3581,7 @@ html[data-hs-layer="on"] .whisper-item + .whisper-item {
 
 html[data-hs-layer="on"] .whisper-item p {
   margin: 0;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 12.5px;
   line-height: 1.68;
   color: var(--voice-whisper);
@@ -3685,7 +3615,7 @@ html[data-hs-layer="on"] .memory-voice {
   padding: 1px 0 1px 14px;
   border-left: 2px solid var(--memory-rule);
   max-width: 100%;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 12.5px;
   line-height: 1.7;
   color: var(--voice-memory);
