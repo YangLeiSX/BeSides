@@ -1,0 +1,716 @@
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+
+use crate::domain::{
+    normalize_content, Actor, EventAction, EventPayload, EventRecord, MemoryStatus, Scope,
+};
+use crate::error::LedgerError;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    started_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    message_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tool_calls TEXT,
+    tool_results TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    source_ids TEXT NOT NULL DEFAULT '[]',
+    reason TEXT,
+    payload TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+    memory_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    previous_status TEXT,
+    forgotten_previous_status TEXT,
+    current_version INTEGER NOT NULL,
+    scope_kind TEXT NOT NULL,
+    scope_key TEXT,
+    valid_from TEXT,
+    valid_to TEXT,
+    confidence REAL NOT NULL,
+    user_explicit INTEGER NOT NULL DEFAULT 0,
+    established_actor TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_versions (
+    memory_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    normalized_content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_event_seq INTEGER NOT NULL,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (memory_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS memory_evidence (
+    memory_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (memory_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS memory_relations (
+    from_memory_id TEXT NOT NULL,
+    to_memory_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (from_memory_id, to_memory_id, kind)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    memory_id UNINDEXED,
+    content,
+    tokenize='trigram'
+);
+"#;
+
+pub(crate) fn init_schema(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(SCHEMA)?;
+    // Lightweight migration for databases created before the separate
+    // forgotten-origin column existed.
+    let has_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name = 'forgotten_previous_status'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_column == 0 {
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN forgotten_previous_status TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn format_ts(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, LedgerError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| LedgerError::Storage(format!("invalid timestamp {s:?}: {e}")))
+}
+
+fn parse_opt_ts(s: Option<String>) -> Result<Option<DateTime<Utc>>, LedgerError> {
+    match s {
+        Some(v) => Ok(Some(parse_ts(&v)?)),
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct MemoryRow {
+    pub memory_id: String,
+    pub status: MemoryStatus,
+    pub previous_status: Option<MemoryStatus>,
+    pub forgotten_previous_status: Option<MemoryStatus>,
+    pub current_version: i64,
+    pub scope: Scope,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_to: Option<DateTime<Utc>>,
+    pub confidence: f64,
+    pub user_explicit: bool,
+    pub established_actor: Actor,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub(crate) fn load_memory(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Option<MemoryRow>, LedgerError> {
+    let raw = conn
+        .query_row(
+            "SELECT memory_id, status, previous_status, forgotten_previous_status,
+                    current_version, scope_kind, scope_key,
+                    valid_from, valid_to, confidence, user_explicit, established_actor,
+                    created_at, updated_at
+             FROM memories WHERE memory_id = ?1",
+            [memory_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, f64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        memory_id,
+        status,
+        previous_status,
+        forgotten_previous_status,
+        current_version,
+        scope_kind,
+        scope_key,
+        valid_from,
+        valid_to,
+        confidence,
+        user_explicit,
+        established_actor,
+        created_at,
+        updated_at,
+    )) = raw
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some(MemoryRow {
+        memory_id,
+        status: MemoryStatus::parse(&status)?,
+        previous_status: match previous_status {
+            Some(s) => Some(MemoryStatus::parse(&s)?),
+            None => None,
+        },
+        forgotten_previous_status: match forgotten_previous_status {
+            Some(s) => Some(MemoryStatus::parse(&s)?),
+            None => None,
+        },
+        current_version,
+        scope: Scope::from_parts(&scope_kind, scope_key.as_deref())?,
+        valid_from: parse_opt_ts(valid_from)?,
+        valid_to: parse_opt_ts(valid_to)?,
+        confidence,
+        user_explicit: user_explicit != 0,
+        established_actor: Actor::parse(&established_actor)?,
+        created_at: parse_ts(&created_at)?,
+        updated_at: parse_ts(&updated_at)?,
+    }))
+}
+
+pub(crate) fn require_memory(conn: &Connection, memory_id: &str) -> Result<MemoryRow, LedgerError> {
+    load_memory(conn, memory_id)?
+        .ok_or_else(|| LedgerError::NotFound(format!("memory {memory_id}")))
+}
+
+pub(crate) fn current_content(conn: &Connection, memory_id: &str) -> Result<String, LedgerError> {
+    let content: Option<String> = conn
+        .query_row(
+            "SELECT v.content FROM memories m
+             JOIN memory_versions v ON v.memory_id = m.memory_id AND v.version = m.current_version
+             WHERE m.memory_id = ?1",
+            [memory_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    content.ok_or_else(|| LedgerError::NotFound(format!("memory {memory_id}")))
+}
+
+pub(crate) fn evidence_ids(conn: &Connection, memory_id: &str) -> Result<Vec<String>, LedgerError> {
+    let mut stmt = conn.prepare(
+        "SELECT message_id FROM memory_evidence WHERE memory_id = ?1 ORDER BY message_id",
+    )?;
+    let rows = stmt.query_map([memory_id], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn refresh_fts(
+    conn: &Connection,
+    memory_id: &str,
+    content: &str,
+) -> Result<(), LedgerError> {
+    conn.execute("DELETE FROM memories_fts WHERE memory_id = ?1", [memory_id])?;
+    conn.execute(
+        "INSERT INTO memories_fts (memory_id, content) VALUES (?1, ?2)",
+        params![memory_id, content],
+    )?;
+    Ok(())
+}
+
+fn payload_of(ev: &EventRecord) -> Result<EventPayload, LedgerError> {
+    serde_json::from_value(ev.payload.clone())
+        .map_err(|e| LedgerError::Storage(format!("invalid event payload: {e}")))
+}
+
+/// Apply one ledger event to the projection tables. Used both when appending
+/// new events and when replaying the ledger from scratch.
+pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), LedgerError> {
+    let now_str = format_ts(ev.created_at);
+    match ev.action {
+        EventAction::Propose => {
+            let EventPayload::Propose {
+                content,
+                scope,
+                valid_from,
+                valid_to,
+                confidence,
+                user_explicit,
+                relations,
+            } = payload_of(ev)?
+            else {
+                return Err(LedgerError::Storage("payload mismatch for propose".into()));
+            };
+            if load_memory(conn, &ev.memory_id)?.is_some() {
+                return Err(LedgerError::Conflict(format!(
+                    "memory {} already exists",
+                    ev.memory_id
+                )));
+            }
+            conn.execute(
+                "INSERT INTO memories (memory_id, status, previous_status, current_version,
+                    scope_kind, scope_key, valid_from, valid_to, confidence, user_explicit,
+                    established_actor, created_at, updated_at)
+                 VALUES (?1, 'candidate', NULL, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![
+                    ev.memory_id,
+                    scope.kind(),
+                    scope.key(),
+                    valid_from.map(format_ts),
+                    valid_to.map(format_ts),
+                    confidence,
+                    if user_explicit { 1 } else { 0 },
+                    ev.actor.as_str(),
+                    now_str,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_versions (memory_id, version, content, normalized_content,
+                    created_at, created_event_seq, superseded)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, 0)",
+                params![
+                    ev.memory_id,
+                    content,
+                    normalize_content(&content),
+                    now_str,
+                    ev.seq,
+                ],
+            )?;
+            for sid in &ev.source_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id) VALUES (?1, ?2)",
+                    params![ev.memory_id, sid],
+                )?;
+            }
+            for rel in &relations {
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_relations (from_memory_id, to_memory_id, kind, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![ev.memory_id, rel.target_memory_id, rel.kind.as_str(), now_str],
+                )?;
+            }
+            refresh_fts(conn, &ev.memory_id, &content)?;
+        }
+        EventAction::Activate => {
+            let m = require_memory(conn, &ev.memory_id)?;
+            match m.status {
+                MemoryStatus::Candidate | MemoryStatus::Uncertain => {}
+                other => {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot activate memory {} in status {}",
+                        m.memory_id,
+                        other.as_str()
+                    )))
+                }
+            }
+            let user_activated = ev.actor == Actor::User;
+            let new_confidence = if user_activated { 1.0 } else { m.confidence };
+            conn.execute(
+                "UPDATE memories SET status = 'active',
+                    user_explicit = ?1,
+                    established_actor = ?2,
+                    confidence = ?3,
+                    updated_at = ?4
+                 WHERE memory_id = ?5",
+                params![
+                    if m.user_explicit || user_activated {
+                        1
+                    } else {
+                        0
+                    },
+                    if user_activated {
+                        Actor::User.as_str()
+                    } else {
+                        m.established_actor.as_str()
+                    },
+                    new_confidence,
+                    now_str,
+                    ev.memory_id,
+                ],
+            )?;
+        }
+        EventAction::Revise => {
+            let EventPayload::Revise {
+                content,
+                scope,
+                valid_from,
+                valid_to,
+                confidence,
+            } = payload_of(ev)?
+            else {
+                return Err(LedgerError::Storage("payload mismatch for revise".into()));
+            };
+            let m = require_memory(conn, &ev.memory_id)?;
+            match m.status {
+                MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {}
+                other => {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot revise memory {} in status {}",
+                        m.memory_id,
+                        other.as_str()
+                    )))
+                }
+            }
+            let has_content = content.is_some();
+            let mut new_version = m.current_version;
+            if let Some(new_content) = content {
+                if new_content.trim().is_empty() {
+                    return Err(LedgerError::InvalidInput(
+                        "revised content must not be empty".into(),
+                    ));
+                }
+                conn.execute(
+                    "UPDATE memory_versions SET superseded = 1 WHERE memory_id = ?1 AND version = ?2",
+                    params![ev.memory_id, m.current_version],
+                )?;
+                new_version = m.current_version + 1;
+                conn.execute(
+                    "INSERT INTO memory_versions (memory_id, version, content, normalized_content,
+                        created_at, created_event_seq, superseded)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                    params![
+                        ev.memory_id,
+                        new_version,
+                        new_content,
+                        normalize_content(&new_content),
+                        now_str,
+                        ev.seq,
+                    ],
+                )?;
+                refresh_fts(conn, &ev.memory_id, &new_content)?;
+            }
+            for sid in &ev.source_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id) VALUES (?1, ?2)",
+                    params![ev.memory_id, sid],
+                )?;
+            }
+            let new_scope = scope.unwrap_or(m.scope);
+            let new_valid_from = valid_from.or(m.valid_from);
+            let new_valid_to = valid_to.or(m.valid_to);
+            // A content correction by the user or an agent tool acting on the
+            // user's explicit instruction confirms the memory (active). Direct
+            // user corrections carry full confidence/provenance; agent-tool
+            // corrections keep `agent_tool` provenance and the lower priority.
+            // A validity-only revision such as `expire` does not change status.
+            let revising_actor = matches!(ev.actor, Actor::User | Actor::AgentTool);
+            let user_content_revision = ev.actor == Actor::User && has_content;
+            let content_revision = revising_actor && has_content;
+            let new_confidence = if user_content_revision {
+                1.0
+            } else if content_revision && ev.actor == Actor::AgentTool {
+                0.9
+            } else {
+                confidence.unwrap_or(m.confidence).clamp(0.0, 1.0)
+            };
+            let new_status = if content_revision {
+                MemoryStatus::Active
+            } else {
+                m.status
+            };
+            conn.execute(
+                "UPDATE memories SET status = ?1, current_version = ?2, scope_kind = ?3,
+                    scope_key = ?4, valid_from = ?5, valid_to = ?6, confidence = ?7,
+                    user_explicit = ?8, established_actor = ?9, updated_at = ?10
+                 WHERE memory_id = ?11",
+                params![
+                    new_status.as_str(),
+                    new_version,
+                    new_scope.kind(),
+                    new_scope.key(),
+                    new_valid_from.map(format_ts),
+                    new_valid_to.map(format_ts),
+                    new_confidence,
+                    if m.user_explicit || user_content_revision {
+                        1
+                    } else {
+                        0
+                    },
+                    if content_revision {
+                        ev.actor.as_str()
+                    } else {
+                        m.established_actor.as_str()
+                    },
+                    now_str,
+                    ev.memory_id,
+                ],
+            )?;
+        }
+        EventAction::Reinforce => {
+            let EventPayload::Reinforce { confidence_delta } = payload_of(ev)? else {
+                return Err(LedgerError::Storage(
+                    "payload mismatch for reinforce".into(),
+                ));
+            };
+            let m = require_memory(conn, &ev.memory_id)?;
+            match m.status {
+                MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {}
+                other => {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot reinforce memory {} in status {}",
+                        m.memory_id,
+                        other.as_str()
+                    )))
+                }
+            }
+            for sid in &ev.source_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id) VALUES (?1, ?2)",
+                    params![ev.memory_id, sid],
+                )?;
+            }
+            let new_confidence = (m.confidence + confidence_delta).clamp(0.0, 1.0);
+            conn.execute(
+                "UPDATE memories SET confidence = ?1, updated_at = ?2 WHERE memory_id = ?3",
+                params![new_confidence, now_str, ev.memory_id],
+            )?;
+        }
+        EventAction::Contradict => {
+            let EventPayload::Contradict {
+                contradicting_memory_id,
+            } = payload_of(ev)?
+            else {
+                return Err(LedgerError::Storage(
+                    "payload mismatch for contradict".into(),
+                ));
+            };
+            let m = require_memory(conn, &ev.memory_id)?;
+            if let Some(cid) = contradicting_memory_id {
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_relations (from_memory_id, to_memory_id, kind, created_at)
+                     VALUES (?1, ?2, 'contradicts', ?3)",
+                    params![cid, ev.memory_id, now_str],
+                )?;
+            }
+            // Precedence rule: a contradiction only moves an active memory to
+            // uncertain when its actor ranks at least as high as the actor that
+            // established the memory.
+            if m.status == MemoryStatus::Active && ev.actor.rank() >= m.established_actor.rank() {
+                conn.execute(
+                    "UPDATE memories SET status = 'uncertain', updated_at = ?1 WHERE memory_id = ?2",
+                    params![now_str, ev.memory_id],
+                )?;
+            }
+        }
+        EventAction::Archive => {
+            let m = require_memory(conn, &ev.memory_id)?;
+            match m.status {
+                MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {
+                    conn.execute(
+                        "UPDATE memories SET status = 'archived', previous_status = ?1,
+                            forgotten_previous_status = NULL, updated_at = ?2
+                         WHERE memory_id = ?3",
+                        params![m.status.as_str(), now_str, ev.memory_id],
+                    )?;
+                }
+                other => {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot archive memory {} in status {}",
+                        m.memory_id,
+                        other.as_str()
+                    )))
+                }
+            }
+        }
+        EventAction::Restore => {
+            let m = require_memory(conn, &ev.memory_id)?;
+            match m.status {
+                MemoryStatus::Archived => {
+                    let target = m.previous_status.unwrap_or(MemoryStatus::Active);
+                    conn.execute(
+                        "UPDATE memories SET status = ?1, previous_status = NULL,
+                            forgotten_previous_status = NULL, updated_at = ?2
+                         WHERE memory_id = ?3",
+                        params![target.as_str(), now_str, ev.memory_id],
+                    )?;
+                }
+                MemoryStatus::Forgotten => {
+                    let target = m
+                        .forgotten_previous_status
+                        .or(m.previous_status)
+                        .unwrap_or(MemoryStatus::Active);
+                    // Restoring a memory that was forgotten while archived must
+                    // return to archived first, keeping its archive origin for
+                    // the next restore. Otherwise both hidden-state origins are
+                    // cleared. (Legacy rows may carry an ambiguous archived
+                    // origin; fall back to active afterwards.)
+                    let keep_previous = if target == MemoryStatus::Archived {
+                        match m.previous_status {
+                            Some(MemoryStatus::Archived) | None => None,
+                            other => other,
+                        }
+                    } else {
+                        None
+                    };
+                    conn.execute(
+                        "UPDATE memories SET status = ?1, previous_status = ?2,
+                            forgotten_previous_status = NULL, updated_at = ?3
+                         WHERE memory_id = ?4",
+                        params![
+                            target.as_str(),
+                            keep_previous.map(|s| s.as_str()),
+                            now_str,
+                            ev.memory_id,
+                        ],
+                    )?;
+                }
+                other => {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot restore memory {} in status {}",
+                        m.memory_id,
+                        other.as_str()
+                    )))
+                }
+            }
+        }
+        EventAction::Forget => {
+            let m = require_memory(conn, &ev.memory_id)?;
+            match m.status {
+                MemoryStatus::Archived => {
+                    conn.execute(
+                        "UPDATE memories SET status = 'forgotten',
+                            forgotten_previous_status = 'archived', updated_at = ?1
+                         WHERE memory_id = ?2",
+                        params![now_str, ev.memory_id],
+                    )?;
+                }
+                MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {
+                    conn.execute(
+                        "UPDATE memories SET status = 'forgotten', previous_status = NULL,
+                            forgotten_previous_status = ?1, updated_at = ?2
+                         WHERE memory_id = ?3",
+                        params![m.status.as_str(), now_str, ev.memory_id],
+                    )?;
+                }
+                other => {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot forget memory {} in status {}",
+                        m.memory_id,
+                        other.as_str()
+                    )))
+                }
+            }
+        }
+        EventAction::Purge => {
+            conn.execute("DELETE FROM memories WHERE memory_id = ?1", [&ev.memory_id])?;
+            conn.execute(
+                "DELETE FROM memory_versions WHERE memory_id = ?1",
+                [&ev.memory_id],
+            )?;
+            conn.execute(
+                "DELETE FROM memory_evidence WHERE memory_id = ?1",
+                [&ev.memory_id],
+            )?;
+            conn.execute(
+                "DELETE FROM memory_relations WHERE from_memory_id = ?1 OR to_memory_id = ?1",
+                [&ev.memory_id],
+            )?;
+            conn.execute(
+                "DELETE FROM memories_fts WHERE memory_id = ?1",
+                [&ev.memory_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_events(
+    conn: &Connection,
+    memory_id: Option<&str>,
+) -> Result<Vec<EventRecord>, LedgerError> {
+    let sql = match memory_id {
+        Some(_) => {
+            "SELECT seq, memory_id, action, actor, source_ids, reason, payload, created_at
+             FROM memory_events WHERE memory_id = ?1 ORDER BY seq"
+        }
+        None => {
+            "SELECT seq, memory_id, action, actor, source_ids, reason, payload, created_at
+             FROM memory_events ORDER BY seq"
+        }
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    };
+    let raw_rows: Vec<_> = match memory_id {
+        Some(id) => stmt
+            .query_map([id], map_row)?
+            .collect::<Result<Vec<_>, _>>()?,
+        None => stmt
+            .query_map([], map_row)?
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for (seq, memory_id, action, actor, source_ids, reason, payload, created_at) in raw_rows {
+        let payload: Value = match payload {
+            Some(p) if !p.is_empty() => serde_json::from_str(&p)?,
+            _ => Value::Null,
+        };
+        let source_ids: Vec<String> = serde_json::from_str(&source_ids)?;
+        out.push(EventRecord {
+            seq,
+            memory_id,
+            action: EventAction::parse(&action)?,
+            actor: Actor::parse(&actor)?,
+            source_ids,
+            reason,
+            payload,
+            created_at: parse_ts(&created_at)?,
+        });
+    }
+    Ok(out)
+}
