@@ -149,6 +149,7 @@ import {
   type OutboxItem,
 } from './core/outbox'
 import { normalizeUserTurns } from './core/messages'
+import { isAnnotationOnlyUpdate } from './core/message-updates'
 import {
   approximateCity,
   buildLocationPrompt,
@@ -346,6 +347,8 @@ export default function App() {
   /** A just-created KB id that must survive the stale `bases` state. */
   const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
+  /** Previous transcript snapshot used to tell content growth from late annotations. */
+  const scrollSnapshotRef = useRef<Message[]>([])
   /** Whether the transcript should keep following streaming output. */
   const stickToBottom = useRef(true)
   const [following, setFollowing] = useState(true)
@@ -635,10 +638,15 @@ export default function App() {
   }
 
   useEffect(() => {
+    const previous = scrollSnapshotRef.current
+    scrollSnapshotRef.current = messages
     const el = messagesRef.current
     // Streaming rewrites `messages` on every token; never drag a reader back
     // down once they scrolled away.
     if (!el || !stickToBottom.current) return
+    // Background annotations land after the reply finishes. Appending them
+    // below the reply must not re-pin the viewport and shift what is being read.
+    if (isAnnotationOnlyUpdate(previous, messages)) return
     el.scrollTop = el.scrollHeight
     // Images decode after layout; re-pin once the height settles.
     const timers = [120, 500].map((ms) =>

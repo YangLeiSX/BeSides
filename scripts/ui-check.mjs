@@ -651,7 +651,40 @@ const hs = await page.evaluate(() => {
   const inferred = document.querySelector('.source.inferred')
   const styleOf = (el) => (el ? getComputedStyle(el) : null)
   const verifyRect = verifyRectIn(shell, msgs, composer, main)
+  const whisperBody = whisperGroup?.closest('.msg-body')
+  let annotationOrder = null
+  if (whisperBody && whisperGroup) {
+    const box = (el) => el.getBoundingClientRect()
+    const children = Array.from(whisperBody.children)
+    const reasoning = whisperBody.querySelector(':scope > .reasoning')
+    // Only actual reply/tool content counts as the reply here; annotation
+    // blocks are excluded by positive selection rather than a blocklist.
+    const replyNodes = children.filter((el) =>
+      el.matches('.markdown, .msg-image, .summary-block, .tool-block, .tool-running'),
+    )
+    const lastReply = replyNodes[replyNodes.length - 1] ?? null
+    const firstMemory = whisperBody.querySelector(':scope > .memory-voice')
+    const sourceRow = whisperBody.querySelector(':scope > .source-row')
+    annotationOrder = {
+      hasReply: Boolean(lastReply),
+      replyBeforeWhispers: Boolean(lastReply && box(lastReply).bottom <= box(whisperGroup).top + 1),
+      reasoningBeforeReply: Boolean(
+        !reasoning || !lastReply || box(reasoning).bottom <= box(lastReply).top + 1,
+      ),
+      whispersBeforeMemory: Boolean(
+        !firstMemory || box(whisperGroup).bottom <= box(firstMemory).top + 1,
+      ),
+      memoryBeforeSources: Boolean(
+        !firstMemory || !sourceRow || box(firstMemory).bottom <= box(sourceRow).top + 1,
+      ),
+      whispersBeforeSources: Boolean(!sourceRow || box(whisperGroup).bottom <= box(sourceRow).top + 1),
+      whisperPreviousIsReasoning: Boolean(
+        reasoning && whisperGroup.previousElementSibling === reasoning,
+      ),
+    }
+  }
   return {
+    annotationOrder,
     flags: {
       layer: document.documentElement.dataset.hsLayer,
       whisper: document.documentElement.dataset.hsWhisper,
@@ -751,6 +784,20 @@ if (
     hs.sources.verified.borderBottom === hs.sources.inferred.borderBottom)
 ) {
   errors.push(`HEARTSPEECH source badges not distinguishable ${JSON.stringify(hs.sources)}`)
+}
+// Background annotations must follow the reply in reading order, never sit
+// between reasoning and the reply.
+if (
+  !hs.annotationOrder ||
+  !hs.annotationOrder.hasReply ||
+  !hs.annotationOrder.replyBeforeWhispers ||
+  !hs.annotationOrder.reasoningBeforeReply ||
+  !hs.annotationOrder.whispersBeforeMemory ||
+  !hs.annotationOrder.memoryBeforeSources ||
+  !hs.annotationOrder.whispersBeforeSources ||
+  hs.annotationOrder.whisperPreviousIsReasoning
+) {
+  errors.push(`HEARTSPEECH annotation order ${JSON.stringify(hs.annotationOrder)}`)
 }
 
 // Expand whisper: collapsed -> open; focus memory interjection: tooltip appears.

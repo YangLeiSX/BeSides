@@ -177,14 +177,9 @@ function MessageRowImpl({
   const hasWhispers = whisperItems.length > 0
   const hasMemoryRefs = memoryRefs.length > 0
   const hasAnnotations = hasWhispers || hasMemoryRefs
-  // Thinking (reasoning) comes first; annotations sit before the outward reply.
-  const annotationIndex = hasAnnotations
-    ? message.parts.findIndex((p) =>
-        p.type === 'text'
-          ? p.text.length > 0
-          : p.type === 'image' || p.type === 'tool_call' || p.type === 'tool_result',
-      )
-    : -1
+  // Evidence annotations are generated after the reply finishes, so they render
+  // after the reply/tool rows (before source badges). Inserting them between
+  // reasoning and the reply would reorder the reading flow when they arrive.
   const annotations = (
     <>
       {hasWhispers && <WhisperGroup items={whisperItems} />}
@@ -339,14 +334,9 @@ function MessageRowImpl({
                   )
               }
               if (content === null) return null
-              return (
-                <Fragment key={i}>
-                  {hasAnnotations && i === annotationIndex && annotations}
-                  {content}
-                </Fragment>
-              )
+              return <Fragment key={i}>{content}</Fragment>
             })}
-            {hasAnnotations && annotationIndex === -1 && annotations}
+            {hasAnnotations && annotations}
             {!isUser && !isTool && !isSummary && (message.sources?.length ?? 0) > 0 && (
               <div className="source-row">
                 {message.sources?.map((source, index) => (

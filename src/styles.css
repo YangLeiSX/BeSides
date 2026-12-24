@@ -3531,7 +3531,7 @@ html[data-hs-layer="on"] .composer-hint {
 /* B. low whisper — optional evidence-backed layer, separate from reasoning */
 
 html[data-hs-layer="on"] .whisper-group {
-  margin: 6px 0 12px;
+  margin: 12px 0 10px;
 }
 
 html[data-hs-layer="on"] .whisper {
