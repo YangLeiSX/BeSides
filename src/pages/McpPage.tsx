@@ -3,16 +3,17 @@ import { LOCAL_TOOLS } from '../core/local-tools'
 import { HISTORY_TOOL_SCHEMAS } from '../core/history-tools'
 import { MEMORY_TOOL_SCHEMAS } from '../core/memory-tools'
 import type { Settings } from '../core/settings'
-import { AddMcpForm, HeaderEditor } from '../ui/McpForms'
+import { AddMcpForm, EnvEditor, HeaderEditor } from '../ui/McpForms'
 import { Section } from '../ui/Form'
 import { Icon } from '../ui/Icon'
 
 function maskTransport(transport: McpServerConfig['transport']): unknown {
-  if (transport.type === 'stdio') return transport
-  const headers = Object.fromEntries(
-    Object.entries(transport.headers ?? {}).map(([key, value]) => [key, value ? '***' : '']),
-  )
-  return { ...transport, headers }
+  const mask = (values: Record<string, string> | undefined) =>
+    Object.fromEntries(
+      Object.entries(values ?? {}).map(([key, value]) => [key, value ? '***' : '']),
+    )
+  if (transport.type === 'stdio') return { ...transport, env: mask(transport.env) }
+  return { ...transport, headers: mask(transport.headers) }
 }
 
 export function McpPage({
@@ -151,10 +152,11 @@ export function McpPage({
                     </div>
                   )}
                   <details className="server-details">
-                    <summary>传输配置与 Headers</summary>
+                    <summary>传输配置、Headers 与环境变量</summary>
                     <div className="server-detail-body">
                       <pre>{JSON.stringify(maskTransport(s.transport), null, 2)}</pre>
                       <HeaderEditor server={s} onSaved={refreshAll} />
+                      <EnvEditor server={s} onSaved={refreshAll} />
                     </div>
                   </details>
                 </section>

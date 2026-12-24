@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, type McpServerConfig } from '../core/ipc'
+import { formatEnvLines, parseEnvLines } from '../core/mcp-env'
 import { formatHeaderLines, parseHeaderLines } from '../core/mcp-headers'
 import { Field } from './Form'
 import { Icon } from './Icon'
@@ -12,17 +13,24 @@ export function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void })
   const [headers, setHeaders] = useState('')
   const [command, setCommand] = useState('')
   const [args, setArgs] = useState('')
+  const [env, setEnv] = useState('')
 
   const submit = async () => {
     if (!id.trim() || !name.trim()) return
     const transport: McpServerConfig['transport'] =
       kind === 'http'
         ? { type: 'http', url, headers: parseHeaderLines(headers) }
-        : { type: 'stdio', command, args: args.split(/\s+/).filter(Boolean), env: {} }
+        : {
+            type: 'stdio',
+            command,
+            args: args.split(/\s+/).filter(Boolean),
+            env: parseEnvLines(env),
+          }
     await api.saveServer({ id, name, enabled: true, transport })
     setId('')
     setName('')
     setHeaders('')
+    setEnv('')
     await onAdded()
   }
 
@@ -57,14 +65,27 @@ export function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void })
           </Field>
         </>
       ) : (
-        <div className="provider-grid">
-          <Field label="命令">
-            <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="uvx" />
+        <>
+          <div className="provider-grid">
+            <Field label="命令">
+              <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="uvx" />
+            </Field>
+            <Field label="参数">
+              <input value={args} onChange={(e) => setArgs(e.target.value)} placeholder="--from pkg tool" />
+            </Field>
+          </div>
+          <Field
+            label="环境变量"
+            hint="每行一个 KEY=VALUE，例如 API_KEY=...；传给 STDIO 子进程，值会明文保存在本机。"
+          >
+            <textarea
+              rows={3}
+              value={env}
+              onChange={(e) => setEnv(e.target.value)}
+              placeholder={'API_KEY=...\nBASE_URL=https://...'}
+            />
           </Field>
-          <Field label="参数">
-            <input value={args} onChange={(e) => setArgs(e.target.value)} placeholder="--from pkg tool" />
-          </Field>
-        </div>
+        </>
       )}
       <div className="form-actions">
         <button className="btn primary" onClick={() => void submit()}>
@@ -117,6 +138,57 @@ export function HeaderEditor({ server, onSaved }: { server: McpServerConfig; onS
       <div className="form-actions">
         <button className="btn primary" onClick={() => void save()}>
           <Icon name={saved ? 'check' : 'link'} size={15} /> {saved ? '已保存' : '保存 Headers'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+export function EnvEditor({ server, onSaved }: { server: McpServerConfig; onSaved: () => Promise<void> | void }) {
+  const envKey = server.transport.type === 'stdio' ? JSON.stringify(server.transport.env ?? {}) : ''
+  const [text, setText] = useState(
+    server.transport.type === 'stdio' ? formatEnvLines(server.transport.env) : '',
+  )
+  const [saved, setSaved] = useState(false)
+
+  // Re-sync the editor when the saved env changes out from under it (the
+  // parent refreshes after every save elsewhere); `envKey` is the identity.
+  /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    setText(server.transport.type === 'stdio' ? formatEnvLines(server.transport.env) : '')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [envKey])
+  /* eslint-enable react-hooks/set-state-in-effect */
+
+  if (server.transport.type !== 'stdio') return null
+
+  const save = async () => {
+    if (server.transport.type !== 'stdio') return
+    await api.saveServer({
+      ...server,
+      transport: { ...server.transport, env: parseEnvLines(text) },
+    })
+    setSaved(true)
+    window.setTimeout(() => setSaved(false), 1600)
+    await onSaved()
+  }
+
+  return (
+    <div className="header-editor">
+      <Field
+        label="环境变量"
+        hint="每行一个 KEY=VALUE。保存后会清空旧的 MCP 会话并重新握手；值会明文保存在本机。"
+      >
+        <textarea
+          rows={3}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={'API_KEY=...\nBASE_URL=https://...'}
+        />
+      </Field>
+      <div className="form-actions">
+        <button className="btn primary" onClick={() => void save()}>
+          <Icon name={saved ? 'check' : 'link'} size={15} /> {saved ? '已保存' : '保存环境变量'}
         </button>
       </div>
     </div>

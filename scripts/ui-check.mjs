@@ -206,7 +206,7 @@ await context.addInitScript(() => {
           type: 'stdio',
           command: 'uvx',
           args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', 'http://127.0.0.1:9/', 'C:\\uploads'],
-          env: {},
+          env: { API_KEY: 'demo-env-secret', HF_ENDPOINT: 'https://hf-mirror.test' },
         },
       },
     ],
@@ -575,6 +575,30 @@ await shot('03-mcp-dark')
 await page.locator('.server-details summary').first().click()
 await page.waitForTimeout(300)
 await shot('03b-mcp-headers-dark')
+await page.locator('.server-details summary').nth(1).click()
+await page.waitForTimeout(300)
+const stdioPreview = await page.locator('.server-details').nth(1).locator('pre').textContent()
+const stdioEnvEditor = page.locator('.server-details').nth(1).locator('.header-editor textarea')
+const stdioEnvText = await stdioEnvEditor.inputValue()
+if (!stdioPreview || stdioPreview.includes('demo-env-secret') || !stdioPreview.includes('"API_KEY": "***"')) {
+  errors.push(`MCP stdio env preview not masked: ${JSON.stringify(stdioPreview)}`)
+}
+if (!stdioEnvText.includes('API_KEY=demo-env-secret') || !stdioEnvText.includes('HF_ENDPOINT=')) {
+  errors.push(`MCP stdio env editor missing values: ${JSON.stringify(stdioEnvText)}`)
+}
+await shot('03c-mcp-stdio-env-dark')
+await page.locator('.server-details summary').nth(1).click()
+await page.waitForTimeout(200)
+// The add form exposes STDIO env; filling it must not throw.
+await page.locator('.mcp-form select').selectOption('stdio')
+await page.waitForTimeout(200)
+const addEnvTextarea = page.locator('.mcp-form textarea')
+if ((await addEnvTextarea.count()) !== 1) {
+  errors.push('MCP add form missing STDIO env textarea')
+} else {
+  await addEnvTextarea.fill('API_KEY=add-key\nHF_ENDPOINT=https://hf.test')
+  await shot('03d-mcp-add-stdio-env-dark')
+}
 await nav.nth(4).click()
 await page.waitForTimeout(300)
 await shot('04-kb-dark')
