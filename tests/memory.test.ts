@@ -15,6 +15,7 @@ describe('memory ledger tools & rules', () => {
       'memory_forget',
       'memory_archive',
       'memory_restore',
+      'memory_timeline',
     ])
     const props = MEMORY_TOOL_SCHEMAS.map((tool) => Object.keys(tool.parameters.properties ?? {}))
     expect(

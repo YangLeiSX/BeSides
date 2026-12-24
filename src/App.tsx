@@ -149,6 +149,7 @@ import {
   type OutboxItem,
 } from './core/outbox'
 import { normalizeUserTurns } from './core/messages'
+import { generateRecallNarrative } from './core/memory-narrative'
 import { isAnnotationOnlyUpdate } from './core/message-updates'
 import {
   approximateCity,
@@ -265,6 +266,8 @@ export default function App() {
   const [tools, setTools] = useState<McpToolInfo[]>([])
   const [toolErrors, setToolErrors] = useState<Record<string, string>>({})
   const [memories, setMemories] = useState<LedgerMemorySummary[]>([])
+  /** Bumped by refreshAll so pages can reload ledger-derived data even when list lengths do not change. */
+  const [memoryRefreshRevision, setMemoryRefreshRevision] = useState(0)
   /** Prompt XML for the active conversation, refreshed like `runChat` fetches it. */
   const [recallXml, setRecallXml] = useState('')
   const [bases, setBases] = useState<KnowledgeBase[]>([])
@@ -745,6 +748,7 @@ export default function App() {
       setMemories(memRows)
       setBases(baseRows)
       setServers(serverRows)
+      setMemoryRefreshRevision((value) => value + 1)
     } catch (e) {
       setError(String(e))
     }
@@ -1403,11 +1407,15 @@ export default function App() {
     let annotationMemories: AnnotationMemoryInput[] = []
     if (settings.enableMemory) {
       try {
-        const view = await api.memoryLedgerRecall({
-          query: '',
-          context: { conversation_id: targetId },
-          limit: 30,
-        })
+        const view = await api.memoryLedgerRecall(
+          {
+            query: '',
+            context: { conversation_id: targetId },
+            limit: 30,
+          },
+          true,
+          false,
+        )
         memoryXml = buildLedgerRecallXml(view)
         annotationMemories = view.items.slice(0, 8).map((item) => ({
           memoryId: item.memory_id,
@@ -1942,7 +1950,14 @@ export default function App() {
               // same memory snapshot. Failures are best-effort, never a chat banner.
               // If a memory tool already ran this turn, skip extraction entirely so
               // it cannot race the explicit tool writes.
-              void enqueueMemoryPipeline(convo, bgProvider, bgModel)
+              void enqueueMemoryPipeline(
+                convo,
+                bgProvider,
+                bgModel,
+                'global',
+                undefined,
+                settings.autoConfirmExtracted,
+              )
                 .then(() => refreshAll())
                 .catch(() => undefined)
             }
@@ -2650,11 +2665,15 @@ export default function App() {
     }
     let cancelled = false
     api
-      .memoryLedgerRecall({
-        query: '',
-        context: activeId ? { conversation_id: activeId } : {},
-        limit: 30,
-      })
+      .memoryLedgerRecall(
+        {
+          query: '',
+          context: activeId ? { conversation_id: activeId } : {},
+          limit: 30,
+        },
+        true,
+        false,
+      )
       .then((view) => {
         if (!cancelled) setRecallXml(buildLedgerRecallXml(view))
       })
@@ -3349,10 +3368,25 @@ export default function App() {
             candidateMemories={candidateMemories}
             uncertainMemories={uncertainMemories}
             refreshAll={refreshAll}
+            memoryRefreshRevision={memoryRefreshRevision}
             setNotice={setNotice}
             onOpenArchive={() => {
               setPage('history')
               setHistoryTab('memory')
+            }}
+            narrate={async (timeline) => {
+              const selection = findModelSelection(
+                settings,
+                settings.utilityModelId || settings.activeModelId,
+              )
+              if (!selection?.provider || !selection.model.model) {
+                throw new Error('请先在设置中配置模型')
+              }
+              return generateRecallNarrative(
+                timeline,
+                hydrateProvider(selection.provider),
+                selection.model.model,
+              )
             }}
           />
         )}

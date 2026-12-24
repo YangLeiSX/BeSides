@@ -48,6 +48,7 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   providerTools: [],
   enableMemory: true,
   enableMemoryTools: true,
+  autoConfirmExtracted: true,
   enableHistoryTool: true,
   autoCompact: true,
   compactThreshold: 0.7,

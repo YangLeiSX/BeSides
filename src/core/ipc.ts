@@ -127,11 +127,54 @@ export interface LedgerEvidenceRef {
   created_at: string
 }
 
+export interface LedgerEventNode {
+  event_id: string
+  content: string
+  scope: LedgerScope
+  occurred_at: string | null
+  created_at: string
+  updated_at: string
+  evidence_ids: string[]
+}
+
+export interface LedgerEventLink {
+  memory_id: string
+  event_id: string
+  kind: string
+  reason: string | null
+  source_ids: string[]
+  created_at: string
+}
+
+export interface LedgerContextEvent {
+  event_id: string
+  content: string
+  scope: LedgerScope
+  occurred_at: string | null
+  created_at: string
+  evidence_ids: string[]
+  evidence: LedgerEvidenceRef[]
+}
+
+export interface LedgerViewpointChange {
+  memory_id: string
+  from_version: number
+  to_version: number
+  from_content: string
+  to_content: string
+  effective_at: string
+  reason: string | null
+  source_ids: string[]
+  event_ids: string[]
+}
+
 export interface LedgerContextView {
   as_of: string
   items: LedgerContextItem[]
   conflicts: LedgerConflictItem[]
   evidence: LedgerEvidenceRef[]
+  events?: LedgerContextEvent[]
+  changes?: LedgerViewpointChange[]
 }
 
 export interface LedgerMemoryDetail {
@@ -152,6 +195,8 @@ export interface LedgerMemoryDetail {
     created_at: string
   }>
   events: Array<Record<string, unknown>>
+  event_links?: LedgerEventLink[]
+  event_nodes?: LedgerEventNode[]
 }
 
 export interface LedgerFeedbackResult {
@@ -523,7 +568,12 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
         items: [],
         conflicts: [],
         evidence: [],
+        events: [],
+        changes: [],
       } as T
+    case 'memory_ledger_events':
+      return [] as T
+    case 'memory_ledger_propose_event':
     case 'memory_ledger_detail':
     case 'memory_ledger_propose':
     case 'memory_ledger_feedback':
@@ -660,10 +710,25 @@ export const api = {
   },
   memoryLedgerDetail: (memoryId: string) =>
     call<LedgerMemoryDetail>('memory_ledger_detail', { memoryId }),
-  memoryLedgerRecall: (query: Record<string, unknown>) =>
-    call<LedgerContextView>('memory_ledger_recall', { query }),
-  memoryLedgerPropose: (input: Record<string, unknown>) =>
-    call<LedgerProposeOutcome>('memory_ledger_propose', { input }),
+  memoryLedgerRecall: (query: Record<string, unknown>, expand = false, includeEvents = true) =>
+    call<LedgerContextView>('memory_ledger_recall', { query, expand, includeEvents }),
+  memoryLedgerProposeEvent: (input: Record<string, unknown>) =>
+    call<{ outcome: 'created' | 'duplicate'; event_id?: string; existing_event_id?: string }>(
+      'memory_ledger_propose_event',
+      { input },
+    ),
+  memoryLedgerEvents: (limit?: number) =>
+    call<LedgerEventNode[]>('memory_ledger_events', { limit: limit ?? null }),
+  memoryLedgerPropose: (
+    input: Record<string, unknown>,
+    eventIds: string[] = [],
+    autoActivate = false,
+  ) =>
+    call<LedgerProposeOutcome>('memory_ledger_propose', {
+      input,
+      eventIds,
+      autoActivate,
+    }),
   memoryLedgerFeedback: (
     input: Record<string, unknown>,
     actor: 'user' | 'agent_tool' = 'user',

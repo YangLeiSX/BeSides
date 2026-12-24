@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeActions, parseActions, parseExtracted, parseGatekeeper } from '../src/core/memory-pipeline'
+import {
+  normalizeActions,
+  parseActions,
+  parseEventItems,
+  parseGatekeeper,
+} from '../src/core/memory-pipeline'
 
 describe('memory pipeline parsers', () => {
   it('parses gatekeeper XML with tolerance', () => {
@@ -8,13 +13,23 @@ describe('memory pipeline parsers', () => {
     expect(parseGatekeeper('garbage')).toBe(false)
   })
 
-  it('extracts untyped ledger candidates and tolerates legacy type attributes', () => {
-    const text =
-      '<extracted><item>用户叫 Bob</item><item type="workflow">偏好简洁</item><item>  </item></extracted>'
-    expect(parseExtracted(text)).toEqual([
-      { content: '用户叫 Bob' },
-      { content: '偏好简洁' },
+  it('parses event-layer JSON and drops unusable or untraceable events', () => {
+    const allowed = new Set(['u1', 'u2'])
+    const text = JSON.stringify({
+      events: [
+        { content: '用户提到更换了工作', evidence: ['u1'] },
+        { content: '用户说昨晚只睡了 4 小时', evidence: ['u2', 'missing'] },
+        { content: '  ', evidence: ['u1'] },
+        { content: '助手总结了内容', evidence: [] },
+        { content: '用户提到更换了工作', evidence: ['u1'] },
+      ],
+    })
+    expect(parseEventItems(text, allowed)).toEqual([
+      { content: '用户提到更换了工作', evidence: ['u1'] },
+      { content: '用户说昨晚只睡了 4 小时', evidence: ['u2'] },
     ])
+    expect(parseEventItems('not json', allowed)).toEqual([])
+    expect(parseEventItems('{"events":[]}', allowed)).toEqual([])
   })
 
   it('parses smart-add JSON decisions', () => {

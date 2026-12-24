@@ -3712,3 +3712,86 @@ html[data-hs-layer="on"] .source-row {
 html[data-hs-layer="off"] .source-row {
   display: none;
 }
+
+/* ---- Memory ledger: detail timeline, event layer and review narrative ---- */
+
+.memory-item {
+  flex-wrap: wrap;
+}
+
+.memory-detail {
+  flex: 1 1 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.memory-detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.memory-detail-block > b {
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.memory-detail-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.memory-quote {
+  margin: 0;
+  padding: 2px 0 2px 10px;
+  border-left: 1px solid var(--line-strong);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.memory-review {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.memory-change {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.memory-change-diff {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.memory-narrative {
+  margin: 4px 0 0;
+  padding: 12px 14px;
+  border-left: 2px solid var(--accent-line);
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+}

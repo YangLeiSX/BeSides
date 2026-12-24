@@ -26,15 +26,20 @@ const messages: Message[] = [
   { id: 'u', role: 'user', parts: [{ type: 'text', text: '我叫 Bob' }], createdAt: 0 },
 ]
 
-function script(actions: string, extracted = '<item type="identity">用户叫 Bob</item>') {
+const defaultEvents = JSON.stringify({
+  events: [{ content: '用户叫 Bob', evidence: ['u'] }],
+})
+
+function script(actions: string, eventsJson = defaultEvents) {
   mockedComplete
     .mockResolvedValueOnce('<gate><user_memory>true</user_memory></gate>')
-    .mockResolvedValueOnce(`<extracted>${extracted}</extracted>`)
+    .mockResolvedValueOnce(eventsJson)
     .mockResolvedValueOnce(actions)
 }
 
-function store(existing: Array<Record<string, unknown>> = []) {
+function store(existing: Array<Record<string, unknown>> = [], withEvents = true) {
   const proposals: Array<Record<string, unknown>> = []
+  const events: Array<Record<string, unknown>> = []
   const api: MemoryStore = {
     listActiveMemories: async () => existing,
     proposeMemory: async (input) => {
@@ -42,8 +47,16 @@ function store(existing: Array<Record<string, unknown>> = []) {
       const kind = input.relations?.[0]?.kind
       return { outcome: kind === 'supports' ? 'reinforced' : 'created' }
     },
+    ...(withEvents
+      ? {
+          proposeEvent: async (input: { content: string; evidence_ids: string[] }) => {
+            events.push(input)
+            return { outcome: 'created', event_id: `ev-${events.length}` }
+          },
+        }
+      : {}),
   }
-  return { proposals, api }
+  return { proposals, events, api }
 }
 
 const target = {
@@ -65,6 +78,7 @@ describe('memory Smart Add actions mapped to ledger proposals', () => {
         content: '用户叫 Bob',
         evidence_ids: ['u'],
         relations: [{ target_memory_id: 't1', kind: 'supports' }],
+        event_ids: ['ev-1'],
       },
     ])
   })
@@ -85,6 +99,8 @@ describe('memory Smart Add actions mapped to ledger proposals', () => {
         content: '新名字',
         evidence_ids: ['u'],
         relations: [{ target_memory_id: 't1', kind: 'contradicts' }],
+        event_ids: ['ev-1'],
+        auto_activate: false,
       },
     ])
   })
@@ -101,8 +117,33 @@ describe('memory Smart Add actions mapped to ledger proposals', () => {
     script('[{"index":0,"action":"NEW","content":"用户叫 Bob"}]')
     expect(await runMemoryPipeline(messages, cfg, 'm', 'global', s.api)).toBe(1)
     expect(s.proposals).toEqual([
-      { content: '用户叫 Bob', evidence_ids: ['u'], confidence: 0.5 },
+      {
+        content: '用户叫 Bob',
+        evidence_ids: ['u'],
+        confidence: 0.5,
+        event_ids: ['ev-1'],
+        auto_activate: true,
+      },
     ])
+    expect(s.events).toEqual([{ content: '用户叫 Bob', evidence_ids: ['u'] }])
+  })
+
+  it('keeps contradicting viewpoints for manual confirmation even when auto-confirm is on', async () => {
+    const s = store([target])
+    script('[{"index":0,"action":"CONTRADICT","target":0,"content":"新名字"}]')
+    expect(await runMemoryPipeline(messages, cfg, 'm', 'global', s.api, false)).toBe(1)
+    expect(s.proposals[0].auto_activate).toBe(false)
+  })
+
+  it('does not persist events that do not match this turn evidence', async () => {
+    const s = store()
+    script(
+      '[{"index":0,"action":"NEW","content":"用户叫 Bob"}]',
+      JSON.stringify({ events: [{ content: '用户叫 Bob', evidence: ['other-turn'] }] }),
+    )
+    expect(await runMemoryPipeline(messages, cfg, 'm', 'global', s.api)).toBe(0)
+    expect(s.events).toEqual([])
+    expect(s.proposals).toEqual([])
   })
 
   it('fails closed when Smart Add returns no usable decisions', async () => {
@@ -139,12 +180,23 @@ describe('memory Smart Add actions mapped to ledger proposals', () => {
       { id: 'a-new', role: 'assistant', parts: [{ type: 'text', text: '记下了' }], createdAt: 3 },
     ]
     const s = store()
-    script('[{"index":0,"action":"NEW","content":"用户喜欢喝茶"}]', '<item>用户喜欢喝茶</item>')
+    script(
+      '[{"index":0,"action":"NEW","content":"用户喜欢喝茶"}]',
+      JSON.stringify({
+        events: [{ content: '用户提到自己喜欢喝茶', evidence: ['u-new'] }],
+      }),
+    )
     expect(await runMemoryPipeline(long, cfg, 'm', 'global', s.api)).toBe(1)
     expect(mockedComplete.mock.calls[0][0]).not.toContain('旧的对话')
     expect(mockedComplete.mock.calls[0][0]).toContain('新消息')
     expect(s.proposals).toEqual([
-      { content: '用户喜欢喝茶', evidence_ids: ['u-new', 'a-new'], confidence: 0.5 },
+      {
+        content: '用户喜欢喝茶',
+        evidence_ids: ['u-new'],
+        confidence: 0.5,
+        event_ids: ['ev-1'],
+        auto_activate: true,
+      },
     ])
   })
 
@@ -152,10 +204,25 @@ describe('memory Smart Add actions mapped to ledger proposals', () => {
     const s = store()
     script(
       '[{"index":0,"action":"NEW","content":"用户叫 Bob"}]',
-      '<item>用户的密码是 hunter2</item><item>下一步计划是写测试</item><item>用户叫 Bob</item>',
+      JSON.stringify({
+        events: [
+          { content: '用户的密码是 hunter2', evidence: ['u'] },
+          { content: '下一步计划是写测试', evidence: ['u'] },
+          { content: '用户叫 Bob', evidence: ['u'] },
+        ],
+      }),
     )
     expect(await runMemoryPipeline(messages, cfg, 'm', 'global', s.api)).toBe(1)
-    expect(s.proposals).toEqual([{ content: '用户叫 Bob', evidence_ids: ['u'], confidence: 0.5 }])
+    expect(s.proposals).toEqual([
+      {
+        content: '用户叫 Bob',
+        evidence_ids: ['u'],
+        confidence: 0.5,
+        event_ids: ['ev-1'],
+        auto_activate: true,
+      },
+    ])
+    expect(s.events).toEqual([{ content: '用户叫 Bob', evidence_ids: ['u'] }])
     expect(mockedComplete.mock.calls[2][0]).not.toContain('密码')
     expect(mockedComplete.mock.calls[2][0]).not.toContain('下一步计划')
   })
@@ -207,7 +274,12 @@ describe('memory content guards', () => {
     const s = store()
     script(
       '[{"index":0,"action":"NEW","content":{"bad":true}},{"index":1,"action":"NEW","content":"用户爱喝乌龙茶"}]',
-      '<item>用户叫 Bob</item><item>用户爱喝乌龙茶</item>',
+      JSON.stringify({
+        events: [
+          { content: '用户叫 Bob', evidence: ['u'] },
+          { content: '用户提到自己爱喝乌龙茶', evidence: ['u'] },
+        ],
+      }),
     )
     expect(await runMemoryPipeline(messages, cfg, 'm', 'global', s.api)).toBe(2)
   })

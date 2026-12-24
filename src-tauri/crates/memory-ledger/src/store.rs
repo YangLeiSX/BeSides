@@ -3,7 +3,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::domain::{
-    normalize_content, Actor, EventAction, EventPayload, EventRecord, MemoryStatus, Scope,
+    normalize_content, Actor, EventAction, EventLink, EventNode, EventPayload, EventRecord,
+    MemoryEventLink, MemoryStatus, RelationKind, Scope,
 };
 use crate::error::LedgerError;
 
@@ -82,6 +83,37 @@ CREATE TABLE IF NOT EXISTS memory_relations (
     kind TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (from_memory_id, to_memory_id, kind)
+);
+
+-- Layer 1b: factual events extracted from conversation evidence (no judgements).
+CREATE TABLE IF NOT EXISTS event_nodes (
+    event_id TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    normalized_content TEXT NOT NULL,
+    scope_kind TEXT NOT NULL,
+    scope_key TEXT,
+    occurred_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_evidence (
+    event_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (event_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_nodes_norm ON event_nodes(normalized_content, scope_kind);
+
+-- Edges from layer-2 viewpoints (memories) to layer-1b events.
+CREATE TABLE IF NOT EXISTS memory_event_edges (
+    memory_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    reason TEXT,
+    source_ids TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (memory_id, event_id, kind)
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
@@ -282,6 +314,7 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                 confidence,
                 user_explicit,
                 relations,
+                events,
             } = payload_of(ev)?
             else {
                 return Err(LedgerError::Storage("payload mismatch for propose".into()));
@@ -334,6 +367,15 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                     params![ev.memory_id, rel.target_memory_id, rel.kind.as_str(), now_str],
                 )?;
             }
+            for link in &events {
+                link_memory_events(
+                    conn,
+                    &ev.memory_id,
+                    std::slice::from_ref(link),
+                    None,
+                    &now_str,
+                )?;
+            }
             refresh_fts(conn, &ev.memory_id, &content)?;
         }
         EventAction::Activate => {
@@ -381,6 +423,7 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                 valid_from,
                 valid_to,
                 confidence,
+                from_candidate_id,
             } = payload_of(ev)?
             else {
                 return Err(LedgerError::Storage("payload mismatch for revise".into()));
@@ -480,9 +523,32 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                     ev.memory_id,
                 ],
             )?;
+            if let Some(candidate_id) = from_candidate_id {
+                // Adopting a contradicting candidate: the candidate becomes the
+                // superseded predecessor of the revised viewpoint, and the new
+                // viewpoint inherits the candidate's event-layer links.
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_relations (from_memory_id, to_memory_id, kind, created_at)
+                     VALUES (?1, ?2, 'supersedes', ?3)",
+                    params![candidate_id, ev.memory_id, now_str],
+                )?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_event_edges
+                        (memory_id, event_id, kind, reason, source_ids, created_at)
+                     SELECT ?1, e.event_id, e.kind, e.reason, e.source_ids, ?2
+                     FROM memory_event_edges e
+                     JOIN event_nodes n ON n.event_id = e.event_id
+                     WHERE e.memory_id = ?3",
+                    params![ev.memory_id, now_str, candidate_id],
+                )?;
+            }
         }
         EventAction::Reinforce => {
-            let EventPayload::Reinforce { confidence_delta } = payload_of(ev)? else {
+            let EventPayload::Reinforce {
+                confidence_delta,
+                events,
+            } = payload_of(ev)?
+            else {
                 return Err(LedgerError::Storage(
                     "payload mismatch for reinforce".into(),
                 ));
@@ -504,6 +570,13 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                     params![ev.memory_id, sid],
                 )?;
             }
+            link_memory_events(
+                conn,
+                &ev.memory_id,
+                &events,
+                Some("corroborated by extracted event"),
+                &now_str,
+            )?;
             let new_confidence = (m.confidence + confidence_delta).clamp(0.0, 1.0);
             conn.execute(
                 "UPDATE memories SET confidence = ?1, updated_at = ?2 WHERE memory_id = ?3",
@@ -651,6 +724,10 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                 [&ev.memory_id],
             )?;
             conn.execute(
+                "DELETE FROM memory_event_edges WHERE memory_id = ?1",
+                [&ev.memory_id],
+            )?;
+            conn.execute(
                 "DELETE FROM memories_fts WHERE memory_id = ?1",
                 [&ev.memory_id],
             )?;
@@ -713,4 +790,160 @@ pub(crate) fn read_events(
         });
     }
     Ok(out)
+}
+
+pub(crate) fn event_evidence_ids(
+    conn: &Connection,
+    event_id: &str,
+) -> Result<Vec<String>, LedgerError> {
+    let mut stmt = conn
+        .prepare("SELECT message_id FROM event_evidence WHERE event_id = ?1 ORDER BY message_id")?;
+    let rows = stmt.query_map([event_id], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+type EventRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+);
+
+pub(crate) fn load_event_node(
+    conn: &Connection,
+    event_id: &str,
+) -> Result<Option<EventNode>, LedgerError> {
+    let raw: Option<EventRow> = conn
+        .query_row(
+            "SELECT event_id, content, scope_kind, scope_key, occurred_at, created_at, updated_at
+             FROM event_nodes WHERE event_id = ?1",
+            [event_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((event_id, content, scope_kind, scope_key, occurred_at, created_at, updated_at)) = raw
+    else {
+        return Ok(None);
+    };
+    Ok(Some(EventNode {
+        evidence_ids: event_evidence_ids(conn, &event_id)?,
+        event_id,
+        content,
+        scope: Scope::from_parts(&scope_kind, scope_key.as_deref())?,
+        occurred_at: parse_opt_ts(occurred_at)?,
+        created_at: parse_ts(&created_at)?,
+        updated_at: parse_ts(&updated_at)?,
+    }))
+}
+
+pub(crate) fn memory_event_links(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Vec<MemoryEventLink>, LedgerError> {
+    let mut stmt = conn.prepare(
+        "SELECT memory_id, event_id, kind, reason, source_ids, created_at
+         FROM memory_event_edges WHERE memory_id = ?1
+         ORDER BY created_at ASC, event_id ASC, kind ASC",
+    )?;
+    let rows = stmt.query_map([memory_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (memory_id, event_id, kind, reason, source_ids, created_at) = row?;
+        let source_ids: Vec<String> = serde_json::from_str(&source_ids)?;
+        out.push(MemoryEventLink {
+            memory_id,
+            event_id,
+            kind: RelationKind::parse(&kind)?,
+            reason,
+            source_ids,
+            created_at: parse_ts(&created_at)?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn event_nodes_for_memory(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Vec<EventNode>, LedgerError> {
+    let event_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT event_id FROM memory_event_edges
+             WHERE memory_id = ?1 ORDER BY event_id",
+        )?;
+        let rows = stmt.query_map([memory_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut out = Vec::new();
+    for event_id in event_ids {
+        if let Some(node) = load_event_node(conn, &event_id)? {
+            out.push(node);
+        }
+    }
+    Ok(out)
+}
+
+/// Insert viewpoint→event edges from an event payload. Missing event nodes are
+/// skipped so a replay after `purge_conversation` cannot resurrect dangling
+/// edges from historical Propose/Reinforce events.
+pub(crate) fn link_memory_events(
+    conn: &Connection,
+    memory_id: &str,
+    events: &[EventLink],
+    reason: Option<&str>,
+    now_str: &str,
+) -> Result<(), LedgerError> {
+    for link in events {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM event_nodes WHERE event_id = ?1",
+                [&link.event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            continue;
+        }
+        let edge_sources: Vec<String> = event_evidence_ids(conn, &link.event_id)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_event_edges
+                (memory_id, event_id, kind, reason, source_ids, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                memory_id,
+                link.event_id,
+                link.kind.as_str(),
+                reason,
+                serde_json::to_string(&edge_sources)?,
+                now_str,
+            ],
+        )?;
+    }
+    Ok(())
 }

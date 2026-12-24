@@ -53,6 +53,18 @@ export function buildLedgerRecallXml(view: LedgerContextView): string {
       .join('\n')
     blocks.push(`<memory_conflicts>\n${conflicts}\n</memory_conflicts>`)
   }
+  if (view.changes && view.changes.length > 0) {
+    const changes = view.changes
+      .map((change) => {
+        const quotes = (view.evidence ?? [])
+          .filter((ref) => change.source_ids.includes(ref.message_id))
+          .map((ref) => `${ref.role}: ${ref.content.slice(0, 120)}`)
+          .join(' | ')
+        return `<change memory_id="${escapeMemoryXml(change.memory_id)}" from_v="${change.from_version}" to_v="${change.to_version}" at="${escapeMemoryXml(change.effective_at)}">${escapeMemoryXml(change.from_content)} → ${escapeMemoryXml(change.to_content)}${change.reason ? `；原因：${escapeMemoryXml(change.reason)}` : ''}${quotes ? `；原文：${escapeMemoryXml(quotes)}` : ''}</change>`
+      })
+      .join('\n')
+    blocks.push(`<memory_changes>\n${changes}\n</memory_changes>`)
+  }
   return blocks.length > 0 ? `<user_profile>\n${blocks.join('\n')}\n</user_profile>` : ''
 }
 
@@ -62,36 +74,42 @@ export const GATEKEEPER_PROMPT = `你是记忆分类器。判断下面的对话�
 对话：
 {{conversation}}`
 
-export const EXTRACT_PROMPT = `从对话中提取值得长期记住的用户信息，每条写成第三人称完整中文句子。
-只提取用户本人明确说出的稳定事实、偏好、身份或长期约束；不要从助手回答、工具结果或你的推测中提取。
-最多 10 条；只提取本轮新出现或发生变化的事实，不要重复已有记忆，不要复述技术问答内容。
-不要提取敏感信息（密码、密钥、令牌、证件、银行卡）、文件路径、邮箱或临时任务状态（待办、进度、下一步、进行中）。
-输出严格 XML：
-<extracted><item>...</item>...</extracted>
+/**
+ * Layer 1b extraction: factual events only, each citing the conversation
+ * message ids it came from. No judgements, preferences or advice here.
+ */
+export const EVENT_EXTRACT_PROMPT = `你是对话事件抽取器。只记录本轮对话里发生的事实性事件：
+- 只写中性的第三人称事件描述，例如“用户提到 12 月 20 日更换了工作”“用户说昨晚只睡了 4 小时”。
+- 不要写判断、评价、偏好结论、建议或推测；不要复述助手的回答内容。
+- 每条事件必须引用来源消息 id（方括号里的 id，只能取对话中出现过的）。
+- 同一件事只写一条；一次性寒暄、纯技术问答、助手自我介绍不是事件。
+- 最多 8 条；没有事件就返回 {"events":[]}。
+- 不要记录密码、密钥、令牌、证件、银行卡、文件路径、邮箱。
 
-已有记忆：
-{{existingMemory}}
+只输出严格 JSON：
+{"events":[{"content":"事件描述","evidence":["消息id"]}]}
 
-对话：
+本轮对话（每行开头的 [id] 是证据 id）：
 {{conversation}}`
 
-export const SMART_ADD_BATCH_PROMPT = `你在维护用户的长期记忆（候选需要用户确认后才会生效，历史版本与证据会保留）。
-对每条新信息判断相对已有记忆的动作：
-- NEW：已有记忆里没有这个事实
-- SUPPORT：与某条已有记忆是同一事实，或提供新证据 / 补充细节（会强化已有记忆的证据，不改写用户确认的内容）
-- CONTRADICT：与某条已有记忆矛盾（改名、换了工具、纠正错误等；会生成待确认候选并标记冲突）
-- SKIP：重复、临时上下文、没有长期价值
+export const SMART_ADD_BATCH_PROMPT = `你在维护用户的长期观点画像（观点是会影响未来行动的判断、偏好或约束，从事件中提炼，不是事件复述）。
+对每条新事件判断相对已有观点的动作：
+- NEW：事件里有一个会影响后续行动的新观点/偏好/长期约束，且已有观点里没有
+- SUPPORT：事件与某条已有观点是同一取向，提供新证据 / 补充细节（会强化已有观点的证据，不改写用户确认的内容）
+- CONTRADICT：事件显示某条已有观点已经改变或与旧观点矛盾（换工具、改名、纠正错误等；会生成待确认候选并标记冲突）
+- SKIP：事件本身不产生会影响未来行动的观点（一次性经历、情绪波动、技术问答事实、临时任务状态）
+只从事件中提炼观点；不要从已有观点或推测里补全事件没说的内容。content 写成第三人称完整中文句子。
 
-已有记忆（target 填这里的 i）：
+已有观点（target 填这里的 i）：
 {{entriesText}}
 
-新信息：
+新事件（index 填这里的 i）：
 {{itemsText}}
 
-只输出 JSON 数组，每项 {"index": 新信息序号, "action": "...", "target": 已有记忆的 i, "content": "..."}。
+只输出 JSON 数组，每项 {"index": 事件序号, "action": "...", "target": 已有观点的 i, "content": "..."}。
 index 和 target 都是从 0 开始的整数下标（已给出 JSON 数组的 i，不是 1-based）。
 SUPPORT / CONTRADICT 必须给 target；找不到对应条目就用 SKIP，绝对不要猜。
-content 只在 NEW / SUPPORT / CONTRADICT 时给出，写成第三人称完整中文句子。`
+SKIP 可以不写 content。`
 
 export const MEMORY_CONTEXT_RULES_ZH = `你会收到 <user_profile> 中的 <user_memory> 条目，每条带 id、v（版本号）、date（最后更新日期）和 confidence（置信度）。
 - 时间敏感的内容以当前时间为准；不要把较早 date 的记忆当成现在的状态，必要时说明它记于哪天。
@@ -109,6 +127,7 @@ export const MEMORY_TOOL_RULES_ZH = `- 只有在用户明确说“记住”“�
   - “暂时不用 / 先别用”：调用 memory_archive（带 id 与 expectedVersion，软归档）。
   - 用户要求恢复归档或遗忘的记忆：只有当前对话已明确给出该记忆的 id 与 expectedVersion 时，才调用 memory_restore（带 id 与 expectedVersion）；<user_profile> 只含 active 条目，不要猜隐藏条目的 id/版本；不知道时告知用户到「历史与归档 → 记忆归档」恢复。
 - 只使用画像或当前对话中真实存在的 id 与版本，不要猜 id/版本；不要记录临时上下文、未确认的推测，或可以从历史消息查到的事实。“这只是这次，不是长期偏好”不要写成长期偏好，必要时用 memory_archive 收起旧条目。
+- 用户问“我以前怎么想 / 为什么改主意 / 观点怎么变成现在这样”时，调用 memory_timeline（只读，默认回看 7 天前）获取观点变化、原因、相关事件与原文出处，再据此回答；不要把时间线结果当成新记忆写回。
 - 工具返回 conflict（包括版本过期）时不要重复提交旧操作，明确告知用户记忆已被其他操作修改，请用户确认后再试；invalid 时只修正确定有误的参数，否则放弃并告知用户需要手动处理，不要循环重试。`
 
 export const MEMORY_RULES_ZH = `${MEMORY_CONTEXT_RULES_ZH}\n${MEMORY_TOOL_RULES_ZH}`

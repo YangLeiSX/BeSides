@@ -1,5 +1,5 @@
 import { api } from './ipc'
-import { EXTRACT_PROMPT, GATEKEEPER_PROMPT, SMART_ADD_BATCH_PROMPT } from './memory'
+import { EVENT_EXTRACT_PROMPT, GATEKEEPER_PROMPT, SMART_ADD_BATCH_PROMPT } from './memory'
 import { complete } from './providers/complete'
 import type { ProviderConfig } from './providers/types'
 import type { Message } from './types'
@@ -17,16 +17,43 @@ export function parseGatekeeper(text: string): boolean {
   return match?.[1]?.toLowerCase() === 'true'
 }
 
-/** Accepts `<item>…</item>` and tolerates a legacy `type="…"` attribute. */
-export function parseExtracted(text: string): Array<{ content: string }> {
-  const out: Array<{ content: string }> = []
-  const re = /<item(?:\s+type="[^"]*")?[^>]*>([\s\S]*?)<\/item>/g
-  let match: RegExpExecArray | null
-  while ((match = re.exec(text)) !== null) {
-    const content = match[1].trim()
-    if (content) out.push({ content })
+export interface ExtractedEvent {
+  content: string
+  evidence: string[]
+  eventId?: string
+}
+
+/** Parse the event-layer extractor's JSON (`{"events":[...]}`); malformed items are dropped. */
+export function parseEventItems(text: string, allowedIds?: Set<string>): ExtractedEvent[] {
+  const first = text.indexOf('{')
+  const last = text.lastIndexOf('}')
+  if (first < 0 || last <= first) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text.slice(first, last + 1))
+  } catch {
+    return []
   }
-  return out.slice(0, 10)
+  const raw = (parsed as { events?: unknown })?.events
+  if (!Array.isArray(raw)) return []
+  const out: ExtractedEvent[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    const content = typeof record.content === 'string' ? record.content.trim() : ''
+    if (content.length < 2) continue
+    const evidence = Array.isArray(record.evidence)
+      ? record.evidence
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0 && (!allowedIds || allowedIds.has(id)))
+      : []
+    if (evidence.length === 0) continue
+    if (out.some((existing) => existing.content === content)) continue
+    out.push({ content, evidence })
+    if (out.length >= 8) break
+  }
+  return out
 }
 
 export function parseActions(text: string): MemoryAction[] {
@@ -179,7 +206,14 @@ export interface MemoryStore {
     evidence_ids: string[]
     relations?: Array<{ target_memory_id: string; kind: string }>
     confidence?: number
+    event_ids?: string[]
+    auto_activate?: boolean
   }): Promise<{ outcome: string }>
+  /** Layer 1b: persist a factual event node. Optional for legacy/test stores. */
+  proposeEvent?(input: {
+    content: string
+    evidence_ids: string[]
+  }): Promise<{ outcome: string; event_id?: string; existing_event_id?: string }>
 }
 
 const ledgerStore: MemoryStore = {
@@ -187,7 +221,9 @@ const ledgerStore: MemoryStore = {
     (await api.memoryLedgerListAll({ status: 'active' })) as unknown as Array<
       Record<string, unknown>
     >,
-  proposeMemory: async (input) => api.memoryLedgerPropose(input),
+  proposeEvent: async (input) => api.memoryLedgerProposeEvent(input),
+  proposeMemory: async (input) =>
+    api.memoryLedgerPropose(input, input.event_ids ?? [], input.auto_activate ?? false),
 }
 
 const NO_REASONING = { reasoning: 'off' as const }
@@ -196,13 +232,13 @@ const EXTRACT_OPTS = { ...NO_REASONING, label: 'memory-extract' }
 const SMART_ADD_OPTS = { ...NO_REASONING, label: 'memory-smart-add' }
 
 /**
- * Background extraction pipeline mapped onto the memory ledger's dedicated
- * candidate path: Gatekeeper -> Extract -> Smart Add -> `propose_memory`.
+ * Background extraction pipeline mapped onto the memory ledger's layered model:
+ * Gatekeeper -> event extraction (L1b) -> Smart Add viewpoints (L2).
  *
- * Extracted items always become `candidate` memories and never overwrite or
- * archive user-confirmed memories. Supports reinforce the target; conflicts
- * create a candidate with a `contradicts` relation so the UI / recall exposes
- * the pair for user confirmation.
+ * NEW viewpoints without contradictions can auto-activate (still `extracted`
+ * provenance); CONTRADICT candidates always wait for the user. Supports
+ * reinforce the target; conflicts create a candidate with a `contradicts`
+ * relation so the UI / recall exposes the pair for user confirmation.
  */
 export async function runMemoryPipeline(
   messages: Message[],
@@ -210,35 +246,66 @@ export async function runMemoryPipeline(
   model: string,
   _scope: 'global' | 'assistant' = 'global',
   store: MemoryStore = ledgerStore,
+  autoConfirm = true,
 ): Promise<number> {
   if (messages.length === 0) return 0
   const turn = latestTurn(messages)
-  const convo = conversationText(turn)
 
   if (!(await runMemoryGatekeeper(turn, config, model))) return 0
 
   const existing = await store.listActiveMemories()
   const compact = compactMemories(existing)
-  const extracted = parseExtracted(
+  const turnIds = turn
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.id && m.id !== 'streaming')
+    .map((m) => m.id)
+  const allowedIds = new Set(turnIds)
+  if (allowedIds.size === 0) return 0
+
+  // Stage 1 (layer 1b): factual events with per-message evidence citations.
+  const labelled = turn
+    .filter((m) => allowedIds.has(m.id))
+    .map((m) => {
+      const text = m.parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
+      return `[${m.id}] ${m.role}: ${text}`
+    })
+    .join('\n')
+    .slice(-8000)
+  const extracted = parseEventItems(
     await complete(
-      fillPrompt(EXTRACT_PROMPT, {
-        existingMemory: JSON.stringify(compact),
-        conversation: convo,
-      }),
+      fillPrompt(EVENT_EXTRACT_PROMPT, { conversation: labelled }),
       config,
       model,
       1024,
       EXTRACT_OPTS,
     ),
+    allowedIds,
   ).filter((item) => isMemoryContentAllowed(item.content))
   if (extracted.length === 0) return 0
 
+  // Persist events; callers without an event layer (legacy/test stores) skip it.
+  if (store.proposeEvent) {
+    for (const event of extracted) {
+      try {
+        const result = await store.proposeEvent({
+          content: event.content,
+          evidence_ids: event.evidence,
+        })
+        event.eventId = result.event_id ?? result.existing_event_id
+      } catch {
+        event.eventId = undefined
+      }
+    }
+  }
+  const usable = extracted.filter((event) => event.eventId || !store.proposeEvent)
+  if (usable.length === 0) return 0
+
+  // Stage 2 (layer 2): viewpoints (judgements that may affect future actions).
   const decisions = normalizeActions(
     parseActions(
       await complete(
         fillPrompt(SMART_ADD_BATCH_PROMPT, {
           entriesText: JSON.stringify(compact),
-          itemsText: JSON.stringify(extracted.map((item, index) => ({ index, ...item }))),
+          itemsText: JSON.stringify(usable.map((item, index) => ({ index, content: item.content }))),
         }),
         config,
         model,
@@ -246,37 +313,34 @@ export async function runMemoryPipeline(
         SMART_ADD_OPTS,
       ),
     ),
-    extracted.length,
+    usable.length,
     compact.length,
   )
   // Fail closed: a malformed Smart Add response must not create duplicates.
   if (decisions.length === 0) return 0
 
-  // Every candidate must cite immutable conversation evidence ingested by the
-  // host's save path. Only the latest turn is cited; messages are stable ids
-  // supplied by BeSides.
-  const evidenceIds = turn
-    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.id && m.id !== 'streaming')
-    .map((m) => m.id)
-  if (evidenceIds.length === 0) return 0
-
+  const evidenceIds = turnIds
   let saved = 0
   for (const decision of decisions) {
-    const item = extracted[decision.index]
-    if (!item) continue
+    const event = usable[decision.index]
+    if (!event) continue
     const rawContent = typeof decision.content === 'string' ? decision.content.trim() : ''
-    const content = rawContent || item.content
+    const content = rawContent || event.content
     if (!isMemoryContentAllowed(content)) continue
     const target = decision.target !== undefined ? existing[decision.target] : undefined
     const targetId = target ? String(target.memory_id ?? target.id ?? '') : ''
+    const evidence = event.evidence.length > 0 ? event.evidence : evidenceIds
+    const eventIds = event.eventId ? [event.eventId] : []
 
     if (decision.action === 'SKIP') continue
     try {
       if (decision.action === 'NEW') {
         const result = await store.proposeMemory({
           content,
-          evidence_ids: evidenceIds,
+          evidence_ids: evidence,
           confidence: 0.5,
+          ...(eventIds.length > 0 ? { event_ids: eventIds } : {}),
+          auto_activate: autoConfirm,
         })
         if (result.outcome === 'created') saved += 1
         continue
@@ -285,8 +349,9 @@ export async function runMemoryPipeline(
         if (!targetId) continue
         const result = await store.proposeMemory({
           content,
-          evidence_ids: evidenceIds,
+          evidence_ids: evidence,
           relations: [{ target_memory_id: targetId, kind: 'supports' }],
+          ...(eventIds.length > 0 ? { event_ids: eventIds } : {}),
         })
         if (result.outcome === 'reinforced') saved += 1
         continue
@@ -295,8 +360,10 @@ export async function runMemoryPipeline(
         if (!targetId) continue
         const result = await store.proposeMemory({
           content,
-          evidence_ids: evidenceIds,
+          evidence_ids: evidence,
           relations: [{ target_memory_id: targetId, kind: 'contradicts' }],
+          ...(eventIds.length > 0 ? { event_ids: eventIds } : {}),
+          auto_activate: false,
         })
         if (result.outcome === 'created') saved += 1
         continue
@@ -313,8 +380,8 @@ export async function runMemoryPipeline(
 let pipelineQueue: Promise<unknown> = Promise.resolve()
 
 /**
- * Serialize background memory jobs. Extracted proposals are candidates, so the
- * queue mainly keeps duplicate proposals from racing across two quick turns.
+ * Serialize background memory jobs so two quick turns cannot duplicate events
+ * or viewpoint proposals. `autoConfirm` follows the user's setting.
  */
 export function enqueueMemoryPipeline(
   messages: Message[],
@@ -322,9 +389,12 @@ export function enqueueMemoryPipeline(
   model: string,
   scope: 'global' | 'assistant' = 'global',
   store: MemoryStore = ledgerStore,
+  autoConfirm = true,
 ): Promise<number> {
   const snapshot = [...messages]
-  const task = pipelineQueue.then(() => runMemoryPipeline(snapshot, config, model, scope, store))
+  const task = pipelineQueue.then(() =>
+    runMemoryPipeline(snapshot, config, model, scope, store, autoConfirm),
+  )
   pipelineQueue = task.then(
     () => undefined,
     () => undefined,

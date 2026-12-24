@@ -807,6 +807,8 @@ pub fn run() {
             memory::memory_ledger_list,
             memory::memory_ledger_detail,
             memory::memory_ledger_recall,
+            memory::memory_ledger_propose_event,
+            memory::memory_ledger_events,
             memory::memory_ledger_propose,
             memory::memory_ledger_feedback,
             memory::memory_ledger_archive,

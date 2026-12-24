@@ -1,4 +1,5 @@
 import { api } from './ipc'
+import { buildRecallTimeline, formatRecallTimeline } from './memory-narrative'
 import type { ToolSchema } from './types'
 
 export const MEMORY_TOOL_NAMES = [
@@ -7,6 +8,7 @@ export const MEMORY_TOOL_NAMES = [
   'memory_forget',
   'memory_archive',
   'memory_restore',
+  'memory_timeline',
 ] as const
 export type MemoryToolName = (typeof MEMORY_TOOL_NAMES)[number]
 
@@ -97,6 +99,20 @@ export const MEMORY_TOOL_SCHEMAS: ToolSchema[] = [
       required: ['id', 'expectedVersion'],
     },
   },
+  {
+    name: 'memory_timeline',
+    description:
+      '回看某个时间点至今的观点变化、原因、相关事件与原文出处（只读）。' +
+      '当用户问“我以前怎么想/为什么改主意/我的观点怎么变成这样”时调用；' +
+      'as_of 是可选 ISO 时间点（默认 7 天前）。返回结构化时间线，不要把它当作新的记忆写入。',
+    parameters: {
+      type: 'object',
+      properties: {
+        as_of: { type: 'string', description: 'ISO 8601 时间点，例如 2026-12-20T00:00:00Z' },
+        query: { type: 'string', description: '可选的主题关键词，留空表示全部观点' },
+      },
+    },
+  },
 ]
 
 /** Map a ledger/Tauri rejection onto the status the prompt tells the model to handle. */
@@ -138,6 +154,31 @@ export async function runMemoryTool(
   name: string,
   args: Record<string, unknown>,
 ): Promise<string> {
+  if (name === 'memory_timeline') {
+    const rawAsOf = String(args.as_of ?? '').trim()
+    const parsedAsOf = rawAsOf ? Date.parse(rawAsOf) : NaN
+    const asOf = Number.isFinite(parsedAsOf)
+      ? new Date(parsedAsOf).toISOString()
+      : new Date(Date.now() - 7 * 86_400_000).toISOString()
+    const query = String(args.query ?? '').trim()
+    try {
+      const view = await api.memoryLedgerRecall({ query, as_of: asOf, limit: 30 }, true, true)
+      const timeline = formatRecallTimeline(buildRecallTimeline(view))
+      return JSON.stringify({
+        action: 'timeline',
+        as_of: view.as_of,
+        changes: view.changes?.length ?? 0,
+        timeline: timeline || '所选时间点至今没有观点变化记录。',
+        viewpoints: view.items.map((item) => ({
+          id: item.memory_id,
+          v: item.version,
+          content: item.content.length > 120 ? `${item.content.slice(0, 120)}…` : item.content,
+        })),
+      })
+    } catch (e) {
+      return memoryToolFailure('timeline', e)
+    }
+  }
   const expectedVersion = expectedVersionArg(args)
   if (name === 'memory_save') {
     const content = String(args.content ?? '').trim()

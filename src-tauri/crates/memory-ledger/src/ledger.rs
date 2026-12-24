@@ -7,10 +7,11 @@ use uuid::Uuid;
 
 use crate::clock::{Clock, SystemClock};
 use crate::domain::{
-    normalize_content, Actor, CandidateInput, ContextView, EventAction, EventPayload, EventRecord,
-    EvidenceRef, FeedbackInput, FeedbackResult, IngestResult, IngestTurnInput, LegacyMemoryInput,
-    ListMemoriesQuery, MemoryDetail, MemoryRelation, MemoryStatus, MemorySummary, MemoryVersion,
-    ProposeOutcome, RecallQuery, RelationKind, Scope,
+    normalize_content, Actor, CandidateInput, ContextView, EventAction, EventInput, EventLink,
+    EventNode, EventPayload, EventRecord, EvidenceRef, FeedbackInput, FeedbackResult, IngestResult,
+    IngestTurnInput, LegacyMemoryInput, ListMemoriesQuery, MemoryDetail, MemoryRelation,
+    MemoryStatus, MemorySummary, MemoryVersion, ProposeEventOutcome, ProposeOutcome, RecallQuery,
+    RelationKind, Scope,
 };
 use crate::error::LedgerError;
 use crate::extract::{ConversationSnapshot, EvidenceMessage};
@@ -348,15 +349,128 @@ impl Ledger {
     }
 
     // ------------------------------------------------------------------
+    // Layer 1b: event nodes (factual, extracted, no judgements)
+    // ------------------------------------------------------------------
+
+    /// Record a factual event extracted from conversation evidence. Events
+    /// never carry judgements; the same normalized content + scope within a
+    /// 7-day window is treated as the same event.
+    pub fn propose_event(&mut self, input: EventInput) -> Result<ProposeEventOutcome, LedgerError> {
+        let content = input.content.trim().to_string();
+        if content.chars().count() < 2 || content.chars().count() > 1000 {
+            return Err(LedgerError::InvalidInput(
+                "event content must be between 2 and 1000 characters".into(),
+            ));
+        }
+        if input.evidence_ids.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "propose_event requires at least one evidence_id".into(),
+            ));
+        }
+        ensure_messages_exist(&self.conn, &input.evidence_ids)?;
+        let scope = input.scope.unwrap_or_default();
+        validate_scope(&scope)?;
+        let now = self.clock.now();
+        let normalized = normalize_content(&content);
+        let window_start = now - chrono::Duration::days(7);
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT event_id FROM event_nodes
+                 WHERE normalized_content = ?1 AND scope_kind = ?2
+                   AND ((scope_key IS NULL AND ?3 IS NULL) OR scope_key = ?3)
+                   AND created_at >= ?4
+                 ORDER BY created_at ASC, event_id ASC LIMIT 1",
+                params![
+                    normalized,
+                    scope.kind(),
+                    scope.key(),
+                    store::format_ts(window_start)
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing_event_id) = existing {
+            return Ok(ProposeEventOutcome::Duplicate { existing_event_id });
+        }
+        let event_id = Uuid::now_v7().to_string();
+        let now_str = store::format_ts(now);
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO event_nodes (event_id, content, normalized_content, scope_kind,
+                scope_key, occurred_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                event_id,
+                content,
+                normalized,
+                scope.kind(),
+                scope.key(),
+                input.occurred_at.map(store::format_ts),
+                now_str,
+            ],
+        )?;
+        for message_id in &input.evidence_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO event_evidence (event_id, message_id) VALUES (?1, ?2)",
+                params![event_id, message_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ProposeEventOutcome::Created { event_id })
+    }
+
+    pub fn list_event_nodes(&self, limit: Option<usize>) -> Result<Vec<EventNode>, LedgerError> {
+        let limit = limit.unwrap_or(50).clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id FROM event_nodes ORDER BY created_at DESC, event_id ASC LIMIT ?1",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([limit], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(node) = store::load_event_node(&self.conn, &id)? {
+                out.push(node);
+            }
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------
     // Extraction candidates
     // ------------------------------------------------------------------
 
     pub fn propose_memory(&mut self, input: CandidateInput) -> Result<ProposeOutcome, LedgerError> {
+        self.propose_memory_linked(input, Vec::new(), false)
+    }
+
+    /// Propose an extracted viewpoint. `event_ids` attach the layer-1b events
+    /// this viewpoint was derived from (their quoted evidence also becomes the
+    /// candidate's evidence). `auto_activate` confirms a non-contradicting
+    /// candidate immediately as an `extracted` viewpoint (Phase 0).
+    pub fn propose_memory_linked(
+        &mut self,
+        input: CandidateInput,
+        event_ids: Vec<String>,
+        auto_activate: bool,
+    ) -> Result<ProposeOutcome, LedgerError> {
+        let mut input = input;
         let content = input.content.trim().to_string();
         if content.is_empty() {
             return Err(LedgerError::InvalidInput(
                 "content must not be empty".into(),
             ));
+        }
+        for event_id in &event_ids {
+            if store::load_event_node(&self.conn, event_id)?.is_none() {
+                return Err(LedgerError::NotFound(format!("event {event_id}")));
+            }
+            for message_id in store::event_evidence_ids(&self.conn, event_id)? {
+                if !input.evidence_ids.contains(&message_id) {
+                    input.evidence_ids.push(message_id);
+                }
+            }
         }
         if input.evidence_ids.is_empty() {
             return Err(LedgerError::InvalidInput(
@@ -425,6 +539,13 @@ impl Ledger {
                     reason: Some("directed support from extracted proposal".into()),
                     payload: EventPayload::Reinforce {
                         confidence_delta: 0.05,
+                        events: event_ids
+                            .iter()
+                            .map(|event_id| EventLink {
+                                event_id: event_id.clone(),
+                                kind: RelationKind::Supports,
+                            })
+                            .collect(),
                     },
                 });
             }
@@ -461,6 +582,7 @@ impl Ledger {
             None => 0.5,
         };
         let memory_id = Uuid::now_v7().to_string();
+        let has_contradiction = others.iter().any(|h| h.kind == RelationKind::Contradicts);
         let relations = others
             .into_iter()
             .map(|h| crate::domain::RelationLink {
@@ -468,7 +590,14 @@ impl Ledger {
                 kind: h.kind,
             })
             .collect();
-        self.commit_drafts(vec![EventDraft {
+        let event_links: Vec<EventLink> = event_ids
+            .iter()
+            .map(|event_id| EventLink {
+                event_id: event_id.clone(),
+                kind: RelationKind::Supports,
+            })
+            .collect();
+        let mut drafts = vec![EventDraft {
             memory_id: memory_id.clone(),
             action: EventAction::Propose,
             actor: Actor::Extracted,
@@ -482,8 +611,23 @@ impl Ledger {
                 confidence,
                 user_explicit: false,
                 relations,
+                events: event_links,
             },
-        }])?;
+        }];
+        // Phase 0: NEW extracted viewpoints without a contradiction are confirmed
+        // immediately (still `extracted` provenance, never `user_explicit`).
+        // Contradicting candidates always wait for the user.
+        if auto_activate && !has_contradiction {
+            drafts.push(EventDraft {
+                memory_id: memory_id.clone(),
+                action: EventAction::Activate,
+                actor: Actor::Extracted,
+                source_ids: Vec::new(),
+                reason: Some("auto-confirmed extracted viewpoint".into()),
+                payload: EventPayload::Activate,
+            });
+        }
+        self.commit_drafts(drafts)?;
         Ok(ProposeOutcome::Created { memory_id })
     }
 
@@ -595,6 +739,7 @@ impl Ledger {
                             confidence: if explicit_user { 1.0 } else { 0.9 },
                             user_explicit: explicit_user,
                             relations: Vec::new(),
+                            events: Vec::new(),
                         },
                     },
                     EventDraft {
@@ -702,6 +847,7 @@ impl Ledger {
                         valid_from,
                         valid_to,
                         confidence: None,
+                        from_candidate_id: archived_candidate.clone(),
                     },
                 }];
                 if let Some(cid) = &archived_candidate {
@@ -744,6 +890,7 @@ impl Ledger {
                         valid_from: None,
                         valid_to: Some(effective_valid_to),
                         confidence: None,
+                        from_candidate_id: None,
                     },
                 }])?;
                 self.feedback_result(&target_memory_id, "expire", None)
@@ -794,6 +941,7 @@ impl Ledger {
                             confidence: if explicit_user { 1.0 } else { 0.9 },
                             user_explicit: explicit_user,
                             relations: Vec::new(),
+                            events: Vec::new(),
                         },
                     },
                     EventDraft {
@@ -856,6 +1004,7 @@ impl Ledger {
                     confidence: input.confidence,
                     user_explicit: input.user_explicit,
                     relations: Vec::new(),
+                    events: Vec::new(),
                 },
             },
             input.created_at,
@@ -1146,7 +1295,23 @@ impl Ledger {
                 "DELETE FROM memory_evidence WHERE message_id = ?1",
                 [message_id],
             )?;
+            tx.execute(
+                "DELETE FROM event_evidence WHERE message_id = ?1",
+                [message_id],
+            )?;
         }
+        // Events that lost every quoted message are removed, together with the
+        // viewpoint edges that referenced them.
+        tx.execute(
+            "DELETE FROM memory_event_edges WHERE event_id NOT IN
+                (SELECT DISTINCT event_id FROM event_evidence)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM event_nodes WHERE event_id NOT IN
+                (SELECT DISTINCT event_id FROM event_evidence)",
+            [],
+        )?;
         let deleted = tx.execute(
             "DELETE FROM messages WHERE conversation_id = ?1",
             [conversation_id],
@@ -1207,7 +1372,30 @@ impl Ledger {
     // ------------------------------------------------------------------
 
     pub fn recall(&self, query: RecallQuery) -> Result<ContextView, LedgerError> {
-        recall::recall(&self.conn, self.clock.as_ref(), query)
+        recall::recall(&self.conn, self.clock.as_ref(), query, false, true)
+    }
+
+    /// Recall with one-hop relation expansion from matched viewpoints (active
+    /// neighbours connected by supersedes/contradicts/supports/related_to).
+    pub fn recall_expanded(&self, query: RecallQuery) -> Result<ContextView, LedgerError> {
+        recall::recall(&self.conn, self.clock.as_ref(), query, true, true)
+    }
+
+    /// Recall with explicit payload options. The chat loop uses
+    /// `include_events=false` because it only consumes viewpoints/conflicts.
+    pub fn recall_with_options(
+        &self,
+        query: RecallQuery,
+        expand_relations: bool,
+        include_events: bool,
+    ) -> Result<ContextView, LedgerError> {
+        recall::recall(
+            &self.conn,
+            self.clock.as_ref(),
+            query,
+            expand_relations,
+            include_events,
+        )
     }
 
     pub fn list_events(&self, memory_id: Option<&str>) -> Result<Vec<EventRecord>, LedgerError> {
@@ -1345,6 +1533,8 @@ impl Ledger {
             });
         }
         let events = store::read_events(&self.conn, Some(memory_id))?;
+        let event_links = store::memory_event_links(&self.conn, memory_id)?;
+        let event_nodes = store::event_nodes_for_memory(&self.conn, memory_id)?;
 
         Ok(MemoryDetail {
             memory,
@@ -1352,6 +1542,8 @@ impl Ledger {
             evidence,
             relations,
             events,
+            event_links,
+            event_nodes,
         })
     }
 
@@ -1451,6 +1643,7 @@ impl Ledger {
              DELETE FROM memory_versions;
              DELETE FROM memory_evidence;
              DELETE FROM memory_relations;
+             DELETE FROM memory_event_edges;
              DELETE FROM memories_fts;",
         )?;
         let events = store::read_events(&tx, None)?;

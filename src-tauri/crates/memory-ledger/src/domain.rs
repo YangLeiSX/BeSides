@@ -201,6 +201,59 @@ pub struct RelationLink {
     pub kind: RelationKind,
 }
 
+/// Link from a viewpoint (memory) to an event-layer node it was derived from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventLink {
+    pub event_id: String,
+    #[serde(default = "default_relation_kind")]
+    pub kind: RelationKind,
+}
+
+fn default_relation_kind() -> RelationKind {
+    RelationKind::Supports
+}
+
+/// One factual event extracted from conversation evidence (no judgements).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventNode {
+    pub event_id: String,
+    pub content: String,
+    pub scope: Scope,
+    pub occurred_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EventInput {
+    pub content: String,
+    #[serde(default)]
+    pub scope: Option<Scope>,
+    #[serde(default)]
+    pub occurred_at: Option<DateTime<Utc>>,
+    /// Message ids quoted by this event. Must not be empty.
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ProposeEventOutcome {
+    Created { event_id: String },
+    Duplicate { existing_event_id: String },
+}
+
+/// Edge between a viewpoint and an event-layer node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEventLink {
+    pub memory_id: String,
+    pub event_id: String,
+    pub kind: RelationKind,
+    pub reason: Option<String>,
+    pub source_ids: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Typed payload stored on a MemoryEvent. Every field needed to replay the
 /// projection is captured here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +268,9 @@ pub enum EventPayload {
         user_explicit: bool,
         #[serde(default)]
         relations: Vec<RelationLink>,
+        /// Event-layer nodes this viewpoint was derived from.
+        #[serde(default)]
+        events: Vec<EventLink>,
     },
     Activate,
     Revise {
@@ -228,9 +284,16 @@ pub enum EventPayload {
         valid_to: Option<DateTime<Utc>>,
         #[serde(default)]
         confidence: Option<f64>,
+        /// When this revision adopts a contradicting candidate, the candidate
+        /// becomes a `supersedes` predecessor of the target.
+        #[serde(default)]
+        from_candidate_id: Option<String>,
     },
     Reinforce {
         confidence_delta: f64,
+        /// Event-layer nodes that corroborate the reinforced viewpoint.
+        #[serde(default)]
+        events: Vec<EventLink>,
     },
     Contradict {
         #[serde(default)]
@@ -311,7 +374,7 @@ pub struct CandidateInput {
     pub relations: Vec<RelationHint>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ProposeOutcome {
     Created {
@@ -443,6 +506,12 @@ pub struct MemoryDetail {
     pub evidence: Vec<EvidenceRef>,
     pub relations: Vec<MemoryRelation>,
     pub events: Vec<EventRecord>,
+    /// Edges from this viewpoint to event-layer nodes.
+    #[serde(default)]
+    pub event_links: Vec<MemoryEventLink>,
+    /// Event-layer nodes linked to this viewpoint, with their quoted evidence.
+    #[serde(default)]
+    pub event_nodes: Vec<EventNode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,12 +588,44 @@ pub struct EvidenceRef {
     pub created_at: DateTime<Utc>,
 }
 
+/// Event-layer node surfaced with its quoted original messages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextEvent {
+    pub event_id: String,
+    pub content: String,
+    pub scope: Scope,
+    pub occurred_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub evidence_ids: Vec<String>,
+    pub evidence: Vec<EvidenceRef>,
+}
+
+/// One version transition of a viewpoint since the recall `as_of` time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewpointChange {
+    pub memory_id: String,
+    pub from_version: i64,
+    pub to_version: i64,
+    pub from_content: String,
+    pub to_content: String,
+    pub effective_at: DateTime<Utc>,
+    pub reason: Option<String>,
+    pub source_ids: Vec<String>,
+    pub event_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextView {
     pub as_of: DateTime<Utc>,
     pub items: Vec<ContextItem>,
     pub conflicts: Vec<ConflictItem>,
     pub evidence: Vec<EvidenceRef>,
+    /// Event-layer nodes linked to the returned viewpoints.
+    #[serde(default)]
+    pub events: Vec<ContextEvent>,
+    /// Version transitions that happened after `as_of` (only when `as_of` was supplied).
+    #[serde(default)]
+    pub changes: Vec<ViewpointChange>,
 }
 
 pub fn normalize_content(content: &str) -> String {

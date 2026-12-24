@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use memory_ledger::{
-    Actor, CandidateInput, ContextView, FeedbackInput, FeedbackResult, IngestResult,
-    IngestTurnInput, Ledger, LedgerError, LegacyMemoryInput, ListMemoriesQuery, MemoryDetail,
-    MemoryStatus, MemorySummary, MessageInput, ProposeOutcome, RecallQuery,
+    Actor, CandidateInput, ContextView, EventInput, EventNode, FeedbackInput, FeedbackResult,
+    IngestResult, IngestTurnInput, Ledger, LedgerError, LegacyMemoryInput, ListMemoriesQuery,
+    MemoryDetail, MemoryStatus, MemorySummary, MessageInput, ProposeEventOutcome, ProposeOutcome,
+    RecallQuery,
 };
 use serde_json::Value;
 
@@ -420,12 +421,51 @@ pub async fn memory_ledger_detail(
 pub async fn memory_ledger_recall(
     state: tauri::State<'_, Arc<MemoryState>>,
     query: RecallQuery,
+    expand: Option<bool>,
+    include_events: Option<bool>,
 ) -> Result<ContextView, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let guard = state.lock()?;
         let ledger = guard.as_ref().ok_or_else(|| state.unavailable())?;
-        ledger.recall(query).map_err(|e| e.to_string())
+        ledger
+            .recall_with_options(
+                query,
+                expand.unwrap_or(false),
+                include_events.unwrap_or(true),
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_propose_event(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    input: EventInput,
+) -> Result<ProposeEventOutcome, String> {
+    validate_memory_content(&input.content)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger.propose_event(input).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_events(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    limit: Option<usize>,
+) -> Result<Vec<EventNode>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = state.lock()?;
+        let ledger = guard.as_ref().ok_or_else(|| state.unavailable())?;
+        ledger.list_event_nodes(limit).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -435,13 +475,21 @@ pub async fn memory_ledger_recall(
 pub async fn memory_ledger_propose(
     state: tauri::State<'_, Arc<MemoryState>>,
     input: CandidateInput,
+    event_ids: Option<Vec<String>>,
+    auto_activate: Option<bool>,
 ) -> Result<ProposeOutcome, String> {
     validate_memory_content(&input.content)?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut guard = state.lock()?;
         let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
-        ledger.propose_memory(input).map_err(|e| e.to_string())
+        ledger
+            .propose_memory_linked(
+                input,
+                event_ids.unwrap_or_default(),
+                auto_activate.unwrap_or(false),
+            )
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

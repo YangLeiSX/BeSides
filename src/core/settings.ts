@@ -29,6 +29,8 @@ export interface Settings {
   enableMemory: boolean
   /** Let the model call the memory ledger tools (save/expire/forget/archive/restore). */
   enableMemoryTools: boolean
+  /** Auto-confirm new non-contradicting extracted viewpoints (contradictions still wait for the user). */
+  autoConfirmExtracted: boolean
   /** Let the model call search_conversations / read_conversation. */
   enableHistoryTool: boolean
   /** Replace the older part of a transcript with a model-written summary. */
@@ -53,6 +55,7 @@ export const DEFAULT_SETTINGS: Settings = {
   providerTools: [],
   enableMemory: true,
   enableMemoryTools: true,
+  autoConfirmExtracted: true,
   enableHistoryTool: true,
   autoCompact: true,
   compactThreshold: 0.7,
@@ -173,6 +176,8 @@ export function migrateSettings(raw: Record<string, unknown>): Settings {
     enableMemory: typeof raw.enableMemory === 'boolean' ? raw.enableMemory : true,
     enableMemoryTools:
       typeof raw.enableMemoryTools === 'boolean' ? raw.enableMemoryTools : true,
+    autoConfirmExtracted:
+      typeof raw.autoConfirmExtracted === 'boolean' ? raw.autoConfirmExtracted : true,
     enableHistoryTool:
       typeof raw.enableHistoryTool === 'boolean' ? raw.enableHistoryTool : true,
     autoLocation: typeof raw.autoLocation === 'boolean' ? raw.autoLocation : false,

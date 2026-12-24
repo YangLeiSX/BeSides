@@ -494,6 +494,28 @@ export function SettingsPage({
                 </div>
                 <div className="switch-row">
                   <div>
+                    <div className="switch-title">自动确认新抽取的观点</div>
+                    <div className="field-hint">
+                      后台从事件中提炼的新观点默认直接生效（仍标记为自动抽取）；与已有观点矛盾、需要改写时仍会让你确认。关闭后所有候选都需手动确认。
+                    </div>
+                  </div>
+                  <button
+                    className={`switch${settings.autoConfirmExtracted ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={settings.autoConfirmExtracted}
+                    disabled={!settings.enableMemory}
+                    onClick={() =>
+                      setSettings({
+                        ...settings,
+                        autoConfirmExtracted: !settings.autoConfirmExtracted,
+                      })
+                    }
+                  >
+                    <span />
+                  </button>
+                </div>
+                <div className="switch-row">
+                  <div>
                     <div className="switch-title">允许模型检索历史对话</div>
                     <div className="field-hint">
                       提供 search_conversations 与 read_conversation 两个工具；回收站内容不会被读取。

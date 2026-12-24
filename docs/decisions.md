@@ -158,3 +158,15 @@
 - 语义：低语是可选证据注释层，与模型自己生成的 reasoning 保持分离；记忆插话按 ledger id/version/日期渲染，过期/失效条目显示已失效而不是现行事实；来源徽标以文字+下划线/斜体双编码，不靠颜色单独传义。注释在回复完成后才生成，因此统一渲染在正文/工具行之后、来源徽标之前，不插在思考过程与回复之间，避免迟到的注释打乱阅读顺序。
 - 理由：注入 reasoning 会把模型内部草稿伪装成可追溯证据，且内容无法校验；独立 utility 任务可以稳定约束引用范围、失败静默降级、不拖慢主回复，也不会把注释混进上下文缓存。
 - 验收：`parseMessageAnnotations` 丢弃无引用、填充、伪造来源；`buildAnnotationInput` 只收集本轮证据；`annotate_message` 与 `save_conversation` 的合并测试保护并发保存；`ui:check` 以 fixture 验证低语/记忆/来源渲染、回退，以及注释位于回复之后、来源徽标之前的顺序。
+
+## D22 — 分层记忆图：原文 → 事件 → 观点 → 回顾叙述？
+
+- 问：记忆账本原来只有“记忆 + 证据消息 + 关系”的扁平结构，自动抽取每轮都弹确认、召回是打分制、没有“观点为什么改变”的回溯。怎么对齐“分层图数据库”的原始需求？
+- 决定：把记忆拆成三层。**L1a 原文层**继续用不可变 `messages/turns/conversations`；**L1b 事件层**新增 `event_nodes` + `event_evidence(event_id → message_id)`，只存从对话里抽取的事实性事件描述，不含判断；规范化内容相同且范围相同、7 天窗口内视为同一事件。**L2 观点层**复用 `memories`，只放会影响后续行动的判断/偏好，通过 `memory_event_edges` 挂到事件上，观点之间继续用 `supports/contradicts/supersedes/related_to`。**L3 回顾叙述**不是权威数据：始终生成忠实于时间线的结构化视图，另可选 utility model 生成叙述，提示词硬约束只能使用时间线内的事实、日期与原文，未记录原因时写“记录中没有说明原因”。
+- 写入管道：Gatekeeper → （事件抽取：JSON `events[{content, evidence[message_id]}]`，只能引用本轮消息 id）→ `propose_event` 落 L1b → Smart Add 以事件为输入产出 NEW/SUPPORT/CONTRADICT 观点提议 → `propose_memory_linked(input, event_ids, auto_activate)`；提议自动带上事件引用的证据消息并写 `memory_event_edges('supports')`。
+- 减少确认摩擦：NEW 观点在无矛盾且 `settings.autoConfirmExtracted`（默认开）时由 `propose_memory_linked` 在同一次提交里追加 `Activate` 事件，仍是 `actor=extracted`、`confidence=0.5`、`user_explicit=false`；CONTRADICT 永远保留为 candidate 等待用户确认，SUPPORT 仍无感强化。
+- 关系与因果：采纳矛盾候选（`correct` 带 `from_candidate_id`）时，`Revise` 事件记录 `from_candidate_id`，投影写入 `supersedes` 边并把候选的事件边复制到目标；`Revise` 的 `source_ids` 继承候选的证据 id，用于精确定位“改变观点的那条原话”。所有观点→事件边都由事件载荷生成（`Propose.events` / `Reinforce.events` / 候选采纳），不走事件账本之外的直接 SQL；`rebuild_projection` 清空并重放 `memory_event_edges`，重放时跳过已被会话清理删除的事件 id，避免悬挂边。消息被 `purge_conversation` 删除时，同时删除 `event_evidence`、失去全部证据的事件节点及其观点边。
+- 召回：`recall(as_of=T)` 取 T 时刻仍在的版本（`memory_versions.created_at <= T` 的最大版本），并按事件账本重放 T 时刻的状态，因此今天已归档/遗忘的观点在历史视图中仍按当时状态出现；`changes` 直接查询 `memory_versions.created_at > T`，T 之后新建的观点以 v0→v1 出现在变化里，即使它不在历史 items 中。每次变化只携带与该次 `source_ids` 证据相交的事件 id，避免把无关支持事件当成原因。返回 `events`（关联事件 + 原文引用）；`recall_expanded` 额外做 1 跳关系扩展（仅 active、匹配范围与有效期，得分 ×0.5），普通 `recall` 保持原评估基线不变。聊天注入调用 `include_events=false` 的轻量召回（只消费观点/冲突），记忆页与 `memory_timeline` 请求事件图。
+- UI：记忆页新增回顾与叙述（datetime-local 选时间点 → 结构化变化卡片 + 可选生成叙述）、事件层列表、每条记忆的“详情与时间线”（版本、相关事件、原文出处、关系、账本事件）；设置页新增“自动确认新抽取的观点”开关。事件层列表随 `refreshAll` 的 revision 信号刷新，详情每次展开重新拉取，避免后台只新增事件/确认候选时显示旧数据。
+- 模型输入预算：`formatRecallTimeline` 与 `memory_timeline` 的模型面输出按仓库既有工具预算硬截断（总量 6000 字符、单条原文 240 字符、当前观点 120 字符），避免长对话原文挤爆上下文。
+- 验收：`memory-ledger/tests/event_layer_tests.rs` 覆盖事件证据必填与 7 天去重、NEW 自动生效与 CONTRADICT 不自动生效、as_of 版本重建与变化列表（含事件/原文/原因）、supersedes 边与事件继承、关系扩展召回、会话清理级联；`tests/extra-memory-actions.test.ts` 覆盖新两阶段管道、事件 id 透传、自动确认开关与无效证据丢弃；`tests/memory-narrative.test.ts` 覆盖结构化时间线与叙述提示词；`ui:check` 重新生成记忆页与设置页截图。
