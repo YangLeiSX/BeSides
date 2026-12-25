@@ -68,10 +68,24 @@ export function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void })
         <>
           <div className="provider-grid">
             <Field label="命令">
-              <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="uvx" />
+              <input
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+                placeholder="uvx 或绝对路径"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+              />
             </Field>
             <Field label="参数">
-              <input value={args} onChange={(e) => setArgs(e.target.value)} placeholder="--from pkg tool" />
+              <input
+                value={args}
+                onChange={(e) => setArgs(e.target.value)}
+                placeholder="--from pkg tool"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+              />
             </Field>
           </div>
           <Field

@@ -2,9 +2,11 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -60,6 +62,91 @@ pub struct McpState {
     pub sessions: Mutex<HashMap<String, String>>,
     pub initialized: Mutex<HashSet<String>>,
     pub versions: Mutex<HashMap<String, String>>,
+}
+
+/// macOS GUI apps inherit launchd's minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`),
+/// so tools installed by Homebrew or uv (`~/.local/bin/uvx`) are invisible unless
+/// we add the common user bin directories ourselves.
+fn stdio_search_path(env: &HashMap<String, String>) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let current = env
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok());
+    if let Some(path) = current {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home = PathBuf::from(home);
+        extra.push(home.join(".local").join("bin"));
+        extra.push(home.join(".cargo").join("bin"));
+        extra.push(home.join("bin"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extra.push(PathBuf::from("/opt/homebrew/bin"));
+        extra.push(PathBuf::from("/usr/local/bin"));
+        extra.push(PathBuf::from("/opt/local/bin"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        extra.push(PathBuf::from("/usr/local/bin"));
+    }
+    for dir in extra {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// Resolve a STDIO command against the augmented PATH and expand a leading `~/`.
+fn resolve_stdio_command(command: &str, path: &OsStr) -> PathBuf {
+    let trimmed = command.trim();
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            Some(home) => PathBuf::from(home).join(rest),
+            None => PathBuf::from(trimmed),
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if expanded.is_absolute() || expanded.components().count() > 1 {
+        return expanded;
+    }
+    for dir in std::env::split_paths(path) {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    expanded
+}
+
+fn spawn_stdio(command: &str, args: &[String], env: &HashMap<String, String>) -> Result<Child> {
+    let path = stdio_search_path(env);
+    let resolved = resolve_stdio_command(command, &path);
+    let mut cmd = Command::new(&resolved);
+    cmd.args(args)
+        .envs(env)
+        .env("PATH", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            anyhow!(
+                "找不到 STDIO 命令 `{}`（{}）：请填写可执行文件绝对路径，或确认已安装且在 PATH 中",
+                resolved.display(),
+                e
+            )
+        } else {
+            anyhow!("启动 STDIO 命令 `{}` 失败：{}", resolved.display(), e)
+        }
+    })
 }
 
 /// Read one child's stdout forever, routing responses to their waiting callers.
@@ -173,15 +260,7 @@ fn send(
                     .lock()
                     .map_err(|_| anyhow!("children lock poisoned"))?;
                 if !children.contains_key(&cfg.id) {
-                    let mut cmd = Command::new(command);
-                    cmd.args(args)
-                        .envs(env)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null());
-                    #[cfg(windows)]
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                    let mut child = cmd.spawn()?;
+                    let mut child = spawn_stdio(command, args, env)?;
                     let stdout = child
                         .stdout
                         .take()
@@ -430,7 +509,49 @@ pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_response, parse_sse_data};
+    use super::{parse_response, parse_sse_data, resolve_stdio_command, stdio_search_path};
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn resolves_bare_stdio_command_from_search_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "besides-mcp-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-uvx");
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        let path = std::env::join_paths([dir.clone()]).unwrap();
+        assert_eq!(resolve_stdio_command("fake-uvx", &path), bin);
+        assert_eq!(
+            resolve_stdio_command("./fake-uvx", &path),
+            PathBuf::from("./fake-uvx")
+        );
+        assert_eq!(
+            resolve_stdio_command("/opt/none/fake-uvx", &path),
+            PathBuf::from("/opt/none/fake-uvx")
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn augments_stdio_path_with_user_bin_dirs() {
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        let joined = stdio_search_path(&env);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+        assert!(dirs.contains(&PathBuf::from("/bin")));
+        if let Some(home) = std::env::var_os("HOME") {
+            assert!(dirs.contains(&PathBuf::from(home).join(".local").join("bin")));
+        }
+    }
 
     #[test]
     fn parses_sse_frames() {
