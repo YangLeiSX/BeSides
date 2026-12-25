@@ -542,14 +542,21 @@ mod tests {
 
     #[test]
     fn augments_stdio_path_with_user_bin_dirs() {
+        let first = std::env::temp_dir().join("besides-path-a");
+        let second = std::env::temp_dir().join("besides-path-b");
+        let existing = std::env::join_paths([&first, &second]).unwrap();
         let mut env = HashMap::new();
-        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        env.insert("PATH".to_string(), existing.to_string_lossy().into_owned());
         let joined = stdio_search_path(&env);
         let dirs: Vec<PathBuf> = std::env::split_paths(&joined).collect();
-        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
-        assert!(dirs.contains(&PathBuf::from("/bin")));
-        if let Some(home) = std::env::var_os("HOME") {
+        assert!(dirs.contains(&first));
+        assert!(dirs.contains(&second));
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             assert!(dirs.contains(&PathBuf::from(home).join(".local").join("bin")));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
         }
     }
 
