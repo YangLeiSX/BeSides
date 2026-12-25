@@ -37,6 +37,7 @@ const memories: AnnotationMemoryInput[] = [
 ]
 
 const input: AnnotationInput = {
+  context: [{ id: 'c1', role: 'assistant', text: '上一轮提到机器是旧型号。' }],
   user: { id: 'u1', text: '帮我核对这个计算结果' },
   assistant: { text: '结论是 2.37 倍，另外我认为机器会明显变慢。' },
   tools: [
@@ -51,10 +52,18 @@ const input: AnnotationInput = {
 }
 
 describe('heartspeech annotation input', () => {
-  it('extracts only the latest turn user, assistant and tool evidence', () => {
+  it('extracts latest turn evidence plus prior conversation context', () => {
     const messages: Message[] = [
       { id: 'u0', role: 'user', parts: [{ type: 'text', text: '旧问题' }], createdAt: 1 },
-      { id: 'a0', role: 'assistant', parts: [{ type: 'text', text: '旧回答' }], createdAt: 2 },
+      {
+        id: 'a0',
+        role: 'assistant',
+        parts: [
+          { type: 'reasoning', text: '旧内部思考' },
+          { type: 'text', text: '旧回答' },
+        ],
+        createdAt: 2,
+      },
       { id: 'u1', role: 'user', parts: [{ type: 'text', text: '新问题' }], createdAt: 3 },
       {
         id: 'a1',
@@ -91,6 +100,10 @@ describe('heartspeech annotation input', () => {
     ]
     const built = buildAnnotationInput(messages, 'a2', memories)
     expect(built).not.toBeNull()
+    expect(built?.context).toEqual([
+      { id: 'u0', role: 'user', text: '旧问题' },
+      { id: 'a0', role: 'assistant', text: '旧回答' },
+    ])
     expect(built?.user).toEqual({ id: 'u1', text: '新问题' })
     expect(built?.assistant.text).toBe('新回答')
     expect(built?.tools).toEqual([
@@ -103,12 +116,40 @@ describe('heartspeech annotation input', () => {
     ])
     expect(built?.memories).toHaveLength(2)
     expect(JSON.stringify(built)).not.toContain('内部思考')
-    expect(buildAnnotationInput(messages, 'a0', memories)).not.toBeNull()
+    expect(JSON.stringify(built)).not.toContain('旧内部思考')
+    expect(buildAnnotationInput(messages, 'a0', memories)?.context).toEqual([])
     expect(buildAnnotationInput(messages, 'missing', memories)).toBeNull()
+  })
+
+  it('bounds prior context to the most recent messages', () => {
+    const messages: Message[] = []
+    for (let i = 0; i < 10; i += 1) {
+      messages.push({
+        id: `m${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        parts: [{ type: 'text', text: `第 ${i} 条` }],
+        createdAt: i + 1,
+      })
+    }
+    messages.push({
+      id: 'u-latest',
+      role: 'user',
+      parts: [{ type: 'text', text: '现在的问题' }],
+      createdAt: 20,
+    })
+    messages.push({
+      id: 'a-latest',
+      role: 'assistant',
+      parts: [{ type: 'text', text: '现在的回答' }],
+      createdAt: 21,
+    })
+    const built = buildAnnotationInput(messages, 'a-latest', memories)
+    expect(built?.context.map((m) => m.id)).toEqual(['m4', 'm5', 'm6', 'm7', 'm8', 'm9'])
   })
 
   it('builds a prompt that lists every allowed evidence id and the reply', () => {
     const prompt = buildAnnotationPrompt(input)
+    expect(prompt).toContain('[id=c1 role=assistant]')
     expect(prompt).toContain('[id=u1]')
     expect(prompt).toContain('[id=call-1 name=calculate]')
     expect(prompt).toContain('[id=mem-active v=2')
@@ -136,6 +177,10 @@ describe('heartspeech annotation validation', () => {
         { text: '没有证据的推演。', evidence: [] },
         { text: '类型对不上。', evidence: [{ kind: 'tool', id: 'u1' }] },
         { text: '他只要核对计算，别顺手扩成整机评估。', evidence: [{ kind: 'user', id: 'u1' }] },
+        {
+          text: '前文已说明机器是旧型号，不能算未核实。',
+          evidence: [{ kind: 'context', id: 'c1' }],
+        },
       ],
       memoryRefs: ['mem-active', 'mem-active', 'mem-expired', 'mem-nope'],
       sources: ['verified', 'verified', { kind: 'inferred', note: '机器会变慢未核实' }, 'bogus'],
@@ -148,6 +193,10 @@ describe('heartspeech annotation validation', () => {
           { kind: 'user', id: 'u1' },
           { kind: 'tool', id: 'call-1', label: 'calculate' },
         ],
+      },
+      {
+        text: '前文已说明机器是旧型号，不能算未核实。',
+        evidence: [{ kind: 'context', id: 'c1', label: '助手' }],
       },
     ])
     expect(result.memoryRefs).toEqual([

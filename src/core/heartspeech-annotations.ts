@@ -29,7 +29,15 @@ export interface AnnotationToolInput {
   isError?: boolean
 }
 
+export interface AnnotationContextInput {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+}
+
 export interface AnnotationInput {
+  /** Earlier turns before the latest user message, oldest first. */
+  context: AnnotationContextInput[]
   user: { id: string; text: string }
   assistant: { text: string }
   tools: AnnotationToolInput[]
@@ -51,6 +59,8 @@ const MAX_WHISPER_CHARS = 100
 const MAX_MEMORY_REFS = 2
 const MAX_TOOLS = 8
 const MAX_MEMORIES = 8
+const MAX_CONTEXT_MESSAGES = 6
+const MAX_CONTEXT_CHARS = 500
 
 const FILLER_WHISPER_RE =
   /^(?:(?:嗯+|哦+|好(?:的|吧)|行吧)[，,。.…：:\s]|(?:让我想想|我想想|我来想想|这很有意思|这很有趣|我们来梳理一下|我来分析一下)(?:[，,。.…：:\s]|$))/
@@ -61,10 +71,11 @@ const ANNOTATION_PROMPT = `你是对话证据注释器。只根据下面的证�
 
 规则：
 - whispers 是最多 3 条的低语注释，以“我”的克制口吻写，每条不超过 60 字。只允许提醒：用户的真实约束或收窄、回答中未获证据支撑的前提、本轮证据与说法之间的偏差、是否给多了。没有值得指出的内容就返回空数组。
-- 每条 whisper 必须带至少一个 evidence，且 id 只能原样取自证据包中列出的 id：用户原话用 kind=user，工具用 kind=tool，记忆用 kind=memory。禁止引用不存在的 id。
+- 每条 whisper 必须带至少一个 evidence，且 id 只能原样取自证据包中列出的 id：本轮用户原话用 kind=user，此前的对话上下文用 kind=context，工具用 kind=tool，记忆用 kind=memory。禁止引用不存在的 id。
+- 对话上下文是此前轮次的原话与回复，用于判断本轮回复是否承接前文、前文是否已提供依据；可以引用上下文 id 作为证据，但不得据此编造证据包之外的事实。
 - 禁止空泛填充（“嗯，让我想想”“这很有意思”“我们来梳理一下”等）、禁止自问自答、禁止把第一句里的假设在第二句当成事实、禁止纯推演。没有证据就不写。
 - memoryRefs 填写本轮回复确实用到的记忆 id（只能从记忆证据里选，最多 2 个）；没有就返回空数组。
-- sources 只能包含 "verified"（回复中确有本轮工具或记忆证据支撑的内容）和/或 "inferred"（回复含未核实的推断）；没有就返回空数组。
+- sources 只能包含 "verified"（回复中确有本轮工具、记忆或对话上下文证据支撑的内容）和/或 "inferred"（回复含未核实的推断）；没有就返回空数组。
 - 不要输出证据包之外的任何事实。
 
 证据包：
@@ -86,6 +97,12 @@ function stringifyArgs(args: unknown): string {
 
 export function buildAnnotationPrompt(input: AnnotationInput): string {
   const lines: string[] = []
+  lines.push('对话上下文:')
+  if (input.context.length === 0) lines.push('（无）')
+  for (const message of input.context.slice(-MAX_CONTEXT_MESSAGES)) {
+    lines.push(`[id=${message.id} role=${message.role}] ${truncate(message.text, MAX_CONTEXT_CHARS)}`)
+  }
+  lines.push('')
   lines.push('用户原话:')
   lines.push(`[id=${input.user.id}] ${truncate(input.user.text, 1200)}`)
   lines.push('')
@@ -113,7 +130,7 @@ export function buildAnnotationPrompt(input: AnnotationInput): string {
   return ANNOTATION_PROMPT.replace('{{evidence}}', () => lines.join('\n'))
 }
 
-type EvidenceKind = 'user' | 'tool' | 'memory'
+type EvidenceKind = 'user' | 'tool' | 'memory' | 'context'
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
   const trimmed = raw
@@ -170,6 +187,11 @@ export function parseMessageAnnotations(
     allowed.set(tool.id, 'tool')
     toolNames.set(tool.id, tool.name)
   }
+  const contextRoles = new Map<string, string>()
+  for (const message of input.context.slice(-MAX_CONTEXT_MESSAGES)) {
+    allowed.set(message.id, 'context')
+    contextRoles.set(message.id, message.role === 'user' ? '用户' : '助手')
+  }
   const memories = new Map<string, AnnotationMemoryInput>()
   for (const memory of input.memories.slice(0, MAX_MEMORIES)) {
     allowed.set(memory.memoryId, 'memory')
@@ -197,7 +219,12 @@ export function parseMessageAnnotations(
           const dedupeKey = `${kind}:${id}`
           if (seenRefs.has(dedupeKey) || refs.length >= 3) continue
           seenRefs.add(dedupeKey)
-          const label = kind === 'tool' ? toolNames.get(id) : undefined
+          const label =
+            kind === 'tool'
+              ? toolNames.get(id)
+              : kind === 'context'
+                ? contextRoles.get(id)
+                : undefined
           refs.push({ kind, id, ...(label ? { label } : {}) })
         }
       }
@@ -323,7 +350,19 @@ export function buildAnnotationInput(
     tools.push(tool)
   }
 
+  const context: AnnotationContextInput[] = []
+  for (let i = userIndex - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (message.role !== 'user' && message.role !== 'assistant') continue
+    const text = textOf(message).trim() || (hasImages(message) ? '[图片]' : '')
+    if (!text) continue
+    context.push({ id: message.id, role: message.role, text })
+    if (context.length >= MAX_CONTEXT_MESSAGES) break
+  }
+  context.reverse()
+
   return {
+    context,
     user: { id: user.id, text: userText },
     assistant: { text: assistantText },
     tools: tools.slice(0, MAX_TOOLS),

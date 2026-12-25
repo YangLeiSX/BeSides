@@ -33,7 +33,7 @@ export interface ImagePart {
 }
 /** Display-only evidence reference attached to a low whisper. */
 export interface WhisperEvidence {
-  kind: 'user' | 'tool' | 'memory'
+  kind: 'user' | 'tool' | 'memory' | 'context'
   /** Source message / tool call / memory id. */
   id?: string
   /** Optional human label such as a tool name or the referenced user phrase. */

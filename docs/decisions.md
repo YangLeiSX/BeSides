@@ -153,11 +153,12 @@
 ## D21 — 心声流的低语、记忆插话与来源徽标从哪来？
 
 - 问：reasoning 不是低语；预览里的低语/记忆插话/来源徽标如果只是假数据，怎么在真实对话里成立？
-- 决定：新增后台**证据注释任务**（`src/core/heartspeech-annotations.ts`）。每一轮成功回复后，用 utility model（`reasoning: 'off'`，label `heartspeech`，512 tokens）读取证据包：本轮用户原话、可见回复、工具调用/结果、本轮召回的记忆快照（不传 reasoning）。模型只输出结构化 JSON：低语（每条必须带 user/tool/memory 证据 id）、记忆引用 id、来源徽标类型；输出逐条校验，无证据/填充句/未知 id 全部丢弃，记忆文本只从快照解析，不采用模型生成的记忆内容。
+- 决定：新增后台**证据注释任务**（`src/core/heartspeech-annotations.ts`）。每一轮成功回复后，用 utility model（`reasoning: 'off'`，label `heartspeech`，512 tokens）读取证据包：本轮用户原话、可见回复、工具调用/结果、本轮召回的记忆快照、以及此前最多 6 条用户/助手对话上下文（每条截断 500 字，不含 reasoning）（不传 reasoning）。模型只输出结构化 JSON：低语（每条必须带 user/context/tool/memory 证据 id）、记忆引用 id、来源徽标类型；输出逐条校验，无证据/填充句/未知 id 全部丢弃，记忆文本只从快照解析，不采用模型生成的记忆内容。
+- 修订：最初证据包只有本轮用户原话，承接前文的回复会被误标为“未核实”。现在把最近 6 条前文作为可引用上下文（`kind=context`，UI 标注“上下文 · 用户/助手”）纳入证据包，`verified` 也可以由上下文证据支撑。
 - 存储：结果写入该助手消息的 display-only `whispers` / `memoryRefs` / `sources` 字段（`annotate_message` Tauri 命令，不更新标题/时间戳/搜索索引，不进 provider 请求、标题、记忆抽取或历史搜索）。`save_conversation` 合并旧行已有的这些字段，避免下一轮由旧前端快照保存时把刚完成的注释覆盖掉。
 - 语义：低语是可选证据注释层，与模型自己生成的 reasoning 保持分离；记忆插话按 ledger id/version/日期渲染，过期/失效条目显示已失效而不是现行事实；来源徽标以文字+下划线/斜体双编码，不靠颜色单独传义。注释在回复完成后才生成，因此统一渲染在正文/工具行之后、来源徽标之前，不插在思考过程与回复之间，避免迟到的注释打乱阅读顺序。
 - 理由：注入 reasoning 会把模型内部草稿伪装成可追溯证据，且内容无法校验；独立 utility 任务可以稳定约束引用范围、失败静默降级、不拖慢主回复，也不会把注释混进上下文缓存。
-- 验收：`parseMessageAnnotations` 丢弃无引用、填充、伪造来源；`buildAnnotationInput` 只收集本轮证据；`annotate_message` 与 `save_conversation` 的合并测试保护并发保存；`ui:check` 以 fixture 验证低语/记忆/来源渲染、回退，以及注释位于回复之后、来源徽标之前的顺序。
+- 验收：`parseMessageAnnotations` 丢弃无引用、填充、伪造来源；`buildAnnotationInput` 收集本轮证据与最近 6 条前文上下文（不含 reasoning），`buildAnnotationPrompt` 列出上下文 id；`annotate_message` 与 `save_conversation` 的合并测试保护并发保存；`ui:check` 以 fixture 验证低语/记忆/来源渲染、回退，以及注释位于回复之后、来源徽标之前的顺序。
 
 ## D22 — 分层记忆图：原文 → 事件 → 观点 → 回顾叙述？
 

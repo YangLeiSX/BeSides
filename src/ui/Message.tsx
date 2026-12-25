@@ -59,7 +59,14 @@ export function MessageImage({ part }: { part: ImagePart }) {
 }
 
 function whisperEvidenceText(ref: WhisperEvidence): string {
-  const kind = ref.kind === 'user' ? '用户原话' : ref.kind === 'tool' ? '工具' : '记忆'
+  const kind =
+    ref.kind === 'user'
+      ? '用户原话'
+      : ref.kind === 'tool'
+        ? '工具'
+        : ref.kind === 'context'
+          ? '上下文'
+          : '记忆'
   const id = ref.id ? ref.id.slice(0, 8) : ''
   return [kind, ref.label, id].filter(Boolean).join(' · ')
 }
