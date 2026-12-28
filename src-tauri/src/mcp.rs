@@ -414,8 +414,59 @@ pub struct ToolsResult {
     pub errors: HashMap<String, String>,
 }
 
+/// Initialize one server and list its tools. Errors are returned as the exact
+/// per-server messages the UI expects.
+fn list_server_tools(
+    state: &McpState,
+    cfg: &ServerConfig,
+) -> std::result::Result<Vec<ToolInfo>, String> {
+    ensure_initialized(state, cfg).map_err(|e| format!("初始化失败：{e}"))?;
+    let response = rpc(
+        state,
+        cfg,
+        "tools/list",
+        json!({}),
+        std::time::Duration::from_secs(25),
+    )
+    .map_err(|e| format!("tools/list 失败：{e}"))?;
+    if let Some(error) = response.get("error") {
+        return Err(format!("tools/list 返回错误：{error}"));
+    }
+    let tools = response
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for tool in tools {
+        let name = tool
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        out.push(ToolInfo {
+            name: format!("{}__{}", cfg.id, name),
+            description: tool
+                .get("description")
+                .and_then(|d| d.as_str())
+                .map(str::to_string),
+            input_schema: tool
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            server_id: cfg.id.clone(),
+            remote_name: name,
+        });
+    }
+    Ok(out)
+}
+
 pub fn list_tools(state: &McpState) -> Result<ToolsResult> {
-    let servers: Vec<ServerConfig> = state
+    let mut servers: Vec<ServerConfig> = state
         .servers
         .lock()
         .map_err(|_| anyhow!("lock poisoned"))?
@@ -423,58 +474,36 @@ pub fn list_tools(state: &McpState) -> Result<ToolsResult> {
         .filter(|s| s.enabled)
         .cloned()
         .collect();
+    // Stable order keeps the merged tool list deterministic across runs.
+    servers.sort_by(|a, b| a.id.cmp(&b.id));
+    // Servers start independently: one slow STDIO/HTTP handshake must not
+    // serialize every other server's tools behind it.
+    let outcomes: Vec<(String, std::result::Result<Vec<ToolInfo>, String>)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = servers
+                .into_iter()
+                .map(|cfg| {
+                    let id = cfg.id.clone();
+                    let handle = scope.spawn(move || list_server_tools(state, &cfg));
+                    (id, handle)
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(id, handle)| match handle.join() {
+                    Ok(result) => (id, result),
+                    Err(_) => (id, Err("初始化失败：任务异常终止".to_string())),
+                })
+                .collect()
+        });
     let mut out = Vec::new();
     let mut errors = HashMap::new();
-    for cfg in servers {
-        if let Err(e) = ensure_initialized(state, &cfg) {
-            errors.insert(cfg.id.clone(), format!("初始化失败：{e}"));
-            continue;
-        }
-        let response = match rpc(
-            state,
-            &cfg,
-            "tools/list",
-            json!({}),
-            std::time::Duration::from_secs(25),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                errors.insert(cfg.id.clone(), format!("tools/list 失败：{e}"));
-                continue;
+    for (id, result) in outcomes {
+        match result {
+            Ok(tools) => out.extend(tools),
+            Err(message) => {
+                errors.insert(id, message);
             }
-        };
-        if let Some(error) = response.get("error") {
-            errors.insert(cfg.id.clone(), format!("tools/list 返回错误：{error}"));
-            continue;
-        }
-        let tools = response
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(|t| t.as_array())
-            .cloned()
-            .unwrap_or_default();
-        for tool in tools {
-            let name = tool
-                .get("name")
-                .and_then(|n| n.as_str())
-                .unwrap_or("")
-                .to_string();
-            if name.is_empty() {
-                continue;
-            }
-            out.push(ToolInfo {
-                name: format!("{}__{}", cfg.id, name),
-                description: tool
-                    .get("description")
-                    .and_then(|d| d.as_str())
-                    .map(str::to_string),
-                input_schema: tool
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-                server_id: cfg.id.clone(),
-                remote_name: name,
-            });
         }
     }
     Ok(ToolsResult { tools: out, errors })

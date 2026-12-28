@@ -361,6 +361,8 @@ export default function App() {
   const historyInputRef = useRef<HTMLInputElement>(null)
   const indexBooted = useRef(false)
   const bootEmbeddingProbe = useRef(false)
+  /** Only the newest background tools refresh may publish tools/errors. */
+  const toolsRefreshSeq = useRef(0)
   const activeSelection = findModelSelection(settings, settings.activeModelId)
   // API keys live in the OS credential store (core/secrets.ts); settings keep
   // only the sentinel. Requests use hydrated copies, storage stays raw.
@@ -724,34 +726,53 @@ export default function App() {
   }, [])
 
   const refreshAll = useCallback(async () => {
-    try {
-      const [activeRows, archivedRows, trashedRows, toolRes, memRows, baseRows, serverRows] =
-        await Promise.all([
-          api.listConversations('active'),
-          api.listConversations('archived'),
-          api.listConversations('trash'),
-          api.listTools(),
-          // A broken/unavailable memory ledger must not blank conversations,
-          // tools or KB state on boot; the memory page stays empty until fixed.
-          api.memoryLedgerListAll({}).catch((e) => {
-            console.warn(`[memory-ledger] list failed: ${String(e)}`)
-            return [] as LedgerMemorySummary[]
-          }),
-          api.listBases(),
-          api.listServers(),
-        ])
+    // Local reads publish their own slices as soon as each finishes. MCP tool
+    // discovery is kept off the awaited path: a slow STDIO/HTTP handshake must
+    // never hide the conversation history, KB or memory pages on startup.
+    const toolsRequest = ++toolsRefreshSeq.current
+    void api
+      .listTools()
+      .then((toolRes) => {
+        if (toolsRequest !== toolsRefreshSeq.current) return
+        setTools(toolRes.tools)
+        setToolErrors(toolRes.errors)
+      })
+      .catch((e) => {
+        if (toolsRequest === toolsRefreshSeq.current) setError(String(e))
+      })
+    const conversationsJob = Promise.all([
+      api.listConversations('active'),
+      api.listConversations('archived'),
+      api.listConversations('trash'),
+    ]).then(([activeRows, archivedRows, trashedRows]) => {
       setConversations(activeRows)
       setArchivedConversations(archivedRows)
       setTrashedConversations(trashedRows)
-      setTools(toolRes.tools)
-      setToolErrors(toolRes.errors)
-      setMemories(memRows)
-      setBases(baseRows)
-      setServers(serverRows)
-      setMemoryRefreshRevision((value) => value + 1)
-    } catch (e) {
-      setError(String(e))
-    }
+    })
+    // A broken/unavailable memory ledger must not blank conversations, tools
+    // or KB state on boot; the memory page stays empty until fixed.
+    const memoryJob = api
+      .memoryLedgerListAll({})
+      .catch((e) => {
+        console.warn(`[memory-ledger] list failed: ${String(e)}`)
+        return [] as LedgerMemorySummary[]
+      })
+      .then((memRows) => {
+        setMemories(memRows)
+        setMemoryRefreshRevision((value) => value + 1)
+      })
+    const basesJob = api.listBases().then(setBases)
+    const serversJob = api.listServers().then(setServers)
+    const results = await Promise.allSettled([
+      conversationsJob,
+      memoryJob,
+      basesJob,
+      serversJob,
+    ])
+    const failed = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    )
+    if (failed) setError(String(failed.reason))
   }, [])
 
   const runIndexing = useCallback(

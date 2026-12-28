@@ -149,6 +149,78 @@ function MemoryInterjectionBlock({ item }: { item: MemoryInterjection }) {
   )
 }
 
+/** Collapsed by default; render its Markdown only after the first expand. */
+function SummaryBlock({ text }: { text: string }) {
+  const [opened, setOpened] = useState(false)
+  return (
+    <details
+      className="summary-block"
+      onToggle={(e) => {
+        if (e.currentTarget.open) setOpened(true)
+      }}
+    >
+      <summary>
+        <Icon name="spark" size={13} />
+        <span>已压缩的历史摘要</span>
+        <Icon name="chevron" size={13} />
+      </summary>
+      {opened && <RichText text={text} />}
+    </details>
+  )
+}
+
+/** Tool payloads can be very large; keep the folded `<pre>` out of the DOM. */
+function ToolCallBlock({ name, args }: { name: string; args: unknown }) {
+  const [opened, setOpened] = useState(false)
+  return (
+    <details
+      className="tool-block"
+      onToggle={(e) => {
+        if (e.currentTarget.open) setOpened(true)
+      }}
+    >
+      <summary>
+        <Icon name="plug" size={13} />
+        <span>
+          调用 <b>{name}</b>
+        </span>
+        <Icon name="chevron" size={13} />
+      </summary>
+      {opened && <pre>{JSON.stringify(args ?? {}, null, 2)}</pre>}
+    </details>
+  )
+}
+
+function ToolResultBlock({
+  name,
+  content,
+  isError,
+}: {
+  name: string
+  content: string
+  isError?: boolean
+}) {
+  const [opened, setOpened] = useState(false)
+  return (
+    <details
+      className="tool-block"
+      onToggle={(e) => {
+        if (e.currentTarget.open) setOpened(true)
+      }}
+    >
+      <summary>
+        <Icon name="tool" size={13} />
+        <span>
+          工具结果 <b>{name}</b>
+        </span>
+        {isError && <span className="badge danger-badge">错误</span>}
+        <Icon name="chevron" size={13} />
+      </summary>
+      {opened && <pre>{content}</pre>}
+    </details>
+  )
+}
+
 function MessageRowImpl({
   message,
   streaming,
@@ -280,16 +352,7 @@ function MessageRowImpl({
               let content: ReactNode = null
               if (isSummary && p.type === 'text') {
                 if (p.text) {
-                  content = (
-                    <details className="summary-block">
-                      <summary>
-                        <Icon name="spark" size={13} />
-                        <span>已压缩的历史摘要</span>
-                        <Icon name="chevron" size={13} />
-                      </summary>
-                      <RichText text={p.text} />
-                    </details>
-                  )
+                  content = <SummaryBlock text={p.text} />
                 }
               } else if (p.type === 'text') {
                 if (p.text) content = <RichText text={p.text} />
@@ -305,18 +368,7 @@ function MessageRowImpl({
                   />
                 )
               } else if (p.type === 'tool_call') {
-                content = (
-                  <details className="tool-block">
-                    <summary>
-                      <Icon name="plug" size={13} />
-                      <span>
-                        调用 <b>{p.name}</b>
-                      </span>
-                      <Icon name="chevron" size={13} />
-                    </summary>
-                    <pre>{JSON.stringify(p.args ?? {}, null, 2)}</pre>
-                  </details>
-                )
+                content = <ToolCallBlock name={p.name} args={p.args} />
               } else if (p.type === 'tool_result') {
                 content =
                   p.status === 'running' ? (
@@ -327,17 +379,7 @@ function MessageRowImpl({
                       </span>
                     </div>
                   ) : (
-                    <details className="tool-block">
-                      <summary>
-                        <Icon name="tool" size={13} />
-                        <span>
-                          工具结果 <b>{p.name}</b>
-                        </span>
-                        {p.isError && <span className="badge danger-badge">错误</span>}
-                        <Icon name="chevron" size={13} />
-                      </summary>
-                      <pre>{p.content}</pre>
-                    </details>
+                    <ToolResultBlock name={p.name} content={p.content} isError={p.isError} />
                   )
               }
               if (content === null) return null
@@ -390,6 +432,10 @@ export function ReasoningBlock({
   follow: boolean
 }) {
   const [open, setOpen] = useState(streaming && !hasAnswer)
+  // Mount the Markdown body only once the box is actually shown. Historical
+  // reasoning stays folded by default, so parsing it eagerly on transcript
+  // load would stall opening long conversations.
+  const [mounted, setMounted] = useState(streaming && !hasAnswer)
   const collapsed = useRef(false)
   const body = useRef<HTMLDivElement | null>(null)
   // Whether the inner scrollbar sits at the bottom. State (not a ref) so the
@@ -406,6 +452,7 @@ export function ReasoningBlock({
   useEffect(() => {
     if (live) {
       setOpen(true)
+      setMounted(true)
       collapsed.current = false
       return
     }
@@ -437,7 +484,10 @@ export function ReasoningBlock({
         className="reasoning-head"
         aria-expanded={open}
         aria-controls={bodyId}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => {
+          if (!open) setMounted(true)
+          setOpen((prev) => !prev)
+        }}
       >
         <Icon name="spark" size={13} />
         <span>{live ? '正在思考' : '思考过程'}</span>
@@ -445,9 +495,11 @@ export function ReasoningBlock({
         <Icon name="chevron" size={13} />
       </button>
       <div className="reasoning-reveal" id={bodyId} inert={!open}>
-        <div className="reasoning-body" ref={body} onScroll={onBodyScroll}>
-          <RichText text={text} />
-        </div>
+        {mounted && (
+          <div className="reasoning-body" ref={body} onScroll={onBodyScroll}>
+            <RichText text={text} />
+          </div>
+        )}
       </div>
     </div>
   )
