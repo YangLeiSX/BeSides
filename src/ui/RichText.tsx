@@ -60,7 +60,9 @@ export function RichText({ text }: { text: string }) {
   return (
     <div className="markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
+        // Single `~` in text such as "A~B 和 C~D" must stay literal; only
+        // explicit `~~text~~` is treated as strikethrough.
+        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath]}
         rehypePlugins={[rehypeKatex]}
         components={{
           pre: MarkdownPre,
