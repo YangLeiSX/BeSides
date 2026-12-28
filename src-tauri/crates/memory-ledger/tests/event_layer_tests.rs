@@ -71,6 +71,11 @@ impl Env {
                     confidence: None,
                     evidence_ids: evidence.iter().map(|id| id.to_string()).collect(),
                     relations,
+
+                    kind: Default::default(),
+                    thread_state: None,
+                    open_question: None,
+                    topic: None,
                 },
                 events.iter().map(|id| id.to_string()).collect(),
                 auto_activate,
@@ -203,6 +208,8 @@ fn recall_as_of_reconstructs_old_viewpoint_and_lists_changes_with_events() {
             context: None,
             as_of: None,
             limit: None,
+
+            include_core: None,
         })
         .unwrap();
     let current = now
@@ -221,6 +228,8 @@ fn recall_as_of_reconstructs_old_viewpoint_and_lists_changes_with_events() {
             context: None,
             as_of: Some(t_before + Duration::minutes(1)),
             limit: None,
+
+            include_core: None,
         })
         .unwrap();
     let old = past
@@ -348,6 +357,8 @@ fn as_of_recall_includes_later_viewpoints_in_changes_and_restores_old_status() {
             context: None,
             as_of: Some(as_of),
             limit: None,
+
+            include_core: None,
         })
         .unwrap();
     assert!(past
@@ -375,6 +386,8 @@ fn as_of_recall_includes_later_viewpoints_in_changes_and_restores_old_status() {
             context: None,
             as_of: None,
             limit: None,
+
+            include_core: None,
         })
         .unwrap();
     assert!(current
@@ -452,6 +465,8 @@ fn expanded_recall_adds_related_viewpoints_and_purge_cleans_event_graph() {
             context: None,
             as_of: None,
             limit: Some(10),
+
+            include_core: None,
         })
         .unwrap();
     assert!(plain.items.iter().all(|i| i.memory_id != b));
@@ -462,6 +477,8 @@ fn expanded_recall_adds_related_viewpoints_and_purge_cleans_event_graph() {
             context: None,
             as_of: None,
             limit: Some(10),
+
+            include_core: None,
         })
         .unwrap();
     assert!(expanded.items.iter().any(|i| i.memory_id == b));
@@ -472,4 +489,356 @@ fn expanded_recall_adds_related_viewpoints_and_purge_cleans_event_graph() {
     let detail = env.ledger.memory_detail(&c).unwrap();
     assert!(detail.event_links.is_empty());
     assert!(detail.event_nodes.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Thought threads (L2b), selective recall and extracted-viewpoint supersede
+// ---------------------------------------------------------------------------
+
+#[test]
+fn thread_lifecycle_supports_continuation_recall_and_versioning() {
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            (
+                "m1",
+                "user",
+                "我在纠结要不要从 Electron 换成 Tauri，担心构建复杂度",
+            ),
+            ("m2", "assistant", "可以先比较构建和生态"),
+        ],
+    );
+    let outcome = env
+        .ledger
+        .propose_memory_linked(
+            CandidateInput {
+                content: "在权衡 Electron 迁移到 Tauri 的构建复杂度".into(),
+                scope: None,
+                valid_from: None,
+                valid_to: None,
+                confidence: Some(0.7),
+                evidence_ids: vec!["m1".into()],
+                relations: vec![],
+                kind: MemoryKind::Thread,
+                thread_state: Some(ThreadState::Open),
+                open_question: Some("构建复杂度是否值得承担".into()),
+                topic: Some("桌面框架选型".into()),
+            },
+            vec![],
+            true,
+        )
+        .unwrap();
+    let thread_id = match outcome {
+        ProposeOutcome::Created { memory_id } => memory_id,
+        other => panic!("expected created thread, got {other:?}"),
+    };
+
+    let detail = env.ledger.memory_detail(&thread_id).unwrap();
+    assert_eq!(detail.memory.kind, MemoryKind::Thread);
+    assert_eq!(detail.memory.thread_state, Some(ThreadState::Open));
+    assert_eq!(detail.memory.occurrence_count, 1);
+    assert_eq!(
+        detail.memory.open_question.as_deref(),
+        Some("构建复杂度是否值得承担")
+    );
+
+    // Continuation intent recalls the open thread even without keyword overlap.
+    let view = env
+        .ledger
+        .recall(RecallQuery {
+            query: "继续上次那个".into(),
+            context: None,
+            as_of: None,
+            limit: None,
+            include_core: None,
+        })
+        .unwrap();
+    assert!(view.items.iter().any(|item| item.memory_id == thread_id));
+    let unrelated = env
+        .ledger
+        .recall(RecallQuery {
+            query: "量子力学公式".into(),
+            context: None,
+            as_of: None,
+            limit: None,
+            include_core: None,
+        })
+        .unwrap();
+    assert!(!unrelated
+        .items
+        .iter()
+        .any(|item| item.memory_id == thread_id));
+
+    env.clock.advance(Duration::days(2));
+    let updated = env
+        .ledger
+        .update_thread(
+            &thread_id,
+            ThreadUpdateInput {
+                content: Some("已决定迁移 Tauri，正在处理打包".into()),
+                thread_state: Some(ThreadState::Paused),
+                open_question: Some("自动更新签名怎么处理".into()),
+                topic: Some("桌面框架选型".into()),
+                occurrence_delta: 1,
+                evidence_ids: vec!["m2".into()],
+            },
+            Actor::Extracted,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(updated.status, MemoryStatus::Active);
+    assert_eq!(updated.version, 2);
+    let detail = env.ledger.memory_detail(&thread_id).unwrap();
+    assert_eq!(detail.memory.thread_state, Some(ThreadState::Paused));
+    assert_eq!(detail.memory.occurrence_count, 2);
+    assert_eq!(detail.versions.len(), 2);
+    assert!(detail.versions[0].superseded);
+    assert_eq!(
+        detail.memory.open_question.as_deref(),
+        Some("自动更新签名怎么处理")
+    );
+
+    let paused_view = env
+        .ledger
+        .recall(RecallQuery {
+            query: "继续上次那个".into(),
+            context: None,
+            as_of: None,
+            limit: None,
+            include_core: None,
+        })
+        .unwrap();
+    assert!(paused_view
+        .items
+        .iter()
+        .any(|item| item.memory_id == thread_id));
+
+    env.ledger
+        .update_thread(
+            &thread_id,
+            ThreadUpdateInput {
+                content: None,
+                thread_state: Some(ThreadState::Resolved),
+                open_question: None,
+                topic: None,
+                occurrence_delta: 0,
+                evidence_ids: vec![],
+            },
+            Actor::User,
+            Some(2),
+        )
+        .unwrap();
+    let resolved_view = env
+        .ledger
+        .recall(RecallQuery {
+            query: "继续上次那个".into(),
+            context: None,
+            as_of: None,
+            limit: None,
+            include_core: None,
+        })
+        .unwrap();
+    assert!(!resolved_view
+        .items
+        .iter()
+        .any(|item| item.memory_id == thread_id));
+    let detail = env.ledger.memory_detail(&thread_id).unwrap();
+    assert_eq!(detail.memory.thread_state, Some(ThreadState::Resolved));
+
+    env.ledger.rebuild_projection().unwrap();
+    let replayed = env.ledger.memory_detail(&thread_id).unwrap();
+    assert_eq!(replayed.memory.kind, MemoryKind::Thread);
+    assert_eq!(replayed.memory.thread_state, Some(ThreadState::Resolved));
+    assert_eq!(replayed.memory.occurrence_count, 2);
+    assert_eq!(replayed.versions.len(), 2);
+}
+
+#[test]
+fn supersede_extracted_rewrites_version_but_refuses_explicit_memory() {
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            ("m1", "user", "我现在用 VS Code"),
+            ("m2", "user", "其实我现在改用 Cursor 了"),
+        ],
+    );
+    let extracted = env
+        .ledger
+        .propose_memory_linked(
+            CandidateInput {
+                content: "用户使用 VS Code".into(),
+                scope: None,
+                valid_from: None,
+                valid_to: None,
+                confidence: Some(0.5),
+                evidence_ids: vec!["m1".into()],
+                relations: vec![],
+                kind: MemoryKind::Viewpoint,
+                thread_state: None,
+                open_question: None,
+                topic: None,
+            },
+            vec![],
+            true,
+        )
+        .unwrap();
+    let old_id = match extracted {
+        ProposeOutcome::Created { memory_id } => memory_id,
+        other => panic!("expected created, got {other:?}"),
+    };
+    let event_id = match env.ledger.propose_event(EventInput {
+        content: "用户改用 Cursor".into(),
+        scope: None,
+        occurred_at: None,
+        evidence_ids: vec!["m2".into()],
+    }) {
+        Ok(ProposeEventOutcome::Created { event_id }) => event_id,
+        other => panic!("expected created event, got {other:?}"),
+    };
+    env.clock.advance(Duration::days(3));
+    let result = env
+        .ledger
+        .supersede_extracted(
+            &old_id,
+            "用户使用 Cursor",
+            vec!["m2".into()],
+            vec![event_id],
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(result.version, 2);
+    let detail = env.ledger.memory_detail(&old_id).unwrap();
+    assert_eq!(detail.versions.len(), 2);
+    assert_eq!(detail.versions[0].content, "用户使用 VS Code");
+    assert!(detail.versions[0].superseded);
+    assert_eq!(detail.memory.content, "用户使用 Cursor");
+
+    let old_as_of = env
+        .ledger
+        .recall(RecallQuery {
+            query: "VS Code".into(),
+            context: None,
+            as_of: Some(start_time()),
+            limit: None,
+            include_core: None,
+        })
+        .unwrap();
+    assert!(old_as_of
+        .items
+        .iter()
+        .any(|item| item.content == "用户使用 VS Code"));
+
+    let explicit = env
+        .ledger
+        .submit_feedback(FeedbackInput::Remember {
+            content: Some("用户喜欢猫".into()),
+            candidate_id: None,
+            scope: None,
+            valid_from: None,
+            valid_to: None,
+            evidence_ids: vec!["m1".into()],
+        })
+        .unwrap();
+    let err = env
+        .ledger
+        .supersede_extracted(
+            &explicit.memory_id,
+            "用户喜欢狗",
+            vec!["m2".into()],
+            vec![],
+            Some(1),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LedgerError::Conflict(_)));
+    assert_eq!(
+        env.ledger
+            .memory_detail(&explicit.memory_id)
+            .unwrap()
+            .memory
+            .content,
+        "用户喜欢猫"
+    );
+}
+
+#[test]
+fn recall_filters_by_query_and_core_profile_is_opt_in() {
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            ("m1", "user", "我平时喜欢喝咖啡"),
+            ("m2", "user", "回答请尽量简洁"),
+            ("m3", "user", "我住在上海"),
+        ],
+    );
+    env.ledger
+        .submit_feedback(FeedbackInput::Remember {
+            content: Some("用户喜欢喝咖啡".into()),
+            candidate_id: None,
+            scope: None,
+            valid_from: None,
+            valid_to: None,
+            evidence_ids: vec!["m1".into()],
+        })
+        .unwrap();
+    let core = env
+        .ledger
+        .submit_feedback(FeedbackInput::Remember {
+            content: Some("用户偏好简洁回答".into()),
+            candidate_id: None,
+            scope: None,
+            valid_from: None,
+            valid_to: None,
+            evidence_ids: vec!["m2".into()],
+        })
+        .unwrap();
+    let other = env
+        .ledger
+        .submit_feedback(FeedbackInput::Remember {
+            content: Some("用户住在上海".into()),
+            candidate_id: None,
+            scope: None,
+            valid_from: None,
+            valid_to: None,
+            evidence_ids: vec!["m3".into()],
+        })
+        .unwrap();
+
+    let selective = env
+        .ledger
+        .recall(RecallQuery {
+            query: "咖啡".into(),
+            context: None,
+            as_of: None,
+            limit: Some(8),
+            include_core: None,
+        })
+        .unwrap();
+    assert_eq!(selective.items.len(), 1);
+    assert_eq!(selective.items[0].content, "用户喜欢喝咖啡");
+
+    let with_core = env
+        .ledger
+        .recall(RecallQuery {
+            query: "咖啡".into(),
+            context: None,
+            as_of: None,
+            limit: Some(8),
+            include_core: Some(true),
+        })
+        .unwrap();
+    assert!(with_core
+        .items
+        .iter()
+        .any(|i| i.content == "用户喜欢喝咖啡"));
+    assert!(with_core
+        .items
+        .iter()
+        .any(|i| i.memory_id == core.memory_id));
+    assert!(with_core
+        .items
+        .iter()
+        .any(|i| i.memory_id == other.memory_id));
 }

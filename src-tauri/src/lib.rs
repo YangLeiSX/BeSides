@@ -811,6 +811,8 @@ pub fn run() {
             memory::memory_ledger_events,
             memory::memory_ledger_propose,
             memory::memory_ledger_feedback,
+            memory::memory_ledger_update_thread,
+            memory::memory_ledger_supersede,
             memory::memory_ledger_archive,
             memory::memory_ledger_restore,
             memory::memory_ledger_purge,

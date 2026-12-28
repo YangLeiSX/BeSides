@@ -120,6 +120,58 @@ impl MemoryStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    #[default]
+    Viewpoint,
+    Thread,
+}
+
+impl MemoryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryKind::Viewpoint => "viewpoint",
+            MemoryKind::Thread => "thread",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, LedgerError> {
+        match s {
+            "viewpoint" => Ok(MemoryKind::Viewpoint),
+            "thread" => Ok(MemoryKind::Thread),
+            _ => Err(LedgerError::Storage(format!("invalid memory kind: {s}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadState {
+    Open,
+    Paused,
+    Resolved,
+}
+
+impl ThreadState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThreadState::Open => "open",
+            ThreadState::Paused => "paused",
+            ThreadState::Resolved => "resolved",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, LedgerError> {
+        match s {
+            "open" => Ok(ThreadState::Open),
+            "paused" => Ok(ThreadState::Paused),
+            "resolved" => Ok(ThreadState::Resolved),
+            _ => Err(LedgerError::Storage(format!("invalid thread state: {s}"))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventAction {
@@ -271,6 +323,14 @@ pub enum EventPayload {
         /// Event-layer nodes this viewpoint was derived from.
         #[serde(default)]
         events: Vec<EventLink>,
+        #[serde(default)]
+        kind: MemoryKind,
+        #[serde(default)]
+        thread_state: Option<ThreadState>,
+        #[serde(default)]
+        open_question: Option<String>,
+        #[serde(default)]
+        topic: Option<String>,
     },
     Activate,
     Revise {
@@ -288,6 +348,16 @@ pub enum EventPayload {
         /// becomes a `supersedes` predecessor of the target.
         #[serde(default)]
         from_candidate_id: Option<String>,
+        #[serde(default)]
+        thread_state: Option<ThreadState>,
+        #[serde(default)]
+        open_question: Option<String>,
+        #[serde(default)]
+        topic: Option<String>,
+        #[serde(default)]
+        occurrence_delta: i64,
+        #[serde(default)]
+        events: Vec<EventLink>,
     },
     Reinforce {
         confidence_delta: f64,
@@ -372,6 +442,30 @@ pub struct CandidateInput {
     pub evidence_ids: Vec<String>,
     #[serde(default)]
     pub relations: Vec<RelationHint>,
+    #[serde(default)]
+    pub kind: MemoryKind,
+    #[serde(default)]
+    pub thread_state: Option<ThreadState>,
+    #[serde(default)]
+    pub open_question: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreadUpdateInput {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub thread_state: Option<ThreadState>,
+    #[serde(default)]
+    pub open_question: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub occurrence_delta: i64,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +563,8 @@ pub struct ListMemoriesQuery {
     #[serde(default)]
     pub scope: Option<Scope>,
     #[serde(default)]
+    pub kind: Option<MemoryKind>,
+    #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
     pub offset: Option<usize>,
@@ -489,6 +585,18 @@ pub struct MemorySummary {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub evidence_ids: Vec<String>,
+    #[serde(default)]
+    pub kind: MemoryKind,
+    #[serde(default)]
+    pub thread_state: Option<ThreadState>,
+    #[serde(default)]
+    pub open_question: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub occurrence_count: i64,
+    #[serde(default)]
+    pub last_active_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -546,6 +654,10 @@ pub struct RecallQuery {
     pub as_of: Option<DateTime<Utc>>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Host chat recall can include up to 3 high-trust user-explicit core
+    /// viewpoints even when they do not lexically match the current question.
+    #[serde(default)]
+    pub include_core: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +673,20 @@ pub struct ContextItem {
     pub version: i64,
     pub updated_at: DateTime<Utc>,
     pub score: f64,
+    #[serde(default)]
+    pub kind: MemoryKind,
+    #[serde(default)]
+    pub thread_state: Option<ThreadState>,
+    #[serde(default)]
+    pub open_question: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub occurrence_count: i64,
+    #[serde(default)]
+    pub last_active_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub core: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

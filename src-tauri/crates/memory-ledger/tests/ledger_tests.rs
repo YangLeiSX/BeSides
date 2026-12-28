@@ -79,6 +79,11 @@ impl Env {
                 confidence: None,
                 evidence_ids: evidence_ids.into_iter().map(str::to_string).collect(),
                 relations,
+
+                kind: Default::default(),
+                thread_state: None,
+                open_question: None,
+                topic: None,
             })
             .unwrap()
     }
@@ -90,6 +95,8 @@ impl Env {
                 context,
                 as_of: None,
                 limit: None,
+
+                include_core: None,
             })
             .unwrap()
     }
@@ -345,6 +352,11 @@ fn supports_reinforces_and_duplicate_is_rejected() {
                     kind: RelationKind::Contradicts,
                 },
             ],
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
         .unwrap_err();
     assert!(matches!(err, LedgerError::InvalidInput(_)), "got {err:?}");
@@ -511,6 +523,8 @@ fn expire_keeps_status_but_limits_validity_and_scopes_filter_recall() {
             context: None,
             as_of: Some(start_time() + Duration::days(5)),
             limit: None,
+
+            include_core: None,
         })
         .unwrap();
     assert_eq!(historical.items.len(), 1);
@@ -523,6 +537,8 @@ fn expire_keeps_status_but_limits_validity_and_scopes_filter_recall() {
             context: None,
             as_of: Some(expired_at),
             limit: None,
+
+            include_core: None,
         })
         .unwrap();
     assert!(at_end.items.is_empty());
@@ -800,6 +816,11 @@ fn forgotten_barrier_covers_superseded_versions_and_rejects_relation_targets() {
                 target_memory_id: memory.clone(),
                 kind: RelationKind::Contradicts,
             }],
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
         .unwrap_err();
     assert!(
@@ -911,6 +932,11 @@ fn rebuild_projection_replays_identically() {
                         target_memory_id: a.clone(),
                         kind: RelationKind::Contradicts,
                     }],
+
+                    kind: Default::default(),
+                    thread_state: None,
+                    open_question: None,
+                    topic: None,
                 })
                 .unwrap(),
         );
@@ -926,6 +952,11 @@ fn rebuild_projection_replays_identically() {
                     target_memory_id: candidate.clone(),
                     kind: RelationKind::Supports,
                 }],
+
+                kind: Default::default(),
+                thread_state: None,
+                open_question: None,
+                topic: None,
             })
             .unwrap();
         ledger
@@ -967,6 +998,11 @@ fn rebuild_projection_replays_identically() {
                     confidence: None,
                     evidence_ids: vec!["m3".into()],
                     relations: vec![],
+
+                    kind: Default::default(),
+                    thread_state: None,
+                    open_question: None,
+                    topic: None,
                 })
                 .unwrap(),
         );
@@ -976,6 +1012,8 @@ fn rebuild_projection_replays_identically() {
             context,
             as_of: None,
             limit: None,
+
+            include_core: None,
         };
         before = serde_json::json!({
             "all": ledger.recall(q("", None)).unwrap(),
@@ -1005,6 +1043,8 @@ fn rebuild_projection_replays_identically() {
         context,
         as_of: None,
         limit: None,
+
+        include_core: None,
     };
     let reopened_before = serde_json::json!({
         "all": reopened.recall(q("", None)).unwrap(),
@@ -1042,6 +1082,11 @@ fn validation_and_error_paths() {
             confidence: None,
             evidence_ids: vec![],
             relations: vec![],
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
         .unwrap_err();
     assert!(matches!(err, LedgerError::InvalidInput(_)), "got {err:?}");
@@ -1187,6 +1232,11 @@ fn validation_and_error_paths() {
             confidence: Some(1.5),
             evidence_ids: vec!["m1".into()],
             relations: vec![],
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
         .unwrap_err();
     assert!(matches!(err, LedgerError::InvalidInput(_)), "got {err:?}");
@@ -1200,6 +1250,11 @@ fn validation_and_error_paths() {
             confidence: Some(f64::NAN),
             evidence_ids: vec!["m1".into()],
             relations: vec![],
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
         .unwrap_err();
     assert!(matches!(err, LedgerError::InvalidInput(_)), "got {err:?}");
@@ -1212,6 +1267,8 @@ fn validation_and_error_paths() {
             context: None,
             as_of: None,
             limit: Some(0),
+
+            include_core: None,
         })
         .unwrap_err();
     assert!(matches!(err, LedgerError::InvalidInput(_)), "got {err:?}");
@@ -1222,6 +1279,8 @@ fn validation_and_error_paths() {
             context: None,
             as_of: None,
             limit: Some(101),
+
+            include_core: None,
         })
         .unwrap_err();
     assert!(matches!(err, LedgerError::InvalidInput(_)), "got {err:?}");
@@ -1232,6 +1291,8 @@ fn validation_and_error_paths() {
             context: None,
             as_of: None,
             limit: Some(1),
+
+            include_core: None,
         })
         .unwrap();
     assert!(ok.items.len() <= 1);
@@ -1460,6 +1521,11 @@ impl Extractor for CoffeeExtractor {
                     confidence: Some(0.7),
                     evidence_ids: vec![msg.message_id.clone()],
                     relations: vec![],
+
+                    kind: Default::default(),
+                    thread_state: None,
+                    open_question: None,
+                    topic: None,
                 });
             }
         }
@@ -1600,6 +1666,8 @@ fn contradict_precedence_uncertain_and_expire_on_uncertain() {
         context: None,
         as_of: Some(start_time() + Duration::days(1)),
         limit: None,
+
+        include_core: None,
     };
     let historical = env.ledger.recall(historical_query()).unwrap();
     assert!(historical.items.is_empty());
@@ -2114,6 +2182,8 @@ fn repeated_expire_keeps_earliest_valid_to() {
             context: None,
             as_of: Some(start_time() + Duration::days(8)),
             limit: None,
+
+            include_core: None,
         })
         .unwrap();
     assert!(between.items.is_empty());
@@ -2141,6 +2211,11 @@ fn reinforce_confidence_increment_and_cap() {
                 target_memory_id: candidate.clone(),
                 kind: RelationKind::Supports,
             }],
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
         .unwrap();
     let detail = env.ledger.memory_detail(&candidate).unwrap();
@@ -2159,6 +2234,11 @@ fn reinforce_confidence_increment_and_cap() {
                 target_memory_id: near_cap.clone(),
                 kind: RelationKind::Supports,
             }],
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
         .unwrap();
     let detail = env.ledger.memory_detail(&near_cap).unwrap();
@@ -2181,6 +2261,11 @@ impl Env {
                 confidence: Some(confidence),
                 evidence_ids: evidence_ids.into_iter().map(str::to_string).collect(),
                 relations: vec![],
+
+                kind: Default::default(),
+                thread_state: None,
+                open_question: None,
+                topic: None,
             })
             .unwrap()
     }
@@ -2198,6 +2283,11 @@ impl Env {
             confidence: None,
             evidence_ids: evidence_ids.into_iter().map(str::to_string).collect(),
             relations: vec![],
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
     }
 }

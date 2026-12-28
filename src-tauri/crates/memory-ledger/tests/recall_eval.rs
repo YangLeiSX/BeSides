@@ -47,6 +47,11 @@ fn propose(
             confidence: None,
             evidence_ids: vec![evidence_id.to_string()],
             relations,
+
+            kind: Default::default(),
+            thread_state: None,
+            open_question: None,
+            topic: None,
         })
         .unwrap()
     {
@@ -416,6 +421,8 @@ fn recall_eval_baseline() {
                 context: case.context.clone(),
                 as_of: case.as_of,
                 limit: Some(10),
+
+                include_core: None,
             })
             .unwrap();
 
@@ -571,6 +578,8 @@ fn recall_ranking_prefers_scoped_and_recent_memories() {
                 context,
                 as_of: None,
                 limit: Some(10),
+
+                include_core: None,
             })
             .unwrap()
     };

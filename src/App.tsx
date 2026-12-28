@@ -51,8 +51,9 @@ import {
   buildLedgerMemoriesXml,
   buildLedgerRecallXml,
   buildMemoryRules,
+  buildRecallQuery,
 } from './core/memory'
-import { enqueueMemoryPipeline } from './core/memory-pipeline'
+import { enqueueMemoryPipeline, shouldRunMemoryPipeline } from './core/memory-pipeline'
 import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
 import { adapters } from './core/providers'
 import { cleanManualTitle, generateTitle } from './core/title'
@@ -270,6 +271,7 @@ export default function App() {
   const [memoryRefreshRevision, setMemoryRefreshRevision] = useState(0)
   /** Prompt XML for the active conversation, refreshed like `runChat` fetches it. */
   const [recallXml, setRecallXml] = useState('')
+  const [recalledIds, setRecalledIds] = useState<string[]>([])
   const [bases, setBases] = useState<KnowledgeBase[]>([])
   const [activeBase, setActiveBase] = useState(0)
   const [selectedBase, setSelectedBase] = useState(0)
@@ -363,6 +365,8 @@ export default function App() {
   const bootEmbeddingProbe = useRef(false)
   /** Only the newest background tools refresh may publish tools/errors. */
   const toolsRefreshSeq = useRef(0)
+  /** Pending idle memory-pipeline timers, keyed by conversation id. */
+  const memoryPipelineTimers = useRef<Map<string, number>>(new Map())
   const activeSelection = findModelSelection(settings, settings.activeModelId)
   // API keys live in the OS credential store (core/secrets.ts); settings keep
   // only the sentinel. Requests use hydrated copies, storage stays raw.
@@ -802,6 +806,16 @@ export default function App() {
     void refreshAll()
   }, [refreshAll])
 
+  useEffect(
+    () => () => {
+      for (const timer of memoryPipelineTimers.current.values()) {
+        window.clearTimeout(timer)
+      }
+      memoryPipelineTimers.current.clear()
+    },
+    [],
+  )
+
   // Backfill the semantic index once per launch; keyword search works without it.
   useEffect(() => {
     const model = settings.embedding.model.trim()
@@ -1078,8 +1092,19 @@ export default function App() {
     inputRef.current?.focus()
   }
 
+  const clearMemoryTimer = (id: string) => {
+    const timer = memoryPipelineTimers.current.get(id)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      memoryPipelineTimers.current.delete(id)
+    }
+  }
+
   const resetActiveConversation = () => {
-    if (activeIdRef.current) void abortRun(activeIdRef.current)
+    if (activeIdRef.current) {
+      clearMemoryTimer(activeIdRef.current)
+      void abortRun(activeIdRef.current)
+    }
     loadTokenRef.current += 1
     activeIdRef.current = ''
     rememberActive(null)
@@ -1091,6 +1116,7 @@ export default function App() {
 
   /** Deletion is soft: the conversation waits in 回收站 for 30 days. */
   const trashConversation = async (id: string) => {
+    clearMemoryTimer(id)
     await abortRun(id, true)
     await cancelManualCompaction(id)
     clearOutbox(id)
@@ -1100,6 +1126,7 @@ export default function App() {
   }
 
   const archiveConversation = async (id: string) => {
+    clearMemoryTimer(id)
     await abortRun(id, true)
     await cancelManualCompaction(id)
     clearOutbox(id)
@@ -1116,6 +1143,7 @@ export default function App() {
     if (ids.length === 0) return
     if (action === 'archive' || action === 'trash' || action === 'purge') {
       for (const id of ids) {
+        clearMemoryTimer(id)
         clearOutbox(id)
       }
       await Promise.all(ids.map((id) => abortRun(id, true)))
@@ -1278,6 +1306,9 @@ export default function App() {
     targetId: string,
     options: { focus?: boolean; queueItem?: OutboxItem; title?: string } = {},
   ) => {
+    // A new turn cancels an idle memory job for this conversation so it works
+    // on the settled transcript rather than an intermediate snapshot.
+    clearMemoryTimer(targetId)
     // A queued run must not steal the view from the conversation on screen.
     const focus = options.focus ?? true
     // A rejected queued message returns to the front of its queue, where the
@@ -1428,11 +1459,13 @@ export default function App() {
     let annotationMemories: AnnotationMemoryInput[] = []
     if (settings.enableMemory) {
       try {
+        const recallQuery = buildRecallQuery(convo)
         const view = await api.memoryLedgerRecall(
           {
-            query: '',
+            query: recallQuery,
             context: { conversation_id: targetId },
-            limit: 30,
+            limit: 8,
+            include_core: true,
           },
           true,
           false,
@@ -1966,21 +1999,29 @@ export default function App() {
             void refreshAll()
           }
           if (settings.enableMemory && bgModel) {
-            if (!usedMemoryTool) {
+            if (!usedMemoryTool && shouldRunMemoryPipeline(convo)) {
               // Serialized: two quick turns must not run two pipelines against the
-              // same memory snapshot. Failures are best-effort, never a chat banner.
+              // same memory snapshot. Wait for a quiet interval so one conversation
+              // settles before spending utility-model calls. Failures are best-effort.
               // If a memory tool already ran this turn, skip extraction entirely so
               // it cannot race the explicit tool writes.
-              void enqueueMemoryPipeline(
-                convo,
-                bgProvider,
-                bgModel,
-                'global',
-                undefined,
-                settings.autoConfirmExtracted,
-              )
-                .then(() => refreshAll())
-                .catch(() => undefined)
+              const snapshot = [...convo]
+              const existingTimer = memoryPipelineTimers.current.get(targetId)
+              if (existingTimer !== undefined) window.clearTimeout(existingTimer)
+              const timer = window.setTimeout(() => {
+                memoryPipelineTimers.current.delete(targetId)
+                void enqueueMemoryPipeline(
+                  snapshot,
+                  bgProvider,
+                  bgModel,
+                  'global',
+                  undefined,
+                  settings.autoConfirmExtracted,
+                )
+                  .then(() => refreshAll())
+                  .catch(() => undefined)
+              }, 20_000)
+              memoryPipelineTimers.current.set(targetId, timer)
             }
           }
           if (bgModel) {
@@ -2677,34 +2718,41 @@ export default function App() {
     ? activeModel.contextWindow ??
       inferModelMeta(activeModel.model, activeProvider?.protocol ?? 'openai-chat').contextWindow
     : 0
+  const headerRecallQuery = useMemo(() => buildRecallQuery(messages), [messages])
   // Mirror runChat's recall query for the header estimate; the ledger returns
-  // active items in scope plus unresolved conflicts (never all statuses).
+  // query-relevant active items plus unresolved conflicts (never all statuses).
   useEffect(() => {
     if (!settings.enableMemory) {
       setRecallXml('')
+      setRecalledIds([])
       return
     }
     let cancelled = false
     api
       .memoryLedgerRecall(
         {
-          query: '',
+          query: headerRecallQuery,
           context: activeId ? { conversation_id: activeId } : {},
-          limit: 30,
+          limit: 8,
+          include_core: true,
         },
         true,
         false,
       )
       .then((view) => {
-        if (!cancelled) setRecallXml(buildLedgerRecallXml(view))
+        if (cancelled) return
+        setRecallXml(buildLedgerRecallXml(view))
+        setRecalledIds(view.items.map((item) => item.memory_id))
       })
       .catch(() => {
-        if (!cancelled) setRecallXml(buildLedgerMemoriesXml(memories))
+        if (cancelled) return
+        setRecallXml(buildLedgerMemoriesXml(memories))
+        setRecalledIds([])
       })
     return () => {
       cancelled = true
     }
-  }, [activeId, memories, settings.enableMemory])
+  }, [activeId, headerRecallQuery, memories, settings.enableMemory])
   const contextUsed = useMemo(() => {
     if (!activeModel) return 0
     // Same system prompt, images and tool schemas as runChat. Image and schema
@@ -3391,6 +3439,8 @@ export default function App() {
             refreshAll={refreshAll}
             memoryRefreshRevision={memoryRefreshRevision}
             setNotice={setNotice}
+            recalledIds={recalledIds}
+            recallQuery={headerRecallQuery}
             onOpenArchive={() => {
               setPage('history')
               setHistoryTab('memory')

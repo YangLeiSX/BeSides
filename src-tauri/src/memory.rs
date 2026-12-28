@@ -12,7 +12,7 @@ use memory_ledger::{
     Actor, CandidateInput, ContextView, EventInput, EventNode, FeedbackInput, FeedbackResult,
     IngestResult, IngestTurnInput, Ledger, LedgerError, LegacyMemoryInput, ListMemoriesQuery,
     MemoryDetail, MemoryStatus, MemorySummary, MessageInput, ProposeEventOutcome, ProposeOutcome,
-    RecallQuery,
+    RecallQuery, ThreadUpdateInput,
 };
 use serde_json::Value;
 
@@ -355,6 +355,43 @@ fn command_actor(actor: Option<Actor>) -> Result<Actor, String> {
     }
 }
 
+fn command_actor_with_extracted(actor: Option<Actor>) -> Result<Actor, String> {
+    match actor.unwrap_or(Actor::User) {
+        Actor::User | Actor::AgentTool | Actor::Extracted => Ok(actor.unwrap_or(Actor::User)),
+        other => Err(format!(
+            "invalid input: actor {} is not allowed",
+            other.as_str()
+        )),
+    }
+}
+
+fn validate_thread_optional(value: &Option<String>, label: &str) -> Result<(), String> {
+    let Some(raw) = value else {
+        return Ok(());
+    };
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    let len = text.chars().count();
+    if len > 300 {
+        return Err(format!("{label}不能超过 300 字符"));
+    }
+    for ch in text.chars() {
+        let code = ch as u32;
+        let bad_control = (code < 0x20 && ch != '\n' && ch != '\t' && ch != '\r')
+            || code == 0x7f
+            || (0x200b..=0x200f).contains(&code)
+            || (0x202a..=0x202e).contains(&code)
+            || code == 0x2060
+            || code == 0xfeff;
+        if bad_control || matches!(ch, '<' | '>' | '`') {
+            return Err(format!("{label}包含不安全字符"));
+        }
+    }
+    Ok(())
+}
+
 fn feedback_target_id(input: &FeedbackInput) -> Option<&str> {
     match input {
         FeedbackInput::Remember {
@@ -525,6 +562,60 @@ pub async fn memory_ledger_feedback(
         let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
         ledger
             .submit_feedback_as(input, actor, expected_version)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_update_thread(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    memory_id: String,
+    input: ThreadUpdateInput,
+    actor: Option<Actor>,
+    expected_version: Option<i64>,
+) -> Result<FeedbackResult, String> {
+    if let Some(content) = &input.content {
+        validate_memory_content(content)?;
+    }
+    validate_thread_optional(&input.open_question, "未完成问题")?;
+    validate_thread_optional(&input.topic, "主题")?;
+    let actor = command_actor_with_extracted(actor)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger
+            .update_thread(&memory_id, input, actor, expected_version)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_supersede(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    target_memory_id: String,
+    content: String,
+    evidence_ids: Vec<String>,
+    event_ids: Vec<String>,
+    expected_version: Option<i64>,
+) -> Result<FeedbackResult, String> {
+    validate_memory_content(&content)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger
+            .supersede_extracted(
+                &target_memory_id,
+                &content,
+                evidence_ids,
+                event_ids,
+                expected_version,
+            )
             .map_err(|e| e.to_string())
     })
     .await

@@ -32,6 +32,8 @@ fn recall(
         context,
         as_of,
         limit: None,
+
+        include_core: None,
     })
 }
 
@@ -69,6 +71,11 @@ impl Extractor for RuleExtractor {
                 confidence: Some(0.7),
                 evidence_ids: vec![message.message_id.clone()],
                 relations: Vec::new(),
+
+                kind: Default::default(),
+                thread_state: None,
+                open_question: None,
+                topic: None,
             });
         }
         Ok(candidates)

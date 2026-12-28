@@ -102,9 +102,11 @@ function MemoryDetailView({ detail }: { detail: LedgerMemoryDetail }) {
 function MemoryRow({
   entry,
   actions,
+  recalled,
 }: {
   entry: LedgerMemorySummary
   actions?: ReactNode
+  recalled?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [detail, setDetail] = useState<LedgerMemoryDetail | null>(null)
@@ -120,10 +122,36 @@ function MemoryRow({
     }
     setOpen((value) => !value)
   }
+  const threadState =
+    entry.thread_state === 'resolved'
+      ? '已结束'
+      : entry.thread_state === 'paused'
+        ? '已暂停'
+        : entry.kind === 'thread'
+          ? '进行中'
+          : ''
   return (
     <div className="memory-item">
       <span className="badge mem-identity">{scopeLabel(entry.scope)}</span>
+      {entry.kind === 'thread' && <span className="badge">{`思路 · ${threadState}`}</span>}
+      {recalled && (
+        <span className="badge danger-badge" title="本次对话请求按当前问题召回">
+          本次召回
+        </span>
+      )}
       <p>{entry.content}</p>
+      {entry.kind === 'thread' && (
+        <span className="memory-source">
+          {entry.topic ? `主题：${entry.topic}` : ''}
+          {entry.occurrence_count && entry.occurrence_count > 1
+            ? ` · 出现 ${entry.occurrence_count} 次`
+            : ''}
+          {entry.last_active_at ? ` · 最近活跃 ${formatDate(Date.parse(entry.last_active_at))}` : ''}
+        </span>
+      )}
+      {entry.kind === 'thread' && entry.open_question && (
+        <span className="memory-source">未完成问题：{entry.open_question}</span>
+      )}
       <span className="memory-source">
         {sourceLabel(entry)} · v{entry.version} · 置信度 {entry.confidence.toFixed(2)}
         {entry.evidence_ids.length > 0 ? ` · 证据 ${entry.evidence_ids.length}` : ''}
@@ -147,6 +175,8 @@ export function MemoryPage({
   onOpenArchive,
   narrate,
   memoryRefreshRevision,
+  recalledIds,
+  recallQuery,
 }: {
   activeMemories: LedgerMemorySummary[]
   archivedMemories: LedgerMemorySummary[]
@@ -157,7 +187,17 @@ export function MemoryPage({
   onOpenArchive: () => void
   narrate: (timeline: string) => Promise<string>
   memoryRefreshRevision: number
+  recalledIds: string[]
+  recallQuery: string
 }) {
+  const openThreads = activeMemories.filter(
+    (entry) => entry.kind === 'thread' && entry.thread_state !== 'resolved',
+  )
+  const resolvedThreads = activeMemories.filter(
+    (entry) => entry.kind === 'thread' && entry.thread_state === 'resolved',
+  )
+  const activeViewpoints = activeMemories.filter((entry) => entry.kind !== 'thread')
+  const wasRecalled = (entry: LedgerMemorySummary) => recalledIds.includes(entry.memory_id)
   const [events, setEvents] = useState<LedgerEventNode[]>([])
   const [reviewAt, setReviewAt] = useState(() =>
     localDateTimeInput(new Date(Date.now() - 7 * 86_400_000)),
@@ -275,6 +315,124 @@ export function MemoryPage({
             </div>
           )}
         </Section>
+
+        <Section
+          title={`正在想 / 未完成线索 · ${openThreads.length}`}
+          desc="延续中的思考线索、卡点与没聊完的问题；用户说“继续上次那个”时优先由此接上"
+        >
+          {openThreads.length === 0 && (
+            <div className="empty-inline">还没有延续中的思考线索。</div>
+          )}
+          <div className="memory-list">
+            {openThreads.map((memory) => (
+              <MemoryRow
+                key={memory.memory_id}
+                entry={memory}
+                recalled={wasRecalled(memory)}
+                actions={
+                  <>
+                    <button
+                      className="btn small"
+                      onClick={async () => {
+                        try {
+                          await api.memoryLedgerUpdateThread(
+                            memory.memory_id,
+                            {
+                              thread_state:
+                                memory.thread_state === 'paused' ? 'open' : 'paused',
+                            },
+                            'user',
+                            memory.version,
+                          )
+                          await refreshAll()
+                        } catch (e) {
+                          setNotice(String(e))
+                        }
+                      }}
+                    >
+                      {memory.thread_state === 'paused' ? '继续' : '暂停'}
+                    </button>
+                    <button
+                      className="btn small"
+                      onClick={async () => {
+                        const next = window.prompt('修改思路/未完成线索', memory.content)
+                        if (next === null || !next.trim()) return
+                        try {
+                          await api.memoryLedgerUpdateThread(
+                            memory.memory_id,
+                            { content: next.trim() },
+                            'user',
+                            memory.version,
+                          )
+                          await refreshAll()
+                        } catch (e) {
+                          setNotice(String(e))
+                        }
+                      }}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      className="btn small"
+                      onClick={async () => {
+                        try {
+                          await api.memoryLedgerUpdateThread(
+                            memory.memory_id,
+                            { thread_state: 'resolved' },
+                            'user',
+                            memory.version,
+                          )
+                          setNotice('已把这条思考线索标为已解决（历史仍保留）')
+                          await refreshAll()
+                        } catch (e) {
+                          setNotice(String(e))
+                        }
+                      }}
+                    >
+                      标为已解决
+                    </button>
+                  </>
+                }
+              />
+            ))}
+          </div>
+        </Section>
+
+        {resolvedThreads.length > 0 && (
+          <Section
+            title={`已结束线索 · ${resolvedThreads.length}`}
+            desc="已解决的思考线索不参与当前召回，但仍保留版本与原文"
+          >
+            <div className="memory-list">
+              {resolvedThreads.map((memory) => (
+                <MemoryRow
+                  key={memory.memory_id}
+                  entry={memory}
+                  actions={
+                    <button
+                      className="btn small"
+                      onClick={async () => {
+                        try {
+                          await api.memoryLedgerUpdateThread(
+                            memory.memory_id,
+                            { thread_state: 'open' },
+                            'user',
+                            memory.version,
+                          )
+                          await refreshAll()
+                        } catch (e) {
+                          setNotice(String(e))
+                        }
+                      }}
+                    >
+                      重新打开
+                    </button>
+                  }
+                />
+              ))}
+            </div>
+          </Section>
+        )}
 
         <Section title="手动添加" desc="稳定的用户事实与偏好（用户明确表达，直接生效）">
           <div className="inline-form">
@@ -440,8 +598,12 @@ export function MemoryPage({
         )}
 
         <Section
-          title={`记忆 · ${activeMemories.length}`}
-          desc="仅生效（active）记忆会按当前问题与会话范围召回注入；归档/遗忘的记忆不会注入"
+          title={`生效观点与记忆 · ${activeViewpoints.length}`}
+          desc={
+            recallQuery
+              ? `按当前问题选择性召回，最多注入 8 条（含少量核心画像）；当前问题：“${recallQuery.slice(0, 40)}${recallQuery.length > 40 ? '…' : ''}”`
+              : '仅生效（active）记忆会按当前问题与会话范围召回注入；归档/遗忘的记忆不会注入'
+          }
           actions={
             <>
               {archivedMemories.length > 0 && (
@@ -455,31 +617,109 @@ export function MemoryPage({
             </>
           }
         >
-          {activeMemories.length === 0 && (
-            <div className="empty-inline">还没有记忆。</div>
+          {activeViewpoints.length === 0 && (
+            <div className="empty-inline">还没有观点记忆。</div>
           )}
           <div className="memory-list">
-            {activeMemories.map((memory) => (
+            {activeViewpoints.map((memory) => (
               <MemoryRow
                 key={memory.memory_id}
                 entry={memory}
+                recalled={wasRecalled(memory)}
                 actions={
-                  <button
-                    className="icon-btn danger"
-                    aria-label="归档记忆"
-                    title={`归档（可在历史与归档中恢复）· ${formatDate(Date.parse(memory.updated_at))}`}
-                    onClick={async () => {
-                      try {
-                        await api.memoryLedgerArchive(memory.memory_id, 'manual')
-                        setNotice('已归档，可在「历史与归档」恢复')
-                      } catch (e) {
-                        setNotice(String(e))
-                      }
-                      await refreshAll()
-                    }}
-                  >
-                    <Icon name="archive" size={15} />
-                  </button>
+                  <>
+                    <button
+                      className="btn small"
+                      onClick={async () => {
+                        const next = window.prompt('修改观点内容（会保留旧版本）', memory.content)
+                        if (next === null || !next.trim() || next.trim() === memory.content) {
+                          return
+                        }
+                        try {
+                          await api.memoryLedgerFeedback(
+                            {
+                              kind: 'correct',
+                              target_memory_id: memory.memory_id,
+                              content: next.trim(),
+                            },
+                            'user',
+                            memory.version,
+                          )
+                          setNotice('已写入新版本，旧版本保留在时间线中')
+                          await refreshAll()
+                        } catch (e) {
+                          setNotice(String(e))
+                        }
+                      }}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      className="btn small"
+                      title="标记这条记忆在现实中不再成立；保留内容和历史，不删除"
+                      onClick={async () => {
+                        if (!window.confirm(`将“${memory.content.slice(0, 40)}…”标记为不再成立？`)) {
+                          return
+                        }
+                        try {
+                          await api.memoryLedgerFeedback(
+                            { kind: 'expire', target_memory_id: memory.memory_id },
+                            'user',
+                            memory.version,
+                          )
+                          setNotice('已标记为不再成立，历史仍可回看')
+                          await refreshAll()
+                        } catch (e) {
+                          setNotice(String(e))
+                        }
+                      }}
+                    >
+                      不再成立
+                    </button>
+                    <button
+                      className="btn small"
+                      title="软遗忘：默认不再召回，可在记忆归档恢复"
+                      onClick={async () => {
+                        if (!window.confirm(`忘掉这条记忆？可在「历史与归档 → 记忆归档」恢复。`)) {
+                          return
+                        }
+                        try {
+                          await api.memoryLedgerFeedback(
+                            { kind: 'forget', target_memory_id: memory.memory_id },
+                            'user',
+                            memory.version,
+                          )
+                          setNotice('已软遗忘，可在「历史与归档 → 记忆归档」恢复')
+                          await refreshAll()
+                        } catch (e) {
+                          setNotice(String(e))
+                        }
+                      }}
+                    >
+                      忘掉
+                    </button>
+                    <button
+                      className="icon-btn danger"
+                      aria-label="归档记忆"
+                      title={`归档（可在历史与归档中恢复）· ${formatDate(Date.parse(memory.updated_at))}`}
+                      onClick={async () => {
+                        try {
+                          await api.memoryLedgerArchive(
+                            memory.memory_id,
+                            'manual',
+                            'user',
+                            memory.version,
+                          )
+                          setNotice('已归档，可在「历史与归档」恢复')
+                        } catch (e) {
+                          setNotice(String(e))
+                        }
+                        await refreshAll()
+                      }}
+                    >
+                      <Icon name="archive" size={15} />
+                    </button>
+                  </>
                 }
               />
             ))}

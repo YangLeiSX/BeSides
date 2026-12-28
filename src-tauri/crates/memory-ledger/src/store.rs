@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::domain::{
     normalize_content, Actor, EventAction, EventLink, EventNode, EventPayload, EventRecord,
-    MemoryEventLink, MemoryStatus, RelationKind, Scope,
+    MemoryEventLink, MemoryKind, MemoryStatus, RelationKind, Scope, ThreadState,
 };
 use crate::error::LedgerError;
 
@@ -57,7 +57,13 @@ CREATE TABLE IF NOT EXISTS memories (
     user_explicit INTEGER NOT NULL DEFAULT 0,
     established_actor TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'viewpoint',
+    thread_state TEXT,
+    open_question TEXT,
+    topic TEXT,
+    occurrence_count INTEGER NOT NULL DEFAULT 1,
+    last_active_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS memory_versions (
@@ -123,21 +129,43 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 );
 "#;
 
-pub(crate) fn init_schema(conn: &Connection) -> Result<(), LedgerError> {
-    conn.execute_batch(SCHEMA)?;
-    // Lightweight migration for databases created before the separate
-    // forgotten-origin column existed.
-    let has_column: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name = 'forgotten_previous_status'",
-        [],
+fn ensure_column(conn: &Connection, table: &str, name: &str, ddl: &str) -> Result<(), LedgerError> {
+    let count: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+        [name],
         |r| r.get(0),
     )?;
-    if has_column == 0 {
-        conn.execute(
-            "ALTER TABLE memories ADD COLUMN forgotten_previous_status TEXT",
-            [],
-        )?;
+    if count == 0 {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"), [])?;
     }
+    Ok(())
+}
+
+pub(crate) fn init_schema(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(SCHEMA)?;
+    // Lightweight migrations for databases created before newer columns existed.
+    ensure_column(
+        conn,
+        "memories",
+        "forgotten_previous_status",
+        "forgotten_previous_status TEXT",
+    )?;
+    ensure_column(
+        conn,
+        "memories",
+        "kind",
+        "kind TEXT NOT NULL DEFAULT 'viewpoint'",
+    )?;
+    ensure_column(conn, "memories", "thread_state", "thread_state TEXT")?;
+    ensure_column(conn, "memories", "open_question", "open_question TEXT")?;
+    ensure_column(conn, "memories", "topic", "topic TEXT")?;
+    ensure_column(
+        conn,
+        "memories",
+        "occurrence_count",
+        "occurrence_count INTEGER NOT NULL DEFAULT 1",
+    )?;
+    ensure_column(conn, "memories", "last_active_at", "last_active_at TEXT")?;
     Ok(())
 }
 
@@ -174,6 +202,12 @@ pub(crate) struct MemoryRow {
     pub established_actor: Actor,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub kind: MemoryKind,
+    pub thread_state: Option<ThreadState>,
+    pub open_question: Option<String>,
+    pub topic: Option<String>,
+    pub occurrence_count: i64,
+    pub last_active_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) fn load_memory(
@@ -185,7 +219,8 @@ pub(crate) fn load_memory(
             "SELECT memory_id, status, previous_status, forgotten_previous_status,
                     current_version, scope_kind, scope_key,
                     valid_from, valid_to, confidence, user_explicit, established_actor,
-                    created_at, updated_at
+                    created_at, updated_at, kind, thread_state, open_question, topic,
+                    occurrence_count, last_active_at
              FROM memories WHERE memory_id = ?1",
             [memory_id],
             |r| {
@@ -204,6 +239,12 @@ pub(crate) fn load_memory(
                     r.get::<_, String>(11)?,
                     r.get::<_, String>(12)?,
                     r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                    r.get::<_, Option<String>>(16)?,
+                    r.get::<_, Option<String>>(17)?,
+                    r.get::<_, i64>(18)?,
+                    r.get::<_, Option<String>>(19)?,
                 ))
             },
         )
@@ -224,6 +265,12 @@ pub(crate) fn load_memory(
         established_actor,
         created_at,
         updated_at,
+        kind,
+        thread_state,
+        open_question,
+        topic,
+        occurrence_count,
+        last_active_at,
     )) = raw
     else {
         return Ok(None);
@@ -249,6 +296,15 @@ pub(crate) fn load_memory(
         established_actor: Actor::parse(&established_actor)?,
         created_at: parse_ts(&created_at)?,
         updated_at: parse_ts(&updated_at)?,
+        kind: MemoryKind::parse(&kind)?,
+        thread_state: match thread_state {
+            Some(s) => Some(ThreadState::parse(&s)?),
+            None => None,
+        },
+        open_question,
+        topic,
+        occurrence_count,
+        last_active_at: parse_opt_ts(last_active_at)?,
     }))
 }
 
@@ -315,6 +371,10 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                 user_explicit,
                 relations,
                 events,
+                kind,
+                thread_state,
+                open_question,
+                topic,
             } = payload_of(ev)?
             else {
                 return Err(LedgerError::Storage("payload mismatch for propose".into()));
@@ -325,11 +385,18 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                     ev.memory_id
                 )));
             }
+            let last_active_at = if kind == MemoryKind::Thread {
+                Some(now_str.clone())
+            } else {
+                None
+            };
             conn.execute(
                 "INSERT INTO memories (memory_id, status, previous_status, current_version,
                     scope_kind, scope_key, valid_from, valid_to, confidence, user_explicit,
-                    established_actor, created_at, updated_at)
-                 VALUES (?1, 'candidate', NULL, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                    established_actor, created_at, updated_at, kind, thread_state,
+                    open_question, topic, occurrence_count, last_active_at)
+                 VALUES (?1, 'candidate', NULL, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9,
+                    ?10, ?11, ?12, ?13, 1, ?14)",
                 params![
                     ev.memory_id,
                     scope.kind(),
@@ -340,6 +407,11 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                     if user_explicit { 1 } else { 0 },
                     ev.actor.as_str(),
                     now_str,
+                    kind.as_str(),
+                    thread_state.map(ThreadState::as_str),
+                    open_question,
+                    topic,
+                    last_active_at,
                 ],
             )?;
             conn.execute(
@@ -424,6 +496,11 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                 valid_to,
                 confidence,
                 from_candidate_id,
+                thread_state,
+                open_question,
+                topic,
+                occurrence_delta,
+                events: revised_events,
             } = payload_of(ev)?
             else {
                 return Err(LedgerError::Storage("payload mismatch for revise".into()));
@@ -496,11 +573,22 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
             } else {
                 m.status
             };
+            let next_thread_state = thread_state.or(m.thread_state);
+            let next_open_question = open_question.or(m.open_question);
+            let next_topic = topic.or(m.topic);
+            let next_occurrence = (m.occurrence_count + occurrence_delta).max(1);
+            let next_last_active = if m.kind == MemoryKind::Thread {
+                Some(now_str.clone())
+            } else {
+                m.last_active_at.map(format_ts)
+            };
             conn.execute(
                 "UPDATE memories SET status = ?1, current_version = ?2, scope_kind = ?3,
                     scope_key = ?4, valid_from = ?5, valid_to = ?6, confidence = ?7,
-                    user_explicit = ?8, established_actor = ?9, updated_at = ?10
-                 WHERE memory_id = ?11",
+                    user_explicit = ?8, established_actor = ?9, updated_at = ?10,
+                    thread_state = ?11, open_question = ?12, topic = ?13,
+                    occurrence_count = ?14, last_active_at = ?15
+                 WHERE memory_id = ?16",
                 params![
                     new_status.as_str(),
                     new_version,
@@ -520,9 +608,23 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                         m.established_actor.as_str()
                     },
                     now_str,
+                    next_thread_state.map(ThreadState::as_str),
+                    next_open_question,
+                    next_topic,
+                    next_occurrence,
+                    next_last_active,
                     ev.memory_id,
                 ],
             )?;
+            if !revised_events.is_empty() {
+                link_memory_events(
+                    conn,
+                    &ev.memory_id,
+                    &revised_events,
+                    Some("linked by revision"),
+                    &now_str,
+                )?;
+            }
             if let Some(candidate_id) = from_candidate_id {
                 // Adopting a contradicting candidate: the candidate becomes the
                 // superseded predecessor of the revised viewpoint, and the new

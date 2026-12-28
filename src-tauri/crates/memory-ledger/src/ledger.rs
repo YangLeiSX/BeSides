@@ -9,9 +9,9 @@ use crate::clock::{Clock, SystemClock};
 use crate::domain::{
     normalize_content, Actor, CandidateInput, ContextView, EventAction, EventInput, EventLink,
     EventNode, EventPayload, EventRecord, EvidenceRef, FeedbackInput, FeedbackResult, IngestResult,
-    IngestTurnInput, LegacyMemoryInput, ListMemoriesQuery, MemoryDetail, MemoryRelation,
-    MemoryStatus, MemorySummary, MemoryVersion, ProposeEventOutcome, ProposeOutcome, RecallQuery,
-    RelationKind, Scope,
+    IngestTurnInput, LegacyMemoryInput, ListMemoriesQuery, MemoryDetail, MemoryKind,
+    MemoryRelation, MemoryStatus, MemorySummary, MemoryVersion, ProposeEventOutcome,
+    ProposeOutcome, RecallQuery, RelationKind, Scope, ThreadState, ThreadUpdateInput,
 };
 use crate::error::LedgerError;
 use crate::extract::{ConversationSnapshot, EvidenceMessage};
@@ -479,6 +479,16 @@ impl Ledger {
         }
         ensure_messages_exist(&self.conn, &input.evidence_ids)?;
         validate_validity(input.valid_from, input.valid_to)?;
+        let kind = input.kind;
+        let (thread_state, open_question, topic) = if kind == MemoryKind::Thread {
+            (
+                Some(input.thread_state.unwrap_or(ThreadState::Open)),
+                input.open_question,
+                input.topic,
+            )
+        } else {
+            (None, None, None)
+        };
 
         let mut supports = Vec::new();
         let mut others = Vec::new();
@@ -612,6 +622,10 @@ impl Ledger {
                 user_explicit: false,
                 relations,
                 events: event_links,
+                kind,
+                thread_state,
+                open_question,
+                topic,
             },
         }];
         // Phase 0: NEW extracted viewpoints without a contradiction are confirmed
@@ -740,6 +754,10 @@ impl Ledger {
                             user_explicit: explicit_user,
                             relations: Vec::new(),
                             events: Vec::new(),
+                            kind: MemoryKind::Viewpoint,
+                            thread_state: None,
+                            open_question: None,
+                            topic: None,
                         },
                     },
                     EventDraft {
@@ -848,6 +866,11 @@ impl Ledger {
                         valid_to,
                         confidence: None,
                         from_candidate_id: archived_candidate.clone(),
+                        thread_state: None,
+                        open_question: None,
+                        topic: None,
+                        occurrence_delta: 0,
+                        events: Vec::new(),
                     },
                 }];
                 if let Some(cid) = &archived_candidate {
@@ -891,6 +914,11 @@ impl Ledger {
                         valid_to: Some(effective_valid_to),
                         confidence: None,
                         from_candidate_id: None,
+                        thread_state: None,
+                        open_question: None,
+                        topic: None,
+                        occurrence_delta: 0,
+                        events: Vec::new(),
                     },
                 }])?;
                 self.feedback_result(&target_memory_id, "expire", None)
@@ -942,6 +970,10 @@ impl Ledger {
                             user_explicit: explicit_user,
                             relations: Vec::new(),
                             events: Vec::new(),
+                            kind: MemoryKind::Viewpoint,
+                            thread_state: None,
+                            open_question: None,
+                            topic: None,
                         },
                     },
                     EventDraft {
@@ -1005,6 +1037,10 @@ impl Ledger {
                     user_explicit: input.user_explicit,
                     relations: Vec::new(),
                     events: Vec::new(),
+                    kind: MemoryKind::Viewpoint,
+                    thread_state: None,
+                    open_question: None,
+                    topic: None,
                 },
             },
             input.created_at,
@@ -1062,6 +1098,144 @@ impl Ledger {
         }
         self.commit_timed_drafts(timed)?;
         self.feedback_result(&memory_id, "import", None)
+    }
+
+    /// Update an open/paused thought thread: content summary, state, open
+    /// question or topic. Every change is a `Revise` event, so old versions and
+    /// the timeline remain intact. No-op metadata updates still bump
+    /// `last_active_at` and occurrence count for fresh threads.
+    pub fn update_thread(
+        &mut self,
+        memory_id: &str,
+        input: ThreadUpdateInput,
+        actor: Actor,
+        expected_version: Option<i64>,
+    ) -> Result<FeedbackResult, LedgerError> {
+        self.check_expected_version(memory_id, expected_version)?;
+        let m = store::require_memory(&self.conn, memory_id)?;
+        if m.kind != MemoryKind::Thread {
+            return Err(LedgerError::InvalidInput(format!(
+                "memory {memory_id} is not a thought thread"
+            )));
+        }
+        match m.status {
+            MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {}
+            other => {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "cannot update thread {memory_id} in status {}",
+                    other.as_str()
+                )))
+            }
+        }
+        if !input.evidence_ids.is_empty() {
+            ensure_messages_exist(&self.conn, &input.evidence_ids)?;
+        }
+        let content = match input.content {
+            Some(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(LedgerError::InvalidInput(
+                        "thread content must not be empty".into(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        self.commit_drafts(vec![EventDraft {
+            memory_id: memory_id.to_string(),
+            action: EventAction::Revise,
+            actor,
+            source_ids: input.evidence_ids,
+            reason: Some("thread update".into()),
+            payload: EventPayload::Revise {
+                content,
+                scope: None,
+                valid_from: None,
+                valid_to: None,
+                confidence: None,
+                from_candidate_id: None,
+                thread_state: input.thread_state,
+                open_question: input.open_question,
+                topic: input.topic,
+                occurrence_delta: input.occurrence_delta,
+                events: Vec::new(),
+            },
+        }])?;
+        self.feedback_result(memory_id, "update_thread", None)
+    }
+
+    /// Replace an extracted viewpoint's current content with a newer user
+    /// statement, keeping the old content as a superseded version. Only
+    /// extracted memories may be rewritten automatically; user/agent-confirmed
+    /// memories require an explicit correction or conflict confirmation.
+    pub fn supersede_extracted(
+        &mut self,
+        target_memory_id: &str,
+        content: &str,
+        mut evidence_ids: Vec<String>,
+        event_ids: Vec<String>,
+        expected_version: Option<i64>,
+    ) -> Result<FeedbackResult, LedgerError> {
+        self.check_expected_version(target_memory_id, expected_version)?;
+        let target = store::require_memory(&self.conn, target_memory_id)?;
+        if target.kind != MemoryKind::Viewpoint
+            || target.status != MemoryStatus::Active
+            || target.established_actor != Actor::Extracted
+            || target.user_explicit
+        {
+            return Err(LedgerError::Conflict(format!(
+                "memory {target_memory_id} requires explicit confirmation before replacement"
+            )));
+        }
+        let content = content.trim().to_string();
+        if content.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "superseding content must not be empty".into(),
+            ));
+        }
+        if evidence_ids.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "supersede requires at least one evidence_id".into(),
+            ));
+        }
+        let mut links = Vec::new();
+        for event_id in &event_ids {
+            if store::load_event_node(&self.conn, event_id)?.is_none() {
+                return Err(LedgerError::NotFound(format!("event {event_id}")));
+            }
+            for message_id in store::event_evidence_ids(&self.conn, event_id)? {
+                if !evidence_ids.contains(&message_id) {
+                    evidence_ids.push(message_id);
+                }
+            }
+            links.push(EventLink {
+                event_id: event_id.clone(),
+                kind: RelationKind::Supports,
+            });
+        }
+        ensure_messages_exist(&self.conn, &evidence_ids)?;
+        self.commit_drafts(vec![EventDraft {
+            memory_id: target_memory_id.to_string(),
+            action: EventAction::Revise,
+            actor: Actor::Extracted,
+            source_ids: evidence_ids,
+            reason: Some("superseded by newer user statement".into()),
+            payload: EventPayload::Revise {
+                content: Some(content),
+                scope: None,
+                valid_from: None,
+                valid_to: None,
+                confidence: Some(0.7),
+                from_candidate_id: None,
+                thread_state: None,
+                open_question: None,
+                topic: None,
+                occurrence_delta: 0,
+                events: links,
+            },
+        }])?;
+        self.feedback_result(target_memory_id, "supersede", None)
     }
 
     // ------------------------------------------------------------------
@@ -1421,6 +1595,7 @@ impl Ledger {
         let offset = i64::try_from(query.offset.unwrap_or(0)).unwrap_or(i64::MAX);
 
         let status_filter = query.status.map(|s| s.as_str());
+        let kind_filter = query.kind.map(|k| k.as_str());
         let (scope_kind, scope_key) = match &query.scope {
             Some(scope) => (Some(scope.kind()), scope.key()),
             None => (None, None),
@@ -1429,16 +1604,25 @@ impl Ledger {
         let mut stmt = self.conn.prepare(
             "SELECT m.memory_id, m.status, m.scope_kind, m.scope_key, m.valid_from, m.valid_to,
                     m.confidence, m.user_explicit, m.established_actor, m.current_version,
-                    m.created_at, m.updated_at, v.content
+                    m.created_at, m.updated_at, v.content, m.kind, m.thread_state,
+                    m.open_question, m.topic, m.occurrence_count, m.last_active_at
              FROM memories m
              JOIN memory_versions v ON v.memory_id = m.memory_id AND v.version = m.current_version
              WHERE (?1 IS NULL OR m.status = ?1)
                AND (?2 IS NULL OR (m.scope_kind = ?2 AND m.scope_key IS ?3))
+               AND (?6 IS NULL OR m.kind = ?6)
              ORDER BY m.updated_at DESC, m.memory_id ASC
              LIMIT ?4 OFFSET ?5",
         )?;
         let rows = stmt.query_map(
-            params![status_filter, scope_kind, scope_key, limit as i64, offset],
+            params![
+                status_filter,
+                scope_kind,
+                scope_key,
+                limit as i64,
+                offset,
+                kind_filter
+            ],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1454,6 +1638,12 @@ impl Ledger {
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
                     r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, Option<String>>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                    r.get::<_, Option<String>>(16)?,
+                    r.get::<_, i64>(17)?,
+                    r.get::<_, Option<String>>(18)?,
                 ))
             },
         )?;
@@ -1474,6 +1664,12 @@ impl Ledger {
                 created_at,
                 updated_at,
                 content,
+                kind,
+                thread_state,
+                open_question,
+                topic,
+                occurrence_count,
+                last_active_at,
             ) = row?;
             summaries.push(MemorySummary {
                 evidence_ids: store::evidence_ids(&self.conn, &memory_id)?,
@@ -1495,6 +1691,18 @@ impl Ledger {
                 version,
                 created_at: store::parse_ts(&created_at)?,
                 updated_at: store::parse_ts(&updated_at)?,
+                kind: MemoryKind::parse(&kind)?,
+                thread_state: match thread_state {
+                    Some(s) => Some(ThreadState::parse(&s)?),
+                    None => None,
+                },
+                open_question,
+                topic,
+                occurrence_count,
+                last_active_at: match last_active_at {
+                    Some(v) => Some(store::parse_ts(&v)?),
+                    None => None,
+                },
             });
         }
 
@@ -1565,6 +1773,12 @@ impl Ledger {
             created_at: m.created_at,
             updated_at: m.updated_at,
             evidence_ids,
+            kind: m.kind,
+            thread_state: m.thread_state,
+            open_question: m.open_question,
+            topic: m.topic,
+            occurrence_count: m.occurrence_count,
+            last_active_at: m.last_active_at,
         })
     }
 

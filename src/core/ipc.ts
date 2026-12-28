@@ -73,6 +73,9 @@ export type MemoryStatus =
   | 'archived'
   | 'forgotten'
 
+export type MemoryKind = 'viewpoint' | 'thread'
+export type ThreadState = 'open' | 'paused' | 'resolved'
+
 export type LedgerScope =
   | { kind: 'global' }
   | { kind: 'project' | 'conversation' | 'topic'; id: string }
@@ -91,6 +94,12 @@ export interface LedgerMemorySummary {
   created_at: string
   updated_at: string
   evidence_ids: string[]
+  kind?: MemoryKind
+  thread_state?: ThreadState | null
+  open_question?: string | null
+  topic?: string | null
+  occurrence_count?: number
+  last_active_at?: string | null
 }
 
 export interface LedgerContextItem {
@@ -105,6 +114,13 @@ export interface LedgerContextItem {
   version: number
   updated_at: string
   score: number
+  kind?: MemoryKind
+  thread_state?: ThreadState | null
+  open_question?: string | null
+  topic?: string | null
+  occurrence_count?: number
+  last_active_at?: string | null
+  core?: boolean
 }
 
 export interface LedgerConflictItem {
@@ -577,6 +593,8 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
     case 'memory_ledger_detail':
     case 'memory_ledger_propose':
     case 'memory_ledger_feedback':
+    case 'memory_ledger_update_thread':
+    case 'memory_ledger_supersede':
     case 'memory_ledger_archive':
     case 'memory_ledger_restore':
     case 'memory_ledger_purge':
@@ -737,6 +755,39 @@ export const api = {
     call<LedgerFeedbackResult>('memory_ledger_feedback', {
       input,
       actor,
+      expectedVersion: expectedVersion ?? null,
+    }),
+  memoryLedgerUpdateThread: (
+    memoryId: string,
+    input: {
+      content?: string
+      thread_state?: ThreadState
+      open_question?: string
+      topic?: string
+      occurrence_delta?: number
+      evidence_ids?: string[]
+    },
+    actor: 'user' | 'agent_tool' | 'extracted' = 'user',
+    expectedVersion?: number,
+  ) =>
+    call<LedgerFeedbackResult>('memory_ledger_update_thread', {
+      memoryId,
+      input,
+      actor,
+      expectedVersion: expectedVersion ?? null,
+    }),
+  memoryLedgerSupersede: (
+    targetMemoryId: string,
+    content: string,
+    evidenceIds: string[],
+    eventIds: string[],
+    expectedVersion?: number,
+  ) =>
+    call<LedgerFeedbackResult>('memory_ledger_supersede', {
+      targetMemoryId,
+      content,
+      evidenceIds,
+      eventIds,
       expectedVersion: expectedVersion ?? null,
     }),
   memoryLedgerArchive: (

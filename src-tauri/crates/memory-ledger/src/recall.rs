@@ -5,7 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::clock::Clock;
 use crate::domain::{
     Actor, ConflictItem, ContextEvent, ContextItem, ContextView, EventPayload, EventRecord,
-    EvidenceRef, MemoryStatus, RecallContext, RecallQuery, Scope, ViewpointChange,
+    EvidenceRef, MemoryKind, MemoryStatus, RecallContext, RecallQuery, Scope, ThreadState,
+    ViewpointChange,
 };
 use crate::error::LedgerError;
 use crate::store::{self, evidence_ids, format_ts, parse_ts};
@@ -23,6 +24,12 @@ struct LoadedMemory {
     version_at: i64,
     updated_at: chrono::DateTime<chrono::Utc>,
     content: String,
+    kind: MemoryKind,
+    thread_state: Option<ThreadState>,
+    open_question: Option<String>,
+    topic: Option<String>,
+    occurrence_count: i64,
+    last_active_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Load the projection plus the content version that was current at `as_of`.
@@ -34,7 +41,8 @@ fn load_current(
     let mut stmt = conn.prepare(
         "SELECT m.memory_id, m.status, m.scope_kind, m.scope_key, m.valid_from, m.valid_to,
                 m.confidence, m.user_explicit, m.established_actor, v.version,
-                m.updated_at, v.content
+                m.updated_at, v.content, m.kind, m.thread_state, m.open_question, m.topic,
+                m.occurrence_count, m.last_active_at
          FROM memories m
          JOIN memory_versions v ON v.memory_id = m.memory_id
           AND v.version = (
@@ -58,6 +66,12 @@ fn load_current(
                 r.get::<_, i64>(9)?,
                 r.get::<_, String>(10)?,
                 r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<String>>(14)?,
+                r.get::<_, Option<String>>(15)?,
+                r.get::<_, i64>(16)?,
+                r.get::<_, Option<String>>(17)?,
             ))
         })?;
         for row in rows {
@@ -79,6 +93,12 @@ fn load_current(
         version_at,
         updated_at,
         content,
+        kind,
+        thread_state,
+        open_question,
+        topic,
+        occurrence_count,
+        last_active_at,
     ) in raw
     {
         out.push(LoadedMemory {
@@ -99,6 +119,18 @@ fn load_current(
             version_at,
             updated_at: parse_ts(&updated_at)?,
             content,
+            kind: MemoryKind::parse(&kind)?,
+            thread_state: match thread_state {
+                Some(s) => Some(ThreadState::parse(&s)?),
+                None => None,
+            },
+            open_question,
+            topic,
+            occurrence_count,
+            last_active_at: match last_active_at {
+                Some(v) => Some(parse_ts(&v)?),
+                None => None,
+            },
         });
     }
     Ok(out)
@@ -307,6 +339,81 @@ fn fts_match_ids(conn: &Connection, query: &str) -> Result<HashSet<String>, Ledg
     Ok(out)
 }
 
+const RECALL_STOP_TERMS: [&str; 18] = [
+    "用户",
+    "我的",
+    "我们",
+    "什么",
+    "怎么",
+    "这个",
+    "那个",
+    "之前",
+    "现在",
+    "一下",
+    "可以",
+    "是否",
+    "为什么",
+    "如何",
+    "继续",
+    "上次",
+    "那个",
+    "自己",
+];
+
+/// Lightweight language-neutral query terms: Latin words plus CJK bigrams.
+/// The ledger FTS trigram index only handles exact phrases, so recall needs
+/// these terms for partial/relevant matching in normal Chinese questions.
+fn query_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut cjk_run = String::new();
+    let flush_cjk = |run: &mut String, out: &mut Vec<String>| {
+        let chars: Vec<char> = run.chars().collect();
+        if chars.len() <= 2 {
+            if !chars.is_empty() {
+                out.push(run.clone());
+            }
+        } else {
+            for tri in chars.windows(3) {
+                out.push(tri.iter().collect());
+            }
+        }
+        run.clear();
+    };
+    let mut latin = String::new();
+    let flush_latin = |word: &mut String, out: &mut Vec<String>| {
+        if word.chars().count() >= 2 {
+            out.push(word.clone());
+        }
+        word.clear();
+    };
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk_run, &mut terms);
+            latin.push(ch.to_ascii_lowercase());
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            flush_latin(&mut latin, &mut terms);
+            cjk_run.push(ch);
+        } else {
+            flush_latin(&mut latin, &mut terms);
+            flush_cjk(&mut cjk_run, &mut terms);
+        }
+    }
+    flush_latin(&mut latin, &mut terms);
+    flush_cjk(&mut cjk_run, &mut terms);
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for term in terms {
+        if RECALL_STOP_TERMS.contains(&term.as_str()) || !seen.insert(term.clone()) {
+            continue;
+        }
+        unique.push(term);
+        if unique.len() >= 96 {
+            break;
+        }
+    }
+    unique
+}
+
 fn cached_evidence(
     conn: &Connection,
     cache: &mut HashMap<String, Vec<String>>,
@@ -347,6 +454,7 @@ struct Matcher {
     query_empty: bool,
     fts_ids: HashSet<String>,
     short_lower: Option<String>,
+    terms: Vec<String>,
 }
 
 impl Matcher {
@@ -357,33 +465,81 @@ impl Matcher {
                 query_empty: true,
                 fts_ids: HashSet::new(),
                 short_lower: None,
+                terms: Vec::new(),
             });
         }
         let char_count = trimmed.chars().count();
+        let terms = query_terms(trimmed);
         if char_count >= 3 {
+            let fts_ids = fts_match_ids(conn, trimmed).unwrap_or_default();
             Ok(Matcher {
                 query_empty: false,
-                fts_ids: fts_match_ids(conn, trimmed)?,
+                fts_ids,
                 short_lower: None,
+                terms,
             })
         } else {
             Ok(Matcher {
                 query_empty: false,
                 fts_ids: HashSet::new(),
                 short_lower: Some(trimmed.to_lowercase()),
+                terms,
             })
         }
     }
 
-    fn matches(&self, memory_id: &str, content: &str) -> bool {
+    /// 0..=1 lexical relevance for ranking; exact phrase gets the top band.
+    fn relevance(&self, memory_id: &str, content: &str) -> f64 {
         if self.query_empty {
-            return true;
+            return 1.0;
         }
         if let Some(short) = &self.short_lower {
-            return content.to_lowercase().contains(short);
+            return if content.to_lowercase().contains(short) {
+                1.0
+            } else {
+                0.0
+            };
         }
-        self.fts_ids.contains(memory_id)
+        let lower = content.to_lowercase();
+        let mut hits = 0usize;
+        for term in &self.terms {
+            if lower.contains(term) {
+                hits += 1;
+            }
+        }
+        let term_score = if self.terms.is_empty() {
+            0.0
+        } else {
+            hits as f64 / self.terms.len() as f64
+        };
+        if self.fts_ids.contains(memory_id) {
+            1.0_f64.max(term_score) + 0.25
+        } else if hits > 0 {
+            0.25 + term_score
+        } else {
+            0.0
+        }
     }
+
+    fn matches(&self, memory_id: &str, content: &str) -> bool {
+        self.relevance(memory_id, content) > 0.0
+    }
+}
+
+fn is_continuation_query(query: &str) -> bool {
+    const MARKERS: [&str; 10] = [
+        "继续上次",
+        "上次那个",
+        "上次聊",
+        "接着上次",
+        "接着聊",
+        "之前那个",
+        "没聊完",
+        "未完成",
+        "继续聊",
+        "回到上次",
+    ];
+    MARKERS.iter().any(|marker| query.contains(marker))
 }
 
 pub(crate) fn recall(
@@ -406,6 +562,8 @@ pub(crate) fn recall(
     };
     let ctx = query.context.unwrap_or_default();
     let matcher = Matcher::new(conn, &query.query)?;
+    let continuation_query = !matcher.query_empty && is_continuation_query(&query.query);
+    let include_core = query.include_core.unwrap_or(false);
 
     let mut memories = load_current(conn, as_of)?;
     if requested_as_of.is_some() {
@@ -434,9 +592,28 @@ pub(crate) fn recall(
         if !scope_allowed(&m.scope, &ctx) || !valid_at(m, as_of) {
             continue;
         }
-        if !matcher.matches(&m.memory_id, &m.content) {
+        let is_thread = m.kind == MemoryKind::Thread;
+        if is_thread
+            && !matches!(
+                m.thread_state.unwrap_or(ThreadState::Open),
+                ThreadState::Open | ThreadState::Paused
+            )
+        {
             continue;
         }
+        let core = !is_thread && (m.user_explicit || m.established_actor == Actor::User);
+        let relevance = if is_thread && continuation_query {
+            1.0
+        } else {
+            matcher.relevance(&m.memory_id, &m.content)
+        };
+        // A non-empty query is selective: memories (and threads) must match
+        // lexical relevance or the explicit continuation intent. The host chat
+        // recall can additionally keep up to 3 user-explicit core viewpoints.
+        if relevance <= 0.0 && !(include_core && core && !matcher.query_empty) {
+            continue;
+        }
+        let relevance = if relevance <= 0.0 { 0.3 } else { relevance };
         let scope_weight = if matches!(m.scope, Scope::Global) {
             0.8
         } else {
@@ -447,7 +624,16 @@ pub(crate) fn recall(
         } else {
             0.6
         };
-        let score = scope_weight * trust * freshness(m.updated_at, as_of) * m.confidence;
+        let recency = if is_thread {
+            m.last_active_at.unwrap_or(m.updated_at)
+        } else {
+            m.updated_at
+        };
+        let mut score =
+            scope_weight * trust * freshness(recency, as_of) * m.confidence * (0.4 + relevance);
+        if is_thread && continuation_query {
+            score *= 1.5;
+        }
         items.push(ContextItem {
             memory_id: m.memory_id.clone(),
             content: m.content.clone(),
@@ -460,6 +646,13 @@ pub(crate) fn recall(
             version: m.version_at,
             updated_at: m.updated_at,
             score,
+            kind: m.kind,
+            thread_state: m.thread_state,
+            open_question: m.open_question.clone(),
+            topic: m.topic.clone(),
+            occurrence_count: m.occurrence_count,
+            last_active_at: m.last_active_at,
+            core,
         });
     }
     items.sort_by(|a, b| {
@@ -469,7 +662,26 @@ pub(crate) fn recall(
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.memory_id.cmp(&b.memory_id))
     });
-    items.truncate(limit);
+    if matcher.query_empty {
+        items.truncate(limit);
+    } else {
+        // Cap always-on core profile memories so query relevance has room.
+        let mut kept = Vec::with_capacity(limit.min(items.len()));
+        let mut core_kept = 0usize;
+        for item in items {
+            if item.core {
+                if core_kept >= 3 {
+                    continue;
+                }
+                core_kept += 1;
+            }
+            kept.push(item);
+            if kept.len() >= limit {
+                break;
+            }
+        }
+        items = kept;
+    }
 
     // ---- one-hop graph expansion (supersedes/contradicts/supports/related_to) ----
     if expand_relations && !items.is_empty() && items.len() < limit {
@@ -518,6 +730,13 @@ pub(crate) fn recall(
                 version: m.version_at,
                 updated_at: m.updated_at,
                 score,
+                kind: m.kind,
+                thread_state: m.thread_state,
+                open_question: m.open_question.clone(),
+                topic: m.topic.clone(),
+                occurrence_count: m.occurrence_count,
+                last_active_at: m.last_active_at,
+                core: false,
             });
         }
     }

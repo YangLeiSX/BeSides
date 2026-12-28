@@ -1,4 +1,5 @@
-import type { LedgerContextView, LedgerMemorySummary } from './ipc'
+import type { LedgerContextView, LedgerMemorySummary, LedgerContextItem } from './ipc'
+import type { Message } from './types'
 import { formatDay } from './time-context'
 
 /** Escape text/attribute values before interpolating them into prompt XML. */
@@ -17,7 +18,9 @@ export function escapeMemoryXml(value: string): string {
  * asks the user instead of treating an unresolved claim as a fact.
  */
 export function buildLedgerMemoriesXml(entries: LedgerMemorySummary[]): string {
-  const active = entries.filter((entry) => entry.status === 'active')
+  const active = entries.filter(
+    (entry) => entry.status === 'active' && (entry.kind ?? 'viewpoint') !== 'thread',
+  )
   if (active.length === 0) return ''
   const items = active
     .map((entry) => {
@@ -29,18 +32,55 @@ export function buildLedgerMemoriesXml(entries: LedgerMemorySummary[]): string {
   return `<user_profile>\n<user_memory type="ledger">\n${items}\n</user_memory>\n</user_profile>`
 }
 
+/** Query built from the latest user turn for selective memory recall. */
+export function buildRecallQuery(messages: Message[]): string {
+  const userTurns = messages.filter((m) => m.role === 'user' && m.id !== 'streaming')
+  const latest = userTurns[userTurns.length - 1]
+  if (!latest) return ''
+  return latest.parts
+    .map((p) => (p.type === 'text' ? p.text : ''))
+    .join('')
+    .trim()
+    .slice(-400)
+}
+
+function renderMemoryItem(item: LedgerContextItem | LedgerMemorySummary): string {
+  const date = item.updated_at ? formatDay(Date.parse(item.updated_at)) : ''
+  const dateAttr = date ? ` date="${escapeMemoryXml(date)}"` : ''
+  return `<item id="${escapeMemoryXml(item.memory_id)}" v="${item.version}"${dateAttr} confidence="${item.confidence}">${escapeMemoryXml(item.content)}</item>`
+}
+
+function renderThreadItem(item: LedgerContextItem): string {
+  const lastActive = item.last_active_at ?? item.updated_at
+  const date = lastActive ? formatDay(Date.parse(lastActive)) : ''
+  const attrs = [
+    `id="${escapeMemoryXml(item.memory_id)}"`,
+    `v="${item.version}"`,
+    `state="${escapeMemoryXml(item.thread_state ?? 'open')}"`,
+    item.topic ? `topic="${escapeMemoryXml(item.topic)}"` : '',
+    date ? `last_active="${escapeMemoryXml(date)}"` : '',
+    `confidence="${item.confidence}"`,
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const question = item.open_question
+    ? `\n<open_question>${escapeMemoryXml(item.open_question)}</open_question>`
+    : ''
+  return `<thread ${attrs}>${escapeMemoryXml(item.content)}${question}</thread>`
+}
+
 /** Query-relevant ContextView -> `<user_profile>` plus `<memory_conflicts>`. */
 export function buildLedgerRecallXml(view: LedgerContextView): string {
   const blocks: string[] = []
-  if (view.items.length > 0) {
-    const items = view.items
-      .map((item) => {
-        const date = item.updated_at ? formatDay(Date.parse(item.updated_at)) : ''
-        const dateAttr = date ? ` date="${escapeMemoryXml(date)}"` : ''
-        return `<item id="${escapeMemoryXml(item.memory_id)}" v="${item.version}"${dateAttr} confidence="${item.confidence}">${escapeMemoryXml(item.content)}</item>`
-      })
-      .join('\n')
+  const viewpoints = view.items.filter((item) => (item.kind ?? 'viewpoint') !== 'thread')
+  const threads = view.items.filter((item) => item.kind === 'thread')
+  if (viewpoints.length > 0) {
+    const items = viewpoints.map(renderMemoryItem).join('\n')
     blocks.push(`<user_memory type="ledger">\n${items}\n</user_memory>`)
+  }
+  if (threads.length > 0) {
+    const items = threads.map(renderThreadItem).join('\n')
+    blocks.push(`<open_threads>\n${items}\n</open_threads>`)
   }
   if (view.conflicts.length > 0) {
     const conflicts = view.conflicts
@@ -92,6 +132,37 @@ export const EVENT_EXTRACT_PROMPT = `你是对话事件抽取器。只记录本�
 本轮对话（每行开头的 [id] 是证据 id）：
 {{conversation}}`
 
+/**
+ * L2b: ongoing thought threads / unfinished topics. Separate from factual
+ * events and stable viewpoints: captures what the user is currently turning
+ * over, where they are stuck, and what was left unfinished.
+ */
+export const THREAD_DIGEST_PROMPT = `你在维护用户的思考线索（不是用户画像，也不是事实清单）。
+从本轮对话中识别：
+- 用户当前正在思考的主题
+- 卡住或还没解决的问题
+- 反复出现但尚无结论的念头
+- 上次聊完留下的未完结线索
+只记录用户的思考轨迹，不写评价、建议或对用户的推测；不要记录一次性寒暄、纯技术问答结论或已经结束的事项。
+每条线索必须引用本轮对话中出现过的消息 id。
+
+已有线索（target 填这里的 i）：
+{{threadsText}}
+
+本轮对话（每行开头的 [id] 是证据 id）：
+{{conversation}}
+
+只输出严格 JSON：
+{"threads":[{"action":"NEW|UPDATE|RESOLVE|SKIP","target":0,"content":"当前思路/问题的简洁描述","topic":"主题","open_question":"卡在哪/还没解决什么","state":"open|paused|resolved","confidence":0.7,"evidence":["消息id"]}]}
+规则：
+- NEW：新出现且值得下次接上的思路；content、topic、open_question 必填。
+- UPDATE：与已有某条线索是同一主题，补充进展或改写描述；必须给 target。
+- RESOLVE：用户明确说已经解决/不再想这条线索；必须给 target，state 填 resolved。
+- SKIP：不产生可延续的思考线索。
+- index 与 target 都从 0 开始；找不到对应已有线索就 NEW 或 SKIP，不要猜 target。
+- 最多 3 条；没有线索返回 {"threads":[]}。
+- 不要记录密码、密钥、令牌、证件、银行卡、文件路径、邮箱。`
+
 export const SMART_ADD_BATCH_PROMPT = `你在维护用户的长期观点画像（观点是会影响未来行动的判断、偏好或约束，从事件中提炼，不是事件复述）。
 对每条新事件判断相对已有观点的动作：
 - NEW：事件里有一个会影响后续行动的新观点/偏好/长期约束，且已有观点里没有
@@ -112,6 +183,7 @@ SUPPORT / CONTRADICT 必须给 target；找不到对应条目就用 SKIP，绝�
 SKIP 可以不写 content。`
 
 export const MEMORY_CONTEXT_RULES_ZH = `你会收到 <user_profile> 中的 <user_memory> 条目，每条带 id、v（版本号）、date（最后更新日期）和 confidence（置信度）。
+- 若收到 <open_threads>，其中是用户仍在延续的思考线索与未完成问题，带 state、topic、last_active 和 open_question。用户说“继续上次那个 / 接着聊 / 还没聊完”时优先从这些线索接上话题，再按需用历史对话工具补上下文；不要把它们当成已确认事实或长期偏好。
 - 时间敏感的内容以当前时间为准；不要把较早 date 的记忆当成现在的状态，必要时说明它记于哪天。
 - 每次回答前先阅读这份用户画像：与当前问题相关的条目要主动应用，尤其是用户偏好、常用术语、语气和长期约束。
 - 不要让用户重复已经告诉过你的信息；记忆里没有的当前状态、时间敏感事实仍然要询问或说明不确定，不要从旧记忆推断。
