@@ -655,13 +655,14 @@ fn thread_lifecycle_supports_continuation_recall_and_versioning() {
 }
 
 #[test]
-fn supersede_extracted_rewrites_version_but_refuses_explicit_memory() {
+fn resolve_contradiction_keeps_old_statement_recallable_as_low_confidence_history() {
     let mut env = Env::new();
     env.ingest(
         "t1",
         &[
             ("m1", "user", "我现在用 VS Code"),
             ("m2", "user", "其实我现在改用 Cursor 了"),
+            ("m3", "assistant", "你可以试试 Cursor 的自动补全"),
         ],
     );
     let extracted = env
@@ -672,7 +673,7 @@ fn supersede_extracted_rewrites_version_but_refuses_explicit_memory() {
                 scope: None,
                 valid_from: None,
                 valid_to: None,
-                confidence: Some(0.5),
+                confidence: Some(0.8),
                 evidence_ids: vec!["m1".into()],
                 relations: vec![],
                 kind: MemoryKind::Viewpoint,
@@ -700,21 +701,69 @@ fn supersede_extracted_rewrites_version_but_refuses_explicit_memory() {
     env.clock.advance(Duration::days(3));
     let result = env
         .ledger
-        .supersede_extracted(
+        .resolve_contradiction(
             &old_id,
             "用户使用 Cursor",
             vec!["m2".into()],
             vec![event_id],
+            Actor::Extracted,
             Some(1),
         )
         .unwrap();
-    assert_eq!(result.version, 2);
-    let detail = env.ledger.memory_detail(&old_id).unwrap();
-    assert_eq!(detail.versions.len(), 2);
-    assert_eq!(detail.versions[0].content, "用户使用 VS Code");
-    assert!(detail.versions[0].superseded);
-    assert_eq!(detail.memory.content, "用户使用 Cursor");
+    let new_id = result.memory_id.clone();
+    assert_ne!(new_id, old_id);
+    assert_eq!(result.status, MemoryStatus::Active);
+    assert_eq!(
+        result.superseded_memory_id.as_deref(),
+        Some(old_id.as_str())
+    );
 
+    // The old statement is not deleted or rewritten: it becomes a low-confidence
+    // historical item with a validity end, while the new statement is active.
+    let old_detail = env.ledger.memory_detail(&old_id).unwrap();
+    assert_eq!(old_detail.memory.status, MemoryStatus::Superseded);
+    assert_eq!(old_detail.memory.content, "用户使用 VS Code");
+    assert_eq!(old_detail.versions.len(), 1);
+    assert!(old_detail.memory.confidence < 0.5);
+    assert!(old_detail.memory.valid_to.is_some());
+    assert!(old_detail
+        .relations
+        .iter()
+        .any(|r| r.kind == RelationKind::Supersedes && r.from_memory_id == new_id));
+    let new_detail = env.ledger.memory_detail(&new_id).unwrap();
+    assert_eq!(new_detail.memory.status, MemoryStatus::Active);
+    assert_eq!(new_detail.memory.content, "用户使用 Cursor");
+
+    // Both statements share the recall pool; the old one carries its status,
+    // low confidence and superseeded_by pointer, and ranks behind the new one.
+    let current = env
+        .ledger
+        .recall(RecallQuery {
+            query: "Cursor VS Code".into(),
+            context: None,
+            as_of: None,
+            limit: None,
+            include_core: None,
+        })
+        .unwrap();
+    let new_item = current
+        .items
+        .iter()
+        .find(|item| item.memory_id == new_id)
+        .expect("new statement recalled");
+    let old_item = current
+        .items
+        .iter()
+        .find(|item| item.memory_id == old_id)
+        .expect("old statement remains recallable");
+    assert_eq!(old_item.status, MemoryStatus::Superseded);
+    assert_eq!(old_item.superseded_by.as_deref(), Some(new_id.as_str()));
+    assert!(old_item.valid_to.is_some());
+    assert!(old_item.confidence < new_item.confidence);
+    assert!(old_item.score < new_item.score);
+
+    // Time travel: before the conflict the old statement was active and the
+    // new statement did not exist yet.
     let old_as_of = env
         .ledger
         .recall(RecallQuery {
@@ -725,11 +774,16 @@ fn supersede_extracted_rewrites_version_but_refuses_explicit_memory() {
             include_core: None,
         })
         .unwrap();
-    assert!(old_as_of
+    let historical_old = old_as_of
         .items
         .iter()
-        .any(|item| item.content == "用户使用 VS Code"));
+        .find(|item| item.memory_id == old_id)
+        .unwrap();
+    assert_eq!(historical_old.status, MemoryStatus::Active);
+    assert!(!old_as_of.items.iter().any(|item| item.memory_id == new_id));
 
+    // A direct user-confirmed memory can be replaced by a direct user
+    // statement, but not by an assistant-only inference.
     let explicit = env
         .ledger
         .submit_feedback(FeedbackInput::Remember {
@@ -743,22 +797,35 @@ fn supersede_extracted_rewrites_version_but_refuses_explicit_memory() {
         .unwrap();
     let err = env
         .ledger
-        .supersede_extracted(
+        .resolve_contradiction(
             &explicit.memory_id,
             "用户喜欢狗",
-            vec!["m2".into()],
+            vec!["m3".into()],
             vec![],
+            Actor::Extracted,
             Some(1),
         )
         .unwrap_err();
     assert!(matches!(err, LedgerError::Conflict(_)));
+    let ok = env
+        .ledger
+        .resolve_contradiction(
+            &explicit.memory_id,
+            "用户喜欢狗",
+            vec!["m2".into()],
+            vec![],
+            Actor::Extracted,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(ok.status, MemoryStatus::Active);
     assert_eq!(
         env.ledger
             .memory_detail(&explicit.memory_id)
             .unwrap()
             .memory
-            .content,
-        "用户喜欢猫"
+            .status,
+        MemoryStatus::Superseded
     );
 }
 

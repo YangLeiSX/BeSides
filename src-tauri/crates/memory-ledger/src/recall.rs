@@ -5,8 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::clock::Clock;
 use crate::domain::{
     Actor, ConflictItem, ContextEvent, ContextItem, ContextView, EventPayload, EventRecord,
-    EvidenceRef, MemoryKind, MemoryStatus, RecallContext, RecallQuery, Scope, ThreadState,
-    ViewpointChange,
+    EvidenceRef, MemoryKind, MemoryStatus, RecallContext, RecallQuery, Scope, SemanticQuery,
+    ThreadState, ViewpointChange,
 };
 use crate::error::LedgerError;
 use crate::store::{self, evidence_ids, format_ts, parse_ts};
@@ -22,6 +22,7 @@ struct LoadedMemory {
     established_actor: Actor,
     /// Version that was current at the requested `as_of` time.
     version_at: i64,
+    created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
     content: String,
     kind: MemoryKind,
@@ -42,7 +43,7 @@ fn load_current(
         "SELECT m.memory_id, m.status, m.scope_kind, m.scope_key, m.valid_from, m.valid_to,
                 m.confidence, m.user_explicit, m.established_actor, v.version,
                 m.updated_at, v.content, m.kind, m.thread_state, m.open_question, m.topic,
-                m.occurrence_count, m.last_active_at
+                m.occurrence_count, m.last_active_at, m.created_at
          FROM memories m
          JOIN memory_versions v ON v.memory_id = m.memory_id
           AND v.version = (
@@ -72,6 +73,7 @@ fn load_current(
                 r.get::<_, Option<String>>(15)?,
                 r.get::<_, i64>(16)?,
                 r.get::<_, Option<String>>(17)?,
+                r.get::<_, String>(18)?,
             ))
         })?;
         for row in rows {
@@ -99,6 +101,7 @@ fn load_current(
         topic,
         occurrence_count,
         last_active_at,
+        created_at,
     ) in raw
     {
         out.push(LoadedMemory {
@@ -117,6 +120,7 @@ fn load_current(
             user_explicit: user_explicit != 0,
             established_actor: Actor::parse(&established_actor)?,
             version_at,
+            created_at: parse_ts(&created_at)?,
             updated_at: parse_ts(&updated_at)?,
             content,
             kind: MemoryKind::parse(&kind)?,
@@ -192,6 +196,20 @@ fn replay_status_at(
                 next
             }
             crate::domain::EventAction::Reinforce => current,
+            crate::domain::EventAction::Supersede => {
+                let mut next = current;
+                if matches!(next.status, MemoryStatus::Active | MemoryStatus::Uncertain) {
+                    next.status = MemoryStatus::Superseded;
+                }
+                next
+            }
+            crate::domain::EventAction::Revive => {
+                let mut next = current;
+                if next.status == MemoryStatus::Superseded {
+                    next.status = MemoryStatus::Active;
+                }
+                next
+            }
             crate::domain::EventAction::Contradict => {
                 let mut next = current;
                 if next.status == MemoryStatus::Active
@@ -542,12 +560,79 @@ fn is_continuation_query(query: &str) -> bool {
     MARKERS.iter().any(|marker| query.contains(marker))
 }
 
+/// Queries that explicitly ask about past beliefs or change. Superseded
+/// historical statements get a boost instead of the usual heavy penalty.
+fn is_retrospective_query(query: &str) -> bool {
+    const MARKERS: [&str; 12] = [
+        "以前",
+        "之前",
+        "原来",
+        "曾经",
+        "过去",
+        "当时",
+        "为什么改",
+        "怎么变",
+        "改主意",
+        "改变看法",
+        "旧说法",
+        "以前的",
+    ];
+    MARKERS.iter().any(|marker| query.contains(marker))
+}
+
+fn semantic_score(
+    conn: &Connection,
+    model: &str,
+    query_embedding: &[f32],
+    owner_kind: &str,
+    owner_id: &str,
+    content: &str,
+) -> Result<f64, LedgerError> {
+    let hash = store::content_hash(content);
+    let Some(vector) = store::load_embedding(conn, owner_kind, owner_id, model, &hash)? else {
+        return Ok(0.0);
+    };
+    Ok(cosine(query_embedding, &vector).max(0.0))
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (x, y) in a.iter().zip(b.iter()) {
+        let x = f64::from(*x);
+        let y = f64::from(*y);
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na <= 0.0 || nb <= 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn superseded_by(conn: &Connection, memory_id: &str) -> Result<Option<String>, LedgerError> {
+    let id: Option<String> = conn
+        .query_row(
+            "SELECT from_memory_id FROM memory_relations
+             WHERE to_memory_id = ?1 AND kind = 'supersedes'
+             ORDER BY created_at DESC, from_memory_id ASC LIMIT 1",
+            [memory_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(id)
+}
+
 pub(crate) fn recall(
     conn: &Connection,
     clock: &dyn Clock,
     query: RecallQuery,
     expand_relations: bool,
     include_events: bool,
+    semantic: Option<SemanticQuery<'_>>,
 ) -> Result<ContextView, LedgerError> {
     let requested_as_of = query.as_of;
     let as_of = requested_as_of.unwrap_or_else(|| clock.now());
@@ -563,7 +648,20 @@ pub(crate) fn recall(
     let ctx = query.context.unwrap_or_default();
     let matcher = Matcher::new(conn, &query.query)?;
     let continuation_query = !matcher.query_empty && is_continuation_query(&query.query);
+    let retrospective_query = !matcher.query_empty && is_retrospective_query(&query.query);
     let include_core = query.include_core.unwrap_or(false);
+    let semantic_threshold = semantic
+        .as_ref()
+        .and_then(|s| s.threshold)
+        .unwrap_or(0.42)
+        .clamp(0.0, 1.0);
+    let embedding_model = semantic
+        .as_ref()
+        .map(|s| s.model.trim())
+        .filter(|m| !m.is_empty());
+    let query_embedding = semantic.as_ref().map(|s| s.embedding);
+    let semantic_active =
+        query_embedding.is_some_and(|v| !v.is_empty()) && embedding_model.is_some();
 
     let mut memories = load_current(conn, as_of)?;
     if requested_as_of.is_some() {
@@ -586,10 +684,25 @@ pub(crate) fn recall(
     // ---- items -----------------------------------------------------------
     let mut items: Vec<ContextItem> = Vec::new();
     for m in &memories {
-        if m.status != MemoryStatus::Active {
+        let is_historical = m.status == MemoryStatus::Superseded;
+        if m.status != MemoryStatus::Active && !is_historical {
             continue;
         }
-        if !scope_allowed(&m.scope, &ctx) || !valid_at(m, as_of) {
+        if is_historical && m.kind != MemoryKind::Viewpoint {
+            continue;
+        }
+        if !scope_allowed(&m.scope, &ctx) {
+            continue;
+        }
+        // Superseded items stay in the pool after their validity ended; they
+        // are historical beliefs by design, while active items still honour
+        // valid_from/valid_to windows (e.g. user-expired facts stay hidden).
+        let valid = if is_historical {
+            m.valid_from.is_none_or(|from| from <= as_of)
+        } else {
+            valid_at(m, as_of)
+        };
+        if !valid {
             continue;
         }
         let is_thread = m.kind == MemoryKind::Thread;
@@ -601,15 +714,35 @@ pub(crate) fn recall(
         {
             continue;
         }
-        let core = !is_thread && (m.user_explicit || m.established_actor == Actor::User);
-        let relevance = if is_thread && continuation_query {
+        let core =
+            !is_thread && !is_historical && (m.user_explicit || m.established_actor == Actor::User);
+        let lexical = if is_thread && continuation_query {
             1.0
         } else {
             matcher.relevance(&m.memory_id, &m.content)
         };
+        let semantic = if semantic_active && query_embedding.is_some() {
+            semantic_score(
+                conn,
+                embedding_model.unwrap_or_default(),
+                query_embedding.unwrap_or_default(),
+                "memory",
+                &m.memory_id,
+                &m.content,
+            )?
+        } else {
+            0.0
+        };
+        let semantic_hit = semantic_active && semantic >= semantic_threshold;
+        let relevance = if lexical > 0.0 && semantic_hit {
+            (lexical.max(semantic) + 0.15).min(1.5)
+        } else {
+            lexical.max(if semantic_hit { semantic } else { 0.0 })
+        };
         // A non-empty query is selective: memories (and threads) must match
-        // lexical relevance or the explicit continuation intent. The host chat
-        // recall can additionally keep up to 3 user-explicit core viewpoints.
+        // lexically/semantically or the explicit continuation intent. The host
+        // chat recall can additionally keep up to 3 high-trust core viewpoints.
+        // Historical (superseded) statements never get the core bypass.
         if relevance <= 0.0 && !(include_core && core && !matcher.query_empty) {
             continue;
         }
@@ -634,6 +767,11 @@ pub(crate) fn recall(
         if is_thread && continuation_query {
             score *= 1.5;
         }
+        if is_historical {
+            // Old statements are visible in the recall pool but clearly
+            // down-weighted as beliefs; retrospective questions boost them.
+            score *= if retrospective_query { 1.8 } else { 0.35 };
+        }
         items.push(ContextItem {
             memory_id: m.memory_id.clone(),
             content: m.content.clone(),
@@ -644,6 +782,7 @@ pub(crate) fn recall(
             user_explicit: m.user_explicit,
             evidence_ids: cached_evidence(conn, &mut evidence_cache, &m.memory_id)?,
             version: m.version_at,
+            created_at: Some(m.created_at),
             updated_at: m.updated_at,
             score,
             kind: m.kind,
@@ -653,35 +792,47 @@ pub(crate) fn recall(
             occurrence_count: m.occurrence_count,
             last_active_at: m.last_active_at,
             core,
+            status: m.status,
+            superseded_by: if is_historical {
+                superseded_by(conn, &m.memory_id)?
+            } else {
+                None
+            },
         });
     }
     items.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.status.as_str().cmp(b.status.as_str()))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.memory_id.cmp(&b.memory_id))
     });
-    if matcher.query_empty {
-        items.truncate(limit);
-    } else {
-        // Cap always-on core profile memories so query relevance has room.
-        let mut kept = Vec::with_capacity(limit.min(items.len()));
-        let mut core_kept = 0usize;
-        for item in items {
-            if item.core {
-                if core_kept >= 3 {
-                    continue;
-                }
-                core_kept += 1;
+    // Slot budget: cap always-on core profile memories and cap historical
+    // statements so low-confidence old beliefs add context without crowding
+    // out current facts.
+    let max_historical = if retrospective_query { 3 } else { 2 };
+    let mut kept: Vec<ContextItem> = Vec::with_capacity(limit.min(items.len()));
+    let mut core_kept = 0usize;
+    let mut historical_kept = 0usize;
+    for item in items {
+        if item.status == MemoryStatus::Superseded {
+            if historical_kept >= max_historical {
+                continue;
             }
-            kept.push(item);
-            if kept.len() >= limit {
-                break;
+            historical_kept += 1;
+        } else if item.core {
+            if core_kept >= 3 {
+                continue;
             }
+            core_kept += 1;
         }
-        items = kept;
+        kept.push(item);
+        if kept.len() >= limit {
+            break;
+        }
     }
+    items = kept;
 
     // ---- one-hop graph expansion (supersedes/contradicts/supports/related_to) ----
     if expand_relations && !items.is_empty() && items.len() < limit {
@@ -705,19 +856,39 @@ pub(crate) fn recall(
                 neighbours.push((neighbour_id, item.score * 0.5));
             }
         }
-        for (neighbour_id, score) in neighbours {
+        for (neighbour_id, base_score) in neighbours {
             if items.len() >= limit {
                 break;
             }
             let Some(m) = by_id.get(neighbour_id.as_str()) else {
                 continue;
             };
-            if m.status != MemoryStatus::Active
+            let historical = m.status == MemoryStatus::Superseded;
+            let valid = if historical {
+                m.valid_from.is_none_or(|from| from <= as_of)
+            } else {
+                valid_at(m, as_of)
+            };
+            if (m.status != MemoryStatus::Active && !historical)
                 || !scope_allowed(&m.scope, &ctx)
-                || !valid_at(m, as_of)
+                || !valid
             {
                 continue;
             }
+            if historical {
+                let current_historical = items
+                    .iter()
+                    .filter(|i| i.status == MemoryStatus::Superseded)
+                    .count();
+                if current_historical >= max_historical {
+                    continue;
+                }
+            }
+            let score = if historical {
+                base_score * 0.35
+            } else {
+                base_score
+            };
             items.push(ContextItem {
                 memory_id: m.memory_id.clone(),
                 content: m.content.clone(),
@@ -728,6 +899,7 @@ pub(crate) fn recall(
                 user_explicit: m.user_explicit,
                 evidence_ids: cached_evidence(conn, &mut evidence_cache, &m.memory_id)?,
                 version: m.version_at,
+                created_at: Some(m.created_at),
                 updated_at: m.updated_at,
                 score,
                 kind: m.kind,
@@ -737,6 +909,12 @@ pub(crate) fn recall(
                 occurrence_count: m.occurrence_count,
                 last_active_at: m.last_active_at,
                 core: false,
+                status: m.status,
+                superseded_by: if historical {
+                    superseded_by(conn, &m.memory_id)?
+                } else {
+                    None
+                },
             });
         }
     }
@@ -1075,12 +1253,16 @@ pub(crate) fn recall(
     evidence_needed.extend(event_evidence_needed);
     let evidence = load_evidence_refs(conn, &evidence_needed)?;
 
-    Ok(ContextView {
+    let mut view = ContextView {
         as_of,
         items,
         conflicts,
         evidence,
         events,
         changes,
-    })
+        context_xml: String::new(),
+        rules: crate::render::memory_context_rules().to_string(),
+    };
+    view.context_xml = crate::render::render_recall_context(&view);
+    Ok(view)
 }

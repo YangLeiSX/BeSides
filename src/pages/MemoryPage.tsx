@@ -134,6 +134,14 @@ function MemoryRow({
     <div className="memory-item">
       <span className="badge mem-identity">{scopeLabel(entry.scope)}</span>
       {entry.kind === 'thread' && <span className="badge">{`思路 · ${threadState}`}</span>}
+      {entry.status === 'superseded' && (
+        <span
+          className="badge danger-badge"
+          title="已被新说法取代，仍留在召回池中作为低置信历史"
+        >
+          {`旧说法 · 低置信${entry.valid_to ? ` · 截至 ${formatDate(Date.parse(entry.valid_to))}` : ''}`}
+        </span>
+      )}
       {recalled && (
         <span className="badge danger-badge" title="本次对话请求按当前问题召回">
           本次召回
@@ -170,6 +178,7 @@ export function MemoryPage({
   archivedMemories,
   candidateMemories,
   uncertainMemories,
+  supersededMemories,
   refreshAll,
   setNotice,
   onOpenArchive,
@@ -182,6 +191,7 @@ export function MemoryPage({
   archivedMemories: LedgerMemorySummary[]
   candidateMemories: LedgerMemorySummary[]
   uncertainMemories: LedgerMemorySummary[]
+  supersededMemories: LedgerMemorySummary[]
   refreshAll: () => Promise<void>
   setNotice: (text: string) => void
   onOpenArchive: () => void
@@ -230,6 +240,9 @@ export function MemoryPage({
         { query: '', ...(asOf ? { as_of: asOf } : {}), limit: 30 },
         true,
         true,
+        null,
+        null,
+        null,
       )
       setReviewItems(buildRecallTimeline(view))
     } catch (e) {
@@ -725,6 +738,23 @@ export function MemoryPage({
             ))}
           </div>
         </Section>
+
+        {supersededMemories.length > 0 && (
+          <Section
+            title={`旧说法（低置信保留） · ${supersededMemories.length}`}
+            desc="已被新说法取代；不删除原文与证据，置信度已衰减，仍留在召回池中并带 status=superseded 与失效日期"
+          >
+            <div className="memory-list">
+              {supersededMemories.map((memory) => (
+                <MemoryRow
+                  key={memory.memory_id}
+                  entry={memory}
+                  recalled={wasRecalled(memory)}
+                />
+              ))}
+            </div>
+          </Section>
+        )}
       </div>
     </div>
   )

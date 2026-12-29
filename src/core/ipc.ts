@@ -112,6 +112,7 @@ export interface LedgerContextItem {
   user_explicit: boolean
   evidence_ids: string[]
   version: number
+  created_at?: string | null
   updated_at: string
   score: number
   kind?: MemoryKind
@@ -121,6 +122,8 @@ export interface LedgerContextItem {
   occurrence_count?: number
   last_active_at?: string | null
   core?: boolean
+  status?: MemoryStatus
+  superseded_by?: string | null
 }
 
 export interface LedgerConflictItem {
@@ -191,6 +194,40 @@ export interface LedgerContextView {
   evidence: LedgerEvidenceRef[]
   events?: LedgerContextEvent[]
   changes?: LedgerViewpointChange[]
+  /** Prompt-ready context rendered by the ledger (single source of truth). */
+  context_xml?: string
+  /** Memory comprehension rules owned by the ledger. */
+  rules?: string
+}
+
+export interface EngineJob {
+  label: string
+  prompt: string
+  max_tokens: number
+  reasoning_off: boolean
+}
+
+export interface EngineStep {
+  run_id?: string
+  job?: EngineJob
+  saved: number
+  done: boolean
+}
+
+export interface EmbeddingTarget {
+  owner_kind: 'memory' | 'event'
+  owner_id: string
+  content: string
+  content_hash: string
+  model: string
+}
+
+export interface EmbeddingStats {
+  model: string
+  memory_total: number
+  memory_embedded: number
+  event_total: number
+  event_embedded: number
 }
 
 export interface LedgerMemoryDetail {
@@ -222,6 +259,7 @@ export interface LedgerFeedbackResult {
   version: number
   archived_candidate_id?: string
   source_ids_remaining?: string[]
+  superseded_memory_id?: string
 }
 
 export interface LedgerProposeOutcome {
@@ -586,9 +624,29 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
         evidence: [],
         events: [],
         changes: [],
+        context_xml: '',
+        rules: '',
       } as T
     case 'memory_ledger_events':
       return [] as T
+    case 'memory_ledger_begin_turn':
+    case 'memory_ledger_advance_turn':
+    case 'memory_ledger_cancel_turn':
+      return { saved: 0, done: true } as T
+    case 'memory_ledger_embedding_targets':
+      return [] as T
+    case 'memory_ledger_embedding_stats':
+      return {
+        model: String(args?.model ?? ''),
+        memory_total: 0,
+        memory_embedded: 0,
+        event_total: 0,
+        event_embedded: 0,
+      } as T
+    case 'memory_ledger_put_embedding':
+      return undefined as T
+    case 'memory_ledger_narrative_prompt':
+      return '' as T
     case 'memory_ledger_propose_event':
     case 'memory_ledger_detail':
     case 'memory_ledger_propose':
@@ -728,8 +786,46 @@ export const api = {
   },
   memoryLedgerDetail: (memoryId: string) =>
     call<LedgerMemoryDetail>('memory_ledger_detail', { memoryId }),
-  memoryLedgerRecall: (query: Record<string, unknown>, expand = false, includeEvents = true) =>
-    call<LedgerContextView>('memory_ledger_recall', { query, expand, includeEvents }),
+  memoryLedgerRecall: (
+    query: Record<string, unknown>,
+    expand = false,
+    includeEvents = true,
+    queryEmbedding: number[] | null = null,
+    embeddingModel: string | null = null,
+    semanticThreshold: number | null = null,
+  ) =>
+    call<LedgerContextView>('memory_ledger_recall', {
+      query,
+      expand,
+      includeEvents,
+      queryEmbedding,
+      embeddingModel,
+      semanticThreshold,
+    }),
+  memoryLedgerBeginTurn: (conversationId: string, autoConfirm = true) =>
+    call<EngineStep>('memory_ledger_begin_turn', { conversationId, autoConfirm }),
+  memoryLedgerAdvanceTurn: (runId: string, output: string) =>
+    call<EngineStep>('memory_ledger_advance_turn', { runId, output }),
+  memoryLedgerCancelTurn: (runId: string) =>
+    call<boolean>('memory_ledger_cancel_turn', { runId }),
+  memoryLedgerEmbeddingTargets: (model: string, limit = 64) =>
+    call<EmbeddingTarget[]>('memory_ledger_embedding_targets', { model, limit }),
+  memoryLedgerPutEmbedding: (
+    ownerKind: EmbeddingTarget['owner_kind'],
+    ownerId: string,
+    model: string,
+    vector: number[],
+  ) =>
+    call<void>('memory_ledger_put_embedding', {
+      ownerKind,
+      ownerId,
+      model,
+      vector,
+    }),
+  memoryLedgerEmbeddingStats: (model: string) =>
+    call<EmbeddingStats>('memory_ledger_embedding_stats', { model }),
+  memoryLedgerNarrativePrompt: (timeline: string) =>
+    call<string>('memory_ledger_narrative_prompt', { timeline }),
   memoryLedgerProposeEvent: (input: Record<string, unknown>) =>
     call<{ outcome: 'created' | 'duplicate'; event_id?: string; existing_event_id?: string }>(
       'memory_ledger_propose_event',

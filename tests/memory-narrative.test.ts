@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  buildRecallNarrativePrompt,
-  buildRecallTimeline,
-  formatRecallTimeline,
-} from '../src/core/memory-narrative'
+import { buildRecallTimeline, formatRecallTimeline } from '../src/core/memory-narrative'
 import type { LedgerContextView } from '../src/core/ipc'
 
 const view: LedgerContextView = {
@@ -95,10 +91,4 @@ describe('memory recall timeline', () => {
     expect(formatRecallTimeline(many).length).toBeLessThanOrEqual(6001)
   })
 
-  it('fills the narrative prompt in one pass and keeps strict grounding rules', () => {
-    const prompt = buildRecallNarrativePrompt('TIME {{timeline}}')
-    expect(prompt).toContain('TIME {{timeline}}')
-    expect(prompt).toContain('禁止补充时间线之外的原因')
-    expect(prompt).toContain('记录中没有说明原因')
-  })
 })

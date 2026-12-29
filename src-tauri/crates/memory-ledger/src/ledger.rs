@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -7,12 +8,14 @@ use uuid::Uuid;
 
 use crate::clock::{Clock, SystemClock};
 use crate::domain::{
-    normalize_content, Actor, CandidateInput, ContextView, EventAction, EventInput, EventLink,
-    EventNode, EventPayload, EventRecord, EvidenceRef, FeedbackInput, FeedbackResult, IngestResult,
-    IngestTurnInput, LegacyMemoryInput, ListMemoriesQuery, MemoryDetail, MemoryKind,
-    MemoryRelation, MemoryStatus, MemorySummary, MemoryVersion, ProposeEventOutcome,
-    ProposeOutcome, RecallQuery, RelationKind, Scope, ThreadState, ThreadUpdateInput,
+    normalize_content, Actor, CandidateInput, ContextView, EmbeddingOwnerKind, EmbeddingStats,
+    EmbeddingTarget, EventAction, EventInput, EventLink, EventNode, EventPayload, EventRecord,
+    EvidenceRef, FeedbackInput, FeedbackResult, IngestResult, IngestTurnInput, LegacyMemoryInput,
+    ListMemoriesQuery, MemoryDetail, MemoryKind, MemoryRelation, MemoryStatus, MemorySummary,
+    MemoryVersion, ProposeEventOutcome, ProposeOutcome, RecallQuery, RelationKind, Scope,
+    SemanticQuery, ThreadState, ThreadUpdateInput,
 };
+use crate::engine::TurnRun;
 use crate::error::LedgerError;
 use crate::extract::{ConversationSnapshot, EvidenceMessage};
 use crate::recall;
@@ -30,6 +33,9 @@ struct EventDraft {
 pub struct Ledger {
     conn: Connection,
     clock: Box<dyn Clock>,
+    /// In-flight host-driven engine runs (ephemeral; committed stages persist
+    /// in the ledger events, an aborted run simply stops advancing).
+    pub(crate) engine_runs: HashMap<String, TurnRun>,
 }
 
 impl Ledger {
@@ -56,7 +62,11 @@ impl Ledger {
 
     fn from_connection(conn: Connection, clock: Box<dyn Clock>) -> Result<Self, LedgerError> {
         store::init_schema(&conn)?;
-        Ok(Ledger { conn, clock })
+        Ok(Ledger {
+            conn,
+            clock,
+            engine_runs: HashMap::new(),
+        })
     }
 
     // ------------------------------------------------------------------
@@ -1165,27 +1175,43 @@ impl Ledger {
         self.feedback_result(memory_id, "update_thread", None)
     }
 
-    /// Replace an extracted viewpoint's current content with a newer user
-    /// statement, keeping the old content as a superseded version. Only
-    /// extracted memories may be rewritten automatically; user/agent-confirmed
-    /// memories require an explicit correction or conflict confirmation.
-    pub fn supersede_extracted(
+    /// Automatic contradiction resolution. The new statement becomes the
+    /// current active viewpoint; the old statement is **not deleted**: it
+    /// moves to `superseded`, keeps its content/evidence/events, gets a decayed
+    /// confidence and remains recallable as a low-confidence historical item.
+    ///
+    /// If the "new" statement matches an existing memory (typically a
+    /// previously superseded belief being re-asserted), that memory is revived
+    /// instead of creating a duplicate, and the current opposing viewpoint is
+    /// superseded in turn.
+    ///
+    /// Searches/agent-inferred contradictions may not overwrite a user-confirmed
+    /// memory unless the evidence includes a direct user message; a direct user
+    /// statement always wins. This keeps auto-resolution safe while removing
+    /// confirmation prompts from the normal path.
+    pub fn resolve_contradiction(
         &mut self,
         target_memory_id: &str,
         content: &str,
         mut evidence_ids: Vec<String>,
         event_ids: Vec<String>,
+        actor: Actor,
         expected_version: Option<i64>,
     ) -> Result<FeedbackResult, LedgerError> {
         self.check_expected_version(target_memory_id, expected_version)?;
         let target = store::require_memory(&self.conn, target_memory_id)?;
-        if target.kind != MemoryKind::Viewpoint
-            || target.status != MemoryStatus::Active
-            || target.established_actor != Actor::Extracted
-            || target.user_explicit
-        {
-            return Err(LedgerError::Conflict(format!(
-                "memory {target_memory_id} requires explicit confirmation before replacement"
+        if target.kind != MemoryKind::Viewpoint {
+            return Err(LedgerError::InvalidInput(format!(
+                "memory {target_memory_id} is not a viewpoint"
+            )));
+        }
+        if !matches!(
+            target.status,
+            MemoryStatus::Active | MemoryStatus::Uncertain
+        ) {
+            return Err(LedgerError::InvalidTransition(format!(
+                "cannot supersede memory {target_memory_id} in status {}",
+                target.status.as_str()
             )));
         }
         let content = content.trim().to_string();
@@ -1215,27 +1241,181 @@ impl Ledger {
             });
         }
         ensure_messages_exist(&self.conn, &evidence_ids)?;
-        self.commit_drafts(vec![EventDraft {
-            memory_id: target_memory_id.to_string(),
-            action: EventAction::Revise,
-            actor: Actor::Extracted,
-            source_ids: evidence_ids,
-            reason: Some("superseded by newer user statement".into()),
-            payload: EventPayload::Revise {
-                content: Some(content),
-                scope: None,
-                valid_from: None,
-                valid_to: None,
-                confidence: Some(0.7),
-                from_candidate_id: None,
-                thread_state: None,
-                open_question: None,
-                topic: None,
-                occurrence_delta: 0,
-                events: links,
+        let direct_user_evidence = evidence_contains_user_message(&self.conn, &evidence_ids)?;
+        if (target.user_explicit || target.established_actor == Actor::User)
+            && actor != Actor::User
+            && !direct_user_evidence
+        {
+            return Err(LedgerError::Conflict(format!(
+                "memory {target_memory_id} was confirmed by the user and requires a direct user statement to supersede"
+            )));
+        }
+        let normalized = normalize_content(&content);
+        let target_content = store::current_content(&self.conn, target_memory_id)?;
+        if normalized == normalize_content(&target_content) {
+            return Err(LedgerError::InvalidInput(
+                "contradicting statement matches the target memory".into(),
+            ));
+        }
+        if let Some(forgotten) =
+            find_forgotten_excluding(&self.conn, &normalized, target_memory_id)?
+        {
+            return Err(LedgerError::Conflict(format!(
+                "content matches forgotten memory {forgotten}; explicit user remember is required"
+            )));
+        }
+        let user_origin = actor == Actor::User || direct_user_evidence;
+        let effective_confidence = if actor == Actor::User {
+            1.0
+        } else if direct_user_evidence {
+            0.8
+        } else {
+            0.6
+        };
+        let decayed_confidence = (target.confidence * 0.25).clamp(0.05, 1.0);
+
+        // Reuse an existing current-version memory with the same normalized
+        // content instead of creating a duplicate (re-assertion path).
+        if let Some(existing_id) =
+            find_duplicate_excluding(&self.conn, &normalized, target_memory_id)?
+        {
+            let existing = store::require_memory(&self.conn, &existing_id)?;
+            if existing.status == MemoryStatus::Superseded {
+                let mut drafts = vec![
+                    EventDraft {
+                        memory_id: existing_id.clone(),
+                        action: EventAction::Revive,
+                        actor,
+                        source_ids: evidence_ids.clone(),
+                        reason: Some("older statement re-asserted".into()),
+                        payload: EventPayload::Revive {
+                            confidence: effective_confidence,
+                            user_explicit: user_origin,
+                        },
+                    },
+                    EventDraft {
+                        memory_id: target_memory_id.to_string(),
+                        action: EventAction::Supersede,
+                        actor,
+                        source_ids: Vec::new(),
+                        reason: Some("superseded by newer statement".into()),
+                        payload: EventPayload::Supersede {
+                            superseded_by: existing_id.clone(),
+                            confidence: decayed_confidence,
+                        },
+                    },
+                ];
+                // A superseded memory may have lost its valid_to when revived;
+                // keep the lineage but ensure the revived statement has events.
+                if !links.is_empty() {
+                    drafts.push(EventDraft {
+                        memory_id: existing_id.clone(),
+                        action: EventAction::Reinforce,
+                        actor,
+                        source_ids: evidence_ids,
+                        reason: Some("re-asserted by newer statement".into()),
+                        payload: EventPayload::Reinforce {
+                            confidence_delta: 0.0,
+                            events: links,
+                        },
+                    });
+                }
+                self.commit_drafts(drafts)?;
+                let mut result = self.feedback_result(&existing_id, "supersede", None)?;
+                result.superseded_memory_id = Some(target_memory_id.to_string());
+                return Ok(result);
+            }
+            if existing.status == MemoryStatus::Active || existing.status == MemoryStatus::Uncertain
+            {
+                let mut drafts = Vec::new();
+                if existing.status == MemoryStatus::Uncertain {
+                    drafts.push(EventDraft {
+                        memory_id: existing_id.clone(),
+                        action: EventAction::Activate,
+                        actor: if user_origin { Actor::User } else { actor },
+                        source_ids: Vec::new(),
+                        reason: Some("new statement resolves an uncertain viewpoint".into()),
+                        payload: EventPayload::Activate,
+                    });
+                }
+                drafts.push(EventDraft {
+                    memory_id: existing_id.clone(),
+                    action: EventAction::Reinforce,
+                    actor,
+                    source_ids: evidence_ids.clone(),
+                    reason: Some("re-asserted by newer statement".into()),
+                    payload: EventPayload::Reinforce {
+                        confidence_delta: 0.0,
+                        events: links,
+                    },
+                });
+                drafts.push(EventDraft {
+                    memory_id: target_memory_id.to_string(),
+                    action: EventAction::Supersede,
+                    actor,
+                    source_ids: evidence_ids,
+                    reason: Some("superseded by newer statement".into()),
+                    payload: EventPayload::Supersede {
+                        superseded_by: existing_id.clone(),
+                        confidence: decayed_confidence,
+                    },
+                });
+                self.commit_drafts(drafts)?;
+                let mut result = self.feedback_result(&existing_id, "supersede", None)?;
+                result.superseded_memory_id = Some(target_memory_id.to_string());
+                return Ok(result);
+            }
+            return Err(LedgerError::Duplicate(existing_id));
+        }
+
+        let memory_id = Uuid::now_v7().to_string();
+        let scope = target.scope.clone();
+        let drafts = vec![
+            EventDraft {
+                memory_id: memory_id.clone(),
+                action: EventAction::Propose,
+                actor,
+                source_ids: evidence_ids.clone(),
+                reason: Some("contradicting newer statement".into()),
+                payload: EventPayload::Propose {
+                    content,
+                    scope,
+                    valid_from: None,
+                    valid_to: None,
+                    confidence: effective_confidence,
+                    user_explicit: user_origin,
+                    relations: Vec::new(),
+                    events: links,
+                    kind: MemoryKind::Viewpoint,
+                    thread_state: None,
+                    open_question: None,
+                    topic: None,
+                },
             },
-        }])?;
-        self.feedback_result(target_memory_id, "supersede", None)
+            EventDraft {
+                memory_id: memory_id.clone(),
+                action: EventAction::Activate,
+                actor,
+                source_ids: Vec::new(),
+                reason: Some("new statement replaces older conflicting viewpoint".into()),
+                payload: EventPayload::Activate,
+            },
+            EventDraft {
+                memory_id: target_memory_id.to_string(),
+                action: EventAction::Supersede,
+                actor,
+                source_ids: evidence_ids,
+                reason: Some("superseded by newer statement".into()),
+                payload: EventPayload::Supersede {
+                    superseded_by: memory_id.clone(),
+                    confidence: decayed_confidence,
+                },
+            },
+        ];
+        self.commit_drafts(drafts)?;
+        let mut result = self.feedback_result(&memory_id, "supersede", None)?;
+        result.superseded_memory_id = Some(target_memory_id.to_string());
+        Ok(result)
     }
 
     // ------------------------------------------------------------------
@@ -1486,6 +1666,11 @@ impl Ledger {
                 (SELECT DISTINCT event_id FROM event_evidence)",
             [],
         )?;
+        tx.execute(
+            "DELETE FROM embeddings WHERE owner_kind = 'event' AND owner_id NOT IN
+                (SELECT event_id FROM event_nodes)",
+            [],
+        )?;
         let deleted = tx.execute(
             "DELETE FROM messages WHERE conversation_id = ?1",
             [conversation_id],
@@ -1542,17 +1727,178 @@ impl Ledger {
     }
 
     // ------------------------------------------------------------------
+    // Semantic index (host-supplied embeddings, ledger-owned storage)
+    // ------------------------------------------------------------------
+
+    /// List memories/events that need a vector for `model`: never embedded,
+    /// embedded with an older content hash, or embedded by another model.
+    pub fn pending_embeddings(
+        &self,
+        model: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<EmbeddingTarget>, LedgerError> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "embedding model must not be empty".into(),
+            ));
+        }
+        let limit = limit.unwrap_or(100).clamp(1, 500);
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT m.memory_id, v.content FROM memories m
+             JOIN memory_versions v ON v.memory_id = m.memory_id AND v.version = m.current_version
+             WHERE m.status IN ('active', 'superseded', 'uncertain')
+             ORDER BY m.updated_at DESC, m.memory_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (memory_id, content) = row?;
+            let hash = store::content_hash(&content);
+            if store::load_embedding(&self.conn, "memory", &memory_id, model, &hash)?.is_none() {
+                out.push(EmbeddingTarget {
+                    owner_kind: EmbeddingOwnerKind::Memory,
+                    owner_id: memory_id,
+                    content,
+                    content_hash: hash,
+                    model: model.to_string(),
+                });
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, content FROM event_nodes ORDER BY created_at DESC, event_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (event_id, content) = row?;
+            let hash = store::content_hash(&content);
+            if store::load_embedding(&self.conn, "event", &event_id, model, &hash)?.is_none() {
+                out.push(EmbeddingTarget {
+                    owner_kind: EmbeddingOwnerKind::Event,
+                    owner_id: event_id,
+                    content,
+                    content_hash: hash,
+                    model: model.to_string(),
+                });
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Store a host-computed vector for a memory or event. The ledger hashes
+    /// the current content itself, so a caller cannot attach a vector for an
+    /// outdated revision.
+    pub fn put_embedding(
+        &mut self,
+        owner_kind: EmbeddingOwnerKind,
+        owner_id: &str,
+        model: &str,
+        vector: Vec<f32>,
+    ) -> Result<(), LedgerError> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "embedding model must not be empty".into(),
+            ));
+        }
+        if vector.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "embedding vector must not be empty".into(),
+            ));
+        }
+        if vector.iter().any(|v| !v.is_finite()) {
+            return Err(LedgerError::InvalidInput(
+                "embedding vector contains non-finite values".into(),
+            ));
+        }
+        let content = match owner_kind {
+            EmbeddingOwnerKind::Memory => store::current_content(&self.conn, owner_id)?,
+            EmbeddingOwnerKind::Event => {
+                let node = store::load_event_node(&self.conn, owner_id)?
+                    .ok_or_else(|| LedgerError::NotFound(format!("event {owner_id}")))?;
+                node.content
+            }
+        };
+        let hash = store::content_hash(&content);
+        let now = store::format_ts(self.clock.now());
+        store::store_embedding(
+            &self.conn,
+            owner_kind.as_str(),
+            owner_id,
+            model,
+            &hash,
+            &vector,
+            &now,
+        )
+    }
+
+    pub fn embedding_stats(&self, model: &str) -> Result<EmbeddingStats, LedgerError> {
+        let model = model.trim();
+        let (mut mem_total, mut mem_embedded) = (0usize, 0usize);
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.memory_id, v.content FROM memories m
+                 JOIN memory_versions v ON v.memory_id = m.memory_id AND v.version = m.current_version
+                 WHERE m.status IN ('active', 'superseded', 'uncertain')",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, content) = row?;
+                mem_total += 1;
+                let hash = store::content_hash(&content);
+                if !model.is_empty()
+                    && store::load_embedding(&self.conn, "memory", &id, model, &hash)?.is_some()
+                {
+                    mem_embedded += 1;
+                }
+            }
+        }
+        let (mut ev_total, mut ev_embedded) = (0usize, 0usize);
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT event_id, content FROM event_nodes")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, content) = row?;
+                ev_total += 1;
+                let hash = store::content_hash(&content);
+                if !model.is_empty()
+                    && store::load_embedding(&self.conn, "event", &id, model, &hash)?.is_some()
+                {
+                    ev_embedded += 1;
+                }
+            }
+        }
+        Ok(EmbeddingStats {
+            model: model.to_string(),
+            memory_total: mem_total,
+            memory_embedded: mem_embedded,
+            event_total: ev_total,
+            event_embedded: ev_embedded,
+        })
+    }
+
+    // ------------------------------------------------------------------
     // Recall / audit / rebuild
     // ------------------------------------------------------------------
 
     pub fn recall(&self, query: RecallQuery) -> Result<ContextView, LedgerError> {
-        recall::recall(&self.conn, self.clock.as_ref(), query, false, true)
+        recall::recall(&self.conn, self.clock.as_ref(), query, false, true, None)
     }
 
     /// Recall with one-hop relation expansion from matched viewpoints (active
     /// neighbours connected by supersedes/contradicts/supports/related_to).
     pub fn recall_expanded(&self, query: RecallQuery) -> Result<ContextView, LedgerError> {
-        recall::recall(&self.conn, self.clock.as_ref(), query, true, true)
+        recall::recall(&self.conn, self.clock.as_ref(), query, true, true, None)
     }
 
     /// Recall with explicit payload options. The chat loop uses
@@ -1569,6 +1915,27 @@ impl Ledger {
             query,
             expand_relations,
             include_events,
+            None,
+        )
+    }
+
+    /// Hybrid lexical + semantic recall. The host embeds the query text with
+    /// `semantic.model` and passes the vector; the ledger combines it with its
+    /// own lexical index, stored vectors, event graph and time signals.
+    pub fn recall_with_semantic(
+        &self,
+        query: RecallQuery,
+        semantic: SemanticQuery<'_>,
+        expand_relations: bool,
+        include_events: bool,
+    ) -> Result<ContextView, LedgerError> {
+        recall::recall(
+            &self.conn,
+            self.clock.as_ref(),
+            query,
+            expand_relations,
+            include_events,
+            Some(semantic),
         )
     }
 
@@ -1883,6 +2250,7 @@ impl Ledger {
             version: m.current_version,
             archived_candidate_id,
             source_ids_remaining: Vec::new(),
+            superseded_memory_id: None,
         })
     }
 }
@@ -1978,6 +2346,66 @@ fn count_active_contradictions_excluding(
         |r| r.get(0),
     )?;
     Ok(count)
+}
+
+fn evidence_contains_user_message(
+    conn: &Connection,
+    evidence_ids: &[String],
+) -> Result<bool, LedgerError> {
+    for id in evidence_ids {
+        let role: Option<String> = conn
+            .query_row(
+                "SELECT role FROM messages WHERE message_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if role.as_deref() == Some("user") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn find_duplicate_excluding(
+    conn: &Connection,
+    normalized: &str,
+    exclude_memory_id: &str,
+) -> Result<Option<String>, LedgerError> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT v.memory_id FROM memory_versions v
+             JOIN memories m ON m.memory_id = v.memory_id AND m.current_version = v.version
+             WHERE v.normalized_content = ?1
+               AND m.memory_id <> ?2
+               AND m.status <> 'forgotten'
+             ORDER BY m.updated_at DESC, m.memory_id ASC
+             LIMIT 1",
+            params![normalized, exclude_memory_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(existing)
+}
+
+fn find_forgotten_excluding(
+    conn: &Connection,
+    normalized: &str,
+    exclude_memory_id: &str,
+) -> Result<Option<String>, LedgerError> {
+    let forgotten: Option<String> = conn
+        .query_row(
+            "SELECT v.memory_id FROM memory_versions v
+             JOIN memories m ON m.memory_id = v.memory_id
+             WHERE v.normalized_content = ?1 AND m.status = 'forgotten'
+               AND m.memory_id <> ?2
+             ORDER BY m.updated_at DESC, m.memory_id ASC
+             LIMIT 1",
+            params![normalized, exclude_memory_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(forgotten)
 }
 
 fn find_forgotten(conn: &Connection, normalized: &str) -> Result<Option<String>, LedgerError> {

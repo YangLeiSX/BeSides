@@ -1,7 +1,6 @@
 import { api, type McpServerConfig, type McpToolInfo } from '../core/ipc'
 import { LOCAL_TOOLS } from '../core/local-tools'
 import { HISTORY_TOOL_SCHEMAS } from '../core/history-tools'
-import { MEMORY_TOOL_SCHEMAS } from '../core/memory-tools'
 import type { Settings } from '../core/settings'
 import { AddMcpForm, EnvEditor, HeaderEditor } from '../ui/McpForms'
 import { Section } from '../ui/Form'
@@ -32,10 +31,7 @@ export function McpPage({
   setNotice: (text: string) => void
 }) {
   const historyTools = settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []
-  const memoryTools =
-    settings.enableMemory && settings.enableMemoryTools ? MEMORY_TOOL_SCHEMAS : []
-  const toolCount =
-    tools.length + LOCAL_TOOLS.length + historyTools.length + memoryTools.length
+  const toolCount = tools.length + LOCAL_TOOLS.length + historyTools.length
   const legacyMineruServers = servers.filter(
     (s) => s.id === 'mineru-gradio' || s.id === 'mineru-upload',
   )
@@ -66,12 +62,6 @@ export function McpPage({
                   {historyTools.map((t) => (
                     <span className="tool-chip local" key={t.name} title={t.description}>
                       <Icon name="search" size={13} />
-                      {t.name}
-                    </span>
-                  ))}
-                  {memoryTools.map((t) => (
-                    <span className="tool-chip local" key={t.name} title={t.description}>
-                      <Icon name="brain" size={13} />
                       {t.name}
                     </span>
                   ))}

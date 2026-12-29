@@ -1,4 +1,4 @@
-import type { LedgerContextView, LedgerEvidenceRef } from './ipc'
+import { api, type LedgerContextView, type LedgerEvidenceRef } from './ipc'
 import { complete } from './providers/complete'
 import type { ProviderConfig } from './providers/types'
 
@@ -72,21 +72,6 @@ export function formatRecallTimeline(items: RecallTimelineItem[]): string {
   return text.length > MAX_TIMELINE_CHARS ? `${text.slice(0, MAX_TIMELINE_CHARS)}…` : text
 }
 
-export const RECALL_NARRATIVE_PROMPT = `你是回忆叙述整理器。根据下面严格的时间线，用中文写一段克制的回顾叙述（200–400 字），说明：
-1. 之前的观点是什么；2. 发生了什么事件或原话；3. 观点如何变成现在这样。
-硬性规则：
-- 只能使用时间线中明确给出的事实、日期、观点和原文；禁止补充时间线之外的原因、动机、评价或预测。
-- 不要修改观点内容，不要编造没有出现过的日期或事件。
-- 如果某个变化没有记录原因，就写“记录中没有说明原因”。
-- 直接输出叙述正文，不要标题、不要 Markdown 列表、不要 JSON。
-
-时间线：
-{{timeline}}`
-
-export function buildRecallNarrativePrompt(timeline: string): string {
-  return RECALL_NARRATIVE_PROMPT.replace('{{timeline}}', () => timeline)
-}
-
 /** Optional L3 layer: utility-model narrative grounded only in the timeline. */
 export async function generateRecallNarrative(
   timeline: string,
@@ -96,7 +81,10 @@ export async function generateRecallNarrative(
 ): Promise<string> {
   const text = timeline.trim()
   if (!text) return ''
-  const raw = await complete(buildRecallNarrativePrompt(text), config, model, 700, {
+  // Prompt policy is owned by the ledger; the host only executes the call.
+  const prompt = await api.memoryLedgerNarrativePrompt(text)
+  if (!prompt) return ''
+  const raw = await complete(prompt, config, model, 700, {
     reasoning: 'off',
     label: 'memory-narrative',
     ...(options.signal ? { signal: options.signal } : {}),

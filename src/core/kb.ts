@@ -42,31 +42,90 @@ export interface EmbeddingConfig {
 
 let embeddingQueue: Promise<void> = Promise.resolve()
 
+export interface EmbedTextsOptions {
+  /** Abort the request (including queue wait) after this many milliseconds. */
+  timeoutMs?: number
+}
+
+function embeddingAbortError(timedOut: boolean, timeoutMs?: number): Error {
+  return new Error(
+    timedOut ? `embedding 请求超时（${timeoutMs ?? 0}ms）` : 'embedding 请求已取消',
+  )
+}
+
 /**
  * All embedding calls go through one queue. The app has several callers
- * (KB import, history backfill, search, memory), and a self-hosted bge-m3
- * deployment drops requests when they arrive concurrently.
+ * (history backfill, search, memory), and a self-hosted bge-m3
+ * deployment drops requests when they arrive concurrently. An optional
+ * timeout aborts the in-flight fetch and releases the queue for later calls.
  */
-export async function embedTexts(texts: string[], cfg: EmbeddingConfig): Promise<number[][]> {
+export async function embedTexts(
+  texts: string[],
+  cfg: EmbeddingConfig,
+  options: EmbedTextsOptions = {},
+): Promise<number[][]> {
   if (texts.length === 0) return []
   const started = Date.now()
+  const controller = new AbortController()
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timeoutPromise: Promise<never> | undefined
+  if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+    timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+        reject(embeddingAbortError(true, options.timeoutMs))
+      }, options.timeoutMs)
+    })
+  }
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    const onAbort = () => reject(embeddingAbortError(timedOut, options.timeoutMs))
+    if (controller.signal.aborted) onAbort()
+    else controller.signal.addEventListener('abort', onAbort, { once: true })
+  })
+  // It may reject while this call is still waiting in the queue and nobody has
+  // attached the in-task race yet; mark the rejection handled for that window.
+  void abortPromise.catch(() => undefined)
   // Wall time includes queue waiting: that is what the user experiences, and
-  // every real caller (import / backfill / search) benefits from the status.
-  const run = embeddingQueue
-    .then(async () => {
-      const vectors = await embedTextsNow(texts, cfg)
+  // every real caller (backfill / search / recall) benefits from the status.
+  const task = embeddingQueue.then(async () => {
+    if (controller.signal.aborted) {
+      throw embeddingAbortError(timedOut, options.timeoutMs)
+    }
+    try {
+      // Race the abort signal inside the queue task too: even a fetch
+      // implementation that ignores AbortSignal cannot hold the queue forever.
+      const vectors = await Promise.race([
+        embedTextsNow(
+          texts,
+          cfg,
+          controller.signal,
+          () => timedOut,
+          options.timeoutMs,
+        ),
+        abortPromise,
+      ])
+      if (controller.signal.aborted) {
+        throw embeddingAbortError(timedOut, options.timeoutMs)
+      }
       reportEmbeddingSuccess(cfg, Date.now() - started, vectors[0]?.length)
       return vectors
-    })
-    .catch((e: unknown) => {
+    } catch (e: unknown) {
       reportEmbeddingFailure(cfg, String(e), Date.now() - started)
       throw e
-    })
-  embeddingQueue = run.then(
+    }
+  })
+  embeddingQueue = task.then(
     () => undefined,
     () => undefined,
   )
-  return run
+  const run = timeoutPromise ? Promise.race([task, timeoutPromise]) : task
+  try {
+    return await run
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 export interface EmbeddingProbe {
@@ -79,8 +138,8 @@ export interface EmbeddingProbe {
 
 /**
  * Small health check through the same serialized queue as real work — the
- * self-hosted endpoint resets connections under concurrency. A timeout ends
- * the UI wait but does not start a second request.
+ * self-hosted endpoint resets connections under concurrency. A timeout aborts
+ * the in-flight request (releasing the queue) and never starts a second one.
  */
 export async function probeEmbedding(
   cfg: EmbeddingConfig,
@@ -88,14 +147,10 @@ export async function probeEmbedding(
 ): Promise<EmbeddingProbe> {
   const started = Date.now()
   setEmbeddingHealth({ kind: 'checking', fingerprint: embeddingFingerprint(cfg), at: started })
-  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const vectors = await Promise.race([
-      embedTexts(['ping'], cfg),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`检测超时（${timeoutMs}ms）`)), timeoutMs)
-      }),
-    ])
+    // The timeout lives inside embedTexts so a hung probe also aborts the
+    // fetch and releases the shared embedding queue.
+    const vectors = await embedTexts(['ping'], cfg, { timeoutMs })
     return { ok: true, latencyMs: Date.now() - started, dimensions: vectors[0]?.length ?? 0 }
   } catch (e) {
     const error = String(e)
@@ -116,12 +171,16 @@ export async function probeEmbedding(
       at: Date.now(),
     })
     return result
-  } finally {
-    if (timer) clearTimeout(timer)
   }
 }
 
-async function embedTextsNow(texts: string[], cfg: EmbeddingConfig): Promise<number[][]> {
+async function embedTextsNow(
+  texts: string[],
+  cfg: EmbeddingConfig,
+  signal: AbortSignal,
+  timedOut: () => boolean,
+  timeoutMs?: number,
+): Promise<number[][]> {
   const fetchFn = await getFetch()
   const url = joinUrl(cfg.baseUrl, 'embeddings')
   const headers = {
@@ -131,15 +190,17 @@ async function embedTextsNow(texts: string[], cfg: EmbeddingConfig): Promise<num
   const batchSize = 50
   const out: number[][] = []
   for (let start = 0; start < texts.length; start += batchSize) {
+    if (signal.aborted) throw embeddingAbortError(timedOut(), timeoutMs)
     const batch = texts.slice(start, start + batchSize)
     const body = JSON.stringify({ input: batch, model: cfg.model })
     // Self-hosted endpoints occasionally reset the connection; one retry is
-    // enough and saves a whole import/backfill from being thrown away.
+    // enough and saves a whole backfill from being thrown away.
     let res: Response | null = null
     let lastError: unknown = null
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal.aborted) throw embeddingAbortError(timedOut(), timeoutMs)
       try {
-        res = await fetchFn(url, { method: 'POST', headers, body })
+        res = await fetchFn(url, { method: 'POST', headers, body, signal })
         if ((res.status === 429 || res.status >= 500) && attempt === 0) {
           res = null
           await delay(600)
@@ -147,12 +208,14 @@ async function embedTextsNow(texts: string[], cfg: EmbeddingConfig): Promise<num
         }
         break
       } catch (e) {
+        if (signal.aborted) throw embeddingAbortError(timedOut(), timeoutMs)
         lastError = e
         res = null
         if (attempt === 0) await delay(600)
       }
     }
     if (!res) {
+      if (signal.aborted) throw embeddingAbortError(timedOut(), timeoutMs)
       throw new Error(
         `embedding 请求失败：${lastError ? String(lastError) : '服务端持续返回错误'}`,
       )

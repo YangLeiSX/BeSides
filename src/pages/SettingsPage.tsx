@@ -462,7 +462,7 @@ export function SettingsPage({
                 <div className="switch-row">
                   <div>
                     <div className="switch-title">对话后自动整理长期记忆</div>
-                    <div className="field-hint">后台运行 Gatekeeper → Extract → Smart Add。</div>
+                    <div className="field-hint">后台由记忆账本引擎自动完成事件抽取、观点整理与思考线索维护，不占用模型工具。</div>
                   </div>
                   <button
                     className={`switch${settings.enableMemory ? ' on' : ''}`}
@@ -475,28 +475,9 @@ export function SettingsPage({
                 </div>
                 <div className="switch-row">
                   <div>
-                    <div className="switch-title">允许助手修改记忆</div>
-                    <div className="field-hint">
-                      提供 memory_save / memory_expire / memory_forget / memory_archive / memory_restore；候选需用户确认，归档/遗忘可在「历史与归档」恢复。
-                    </div>
-                  </div>
-                  <button
-                    className={`switch${settings.enableMemoryTools ? ' on' : ''}`}
-                    role="switch"
-                    aria-checked={settings.enableMemoryTools}
-                    disabled={!settings.enableMemory}
-                    onClick={() =>
-                      setSettings({ ...settings, enableMemoryTools: !settings.enableMemoryTools })
-                    }
-                  >
-                    <span />
-                  </button>
-                </div>
-                <div className="switch-row">
-                  <div>
                     <div className="switch-title">自动确认新抽取的观点</div>
                     <div className="field-hint">
-                      后台从事件中提炼的新观点默认直接生效（仍标记为自动抽取）；与已有观点矛盾、需要改写时仍会让你确认。关闭后所有候选都需手动确认。
+                      后台从事件中提炼的新观点默认直接生效（仍标记为自动抽取）。与已有观点矛盾时新说法优先：旧说法不删除，但置信度降低并带失效日期留在回忆池。关闭后新观点先成为候选。
                     </div>
                   </div>
                   <button

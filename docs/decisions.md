@@ -171,3 +171,11 @@
 - UI：记忆页新增回顾与叙述（datetime-local 选时间点 → 结构化变化卡片 + 可选生成叙述）、事件层列表、每条记忆的“详情与时间线”（版本、相关事件、原文出处、关系、账本事件）；设置页新增“自动确认新抽取的观点”开关。事件层列表随 `refreshAll` 的 revision 信号刷新，详情每次展开重新拉取，避免后台只新增事件/确认候选时显示旧数据。
 - 模型输入预算：`formatRecallTimeline` 与 `memory_timeline` 的模型面输出按仓库既有工具预算硬截断（总量 6000 字符、单条原文 240 字符、当前观点 120 字符），避免长对话原文挤爆上下文。
 - 验收：`memory-ledger/tests/event_layer_tests.rs` 覆盖事件证据必填与 7 天去重、NEW 自动生效与 CONTRADICT 不自动生效、as_of 版本重建与变化列表（含事件/原文/原因）、supersedes 边与事件继承、关系扩展召回、会话清理级联；`tests/extra-memory-actions.test.ts` 覆盖新两阶段管道、事件 id 透传、自动确认开关与无效证据丢弃；`tests/memory-narrative.test.ts` 覆盖结构化时间线与叙述提示词；`ui:check` 重新生成记忆页与设置页截图。
+## D23 — 记忆内收进 ledger、自动消解与语义混合召回？
+
+- 问：透明审计页面和显式记忆工具只是当前 debug 版用于观察效果；终态想要所有记忆逻辑内收到可独立复用的 `memory-ledger` 模块，自动处理矛盾，并且同时具备语义、事件与回看能力。如何落地且不把账本做成重依赖？
+- 决定：**升级 `memory-ledger` 到 0.2.0，并成为记忆策略的唯一所有者**。新增 `engine` 模块承载提示词、输出校验、内容守卫、Gatekeeper → 事件抽取 → Smart Add → 线索摘要的完整状态机；宿主只负责执行返回的 `EngineJob`（utility 模型、reasoning off）并把原始文本交回 `begin_engine_turn` / `advance_engine_turn`，不再由 TS 拼提示词或解析模型结果。`render` 模块拥有 `<user_profile>`、`<former_memories>`、规则文本和叙述提示词；`ContextView` 直接带回 `context_xml` 与 `rules`。
+- 自动消解：`resolve_contradiction` 让新说法成为 active 观点；旧说法**不删除**，转为 `status='superseded'`、置信度衰减（`old × 0.25`，下限 0.05）、记录 `valid_to`、写入 `superseded_by` 的 `supersedes` 边与 `Supersede` 事件。旧说法继续留在召回池里，带明显 `status=superseded`、低置信度、失效日期和取代者；正常问题下权重 ×0.35，回看型问题（以前/之前/原来/为什么改…）×1.8；普通召回最多占 2 个槽位，回看型最多 3 个。用户再次主张旧说法时通过 `Revive` 事件复活并反过来取代当前说法。只有推论（非当前用户原话）不能自动覆盖用户确认过的记忆，仍作为冲突候选；任何直接用户原话优先。
+- 语义：账本自持 `embeddings` 表（owner_kind/owner_id/model/content_hash/dim/vector），向量由宿主 embedding 调用生成后经 `put_embedding` 写入；`pending_embeddings` 找出缺失/过期/换模型的记忆与事件，支持后台回填与模型切换重建；内容哈希变化或模型不匹配的向量不会被使用。`recall_with_semantic` 融合词法（拉丁词+CJK 三元组+FTS 精确短语）、语义余弦、事件图一跳扩展与时间/信任先验；语义阈值默认 0.42，模型不可用时自动退回纯词法召回。宿主召回 embedding 超时 2.5 秒即降级，不阻塞发送。
+- 退场：不再向聊天模型暴露任何记忆工具（删除 `memory-tools.ts`、MCP 页和设置页对应入口）；记忆页面在开发模式保留为调试驾驶舱，生产构建从导航隐藏；调度仍由宿主在每轮后空闲约 20 秒触发，但“是否值得整理/抽取什么/是否取代”全部由账本决定。
+- 验收：`src-tauri/crates/memory-ledger/tests/engine_and_semantic_tests.rs` 覆盖引擎完整阶段、琐碎回复跳过、线索摘要独立运行、自动消解旧说法可召回并带标签/时间、推论不覆盖用户确认记忆、复活旧说法、语义无词法命中、换模型/内容变更失效、旧说法语义召回；Rust workspace 测试、`npm test`、`npm run lint`、`npm run build`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。

@@ -122,6 +122,20 @@ CREATE TABLE IF NOT EXISTS memory_event_edges (
     PRIMARY KEY (memory_id, event_id, kind)
 );
 
+-- Semantic index owned by the ledger. Vectors are supplied by a host-side
+-- embedder; the ledger stores them keyed by content hash so stale vectors are
+-- ignored after a revision or model change.
+CREATE TABLE IF NOT EXISTS embeddings (
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_kind, owner_id, model)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     memory_id UNINDEXED,
     content,
@@ -712,6 +726,100 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                 )?;
             }
         }
+        EventAction::Supersede => {
+            let EventPayload::Supersede {
+                superseded_by,
+                confidence,
+            } = payload_of(ev)?
+            else {
+                return Err(LedgerError::Storage(
+                    "payload mismatch for supersede".into(),
+                ));
+            };
+            let m = require_memory(conn, &ev.memory_id)?;
+            if !matches!(m.status, MemoryStatus::Active | MemoryStatus::Uncertain) {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "cannot supersede memory {} in status {}",
+                    m.memory_id,
+                    m.status.as_str()
+                )));
+            }
+            if superseded_by == ev.memory_id {
+                return Err(LedgerError::InvalidInput(
+                    "a memory cannot supersede itself".into(),
+                ));
+            }
+            let effective_valid_to = m
+                .valid_to
+                .map_or(ev.created_at, |existing| existing.min(ev.created_at));
+            conn.execute(
+                "UPDATE memories SET status = 'superseded', confidence = ?1,
+                    valid_to = ?2, updated_at = ?3
+                 WHERE memory_id = ?4",
+                params![
+                    confidence.clamp(0.0, 1.0),
+                    format_ts(effective_valid_to),
+                    now_str,
+                    ev.memory_id,
+                ],
+            )?;
+            // A purged replacement memory no longer exists; replay must not
+            // resurrect a dangling `supersedes` relation pointing at it.
+            let replacement_exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM memories WHERE memory_id = ?1",
+                    [&superseded_by],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if replacement_exists.is_some() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_relations
+                        (from_memory_id, to_memory_id, kind, created_at)
+                     VALUES (?1, ?2, 'supersedes', ?3)",
+                    params![superseded_by, ev.memory_id, now_str],
+                )?;
+            }
+        }
+        EventAction::Revive => {
+            let EventPayload::Revive {
+                confidence,
+                user_explicit,
+            } = payload_of(ev)?
+            else {
+                return Err(LedgerError::Storage("payload mismatch for revive".into()));
+            };
+            let m = require_memory(conn, &ev.memory_id)?;
+            if m.status != MemoryStatus::Superseded {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "cannot revive memory {} in status {}",
+                    m.memory_id,
+                    m.status.as_str()
+                )));
+            }
+            conn.execute(
+                "UPDATE memories SET status = 'active', confidence = ?1,
+                    valid_to = NULL, updated_at = ?2,
+                    user_explicit = CASE WHEN user_explicit = 1 OR ?3 = 1 THEN 1 ELSE 0 END
+                 WHERE memory_id = ?4",
+                params![
+                    confidence.clamp(0.0, 1.0),
+                    now_str,
+                    if user_explicit || ev.actor == Actor::User {
+                        1
+                    } else {
+                        0
+                    },
+                    ev.memory_id,
+                ],
+            )?;
+            for sid in &ev.source_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id) VALUES (?1, ?2)",
+                    params![ev.memory_id, sid],
+                )?;
+            }
+        }
         EventAction::Archive => {
             let m = require_memory(conn, &ev.memory_id)?;
             match m.status {
@@ -831,6 +939,10 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
             )?;
             conn.execute(
                 "DELETE FROM memories_fts WHERE memory_id = ?1",
+                [&ev.memory_id],
+            )?;
+            conn.execute(
+                "DELETE FROM embeddings WHERE owner_kind = 'memory' AND owner_id = ?1",
                 [&ev.memory_id],
             )?;
         }
@@ -1014,6 +1126,93 @@ pub(crate) fn event_nodes_for_memory(
 /// Insert viewpoint→event edges from an event payload. Missing event nodes are
 /// skipped so a replay after `purge_conversation` cannot resurrect dangling
 /// edges from historical Propose/Reinforce events.
+/// Stable FNV-1a 64-bit hash used as the embedding cache key. It is not a
+/// cryptographic hash; it only has to detect content changes across runs.
+pub(crate) fn content_hash(content: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in content.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}:{}", content.len())
+}
+
+pub(crate) fn encode_vector(vector: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vector.len() * 4);
+    for value in vector {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+pub(crate) fn decode_vector(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+pub(crate) fn load_embedding(
+    conn: &Connection,
+    owner_kind: &str,
+    owner_id: &str,
+    model: &str,
+    expected_hash: &str,
+) -> Result<Option<Vec<f32>>, LedgerError> {
+    let raw: Option<(String, i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT content_hash, dim, vector FROM embeddings
+             WHERE owner_kind = ?1 AND owner_id = ?2 AND model = ?3",
+            params![owner_kind, owner_id, model],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((hash, dim, bytes)) = raw else {
+        return Ok(None);
+    };
+    if hash != expected_hash || dim < 0 {
+        return Ok(None);
+    }
+    let vector = decode_vector(&bytes);
+    if vector.len() as i64 != dim {
+        return Ok(None);
+    }
+    Ok(Some(vector))
+}
+
+pub(crate) fn store_embedding(
+    conn: &Connection,
+    owner_kind: &str,
+    owner_id: &str,
+    model: &str,
+    hash: &str,
+    vector: &[f32],
+    now_str: &str,
+) -> Result<(), LedgerError> {
+    conn.execute(
+        "INSERT INTO embeddings
+            (owner_kind, owner_id, model, content_hash, dim, vector, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(owner_kind, owner_id, model) DO UPDATE SET
+            content_hash = excluded.content_hash,
+            dim = excluded.dim,
+            vector = excluded.vector,
+            created_at = excluded.created_at",
+        params![
+            owner_kind,
+            owner_id,
+            model,
+            hash,
+            vector.len() as i64,
+            encode_vector(vector),
+            now_str,
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn link_memory_events(
     conn: &Connection,
     memory_id: &str,

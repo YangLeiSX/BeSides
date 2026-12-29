@@ -47,14 +47,9 @@ import {
 } from './core/secrets'
 import { LOCAL_TOOLS, findLocalTool, localToolSchemas } from './core/local-tools'
 import { buildIdentityPrompt, composeSystemPrompt } from './core/identity'
-import {
-  buildLedgerMemoriesXml,
-  buildLedgerRecallXml,
-  buildMemoryRules,
-  buildRecallQuery,
-} from './core/memory'
-import { enqueueMemoryPipeline, shouldRunMemoryPipeline } from './core/memory-pipeline'
-import { MEMORY_TOOL_SCHEMAS, isMemoryTool, runMemoryTool } from './core/memory-tools'
+import { buildRecallQuery } from './core/memory'
+import { enqueueMemoryPipeline } from './core/memory-pipeline'
+import { recallMemory, syncMemoryEmbeddings } from './core/memory-recall'
 import { adapters } from './core/providers'
 import { cleanManualTitle, generateTitle } from './core/title'
 import {
@@ -271,6 +266,8 @@ export default function App() {
   const [memoryRefreshRevision, setMemoryRefreshRevision] = useState(0)
   /** Prompt XML for the active conversation, refreshed like `runChat` fetches it. */
   const [recallXml, setRecallXml] = useState('')
+  /** Memory comprehension rules rendered by the ledger alongside the recall view. */
+  const [memoryRules, setMemoryRules] = useState('')
   const [recalledIds, setRecalledIds] = useState<string[]>([])
   const [bases, setBases] = useState<KnowledgeBase[]>([])
   const [activeBase, setActiveBase] = useState(0)
@@ -1230,7 +1227,6 @@ export default function App() {
     const schemas: ToolSchema[] = [
       ...localToolSchemas(),
       ...(settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []),
-      ...(settings.enableMemory && settings.enableMemoryTools ? MEMORY_TOOL_SCHEMAS : []),
       ...tools.map((tool) => ({
         name: tool.name,
         description: tool.description,
@@ -1386,7 +1382,6 @@ export default function App() {
     let convo: Message[] = base
     let ok = true
     let aborted = false
-    let usedMemoryTool = false
     // Consecutive unusable tool calls (unknown name, or a call written as text)
     // are counted across tool rounds of this run; a successful call clears it.
     const toolCallGuard = createToolCallGuard()
@@ -1457,44 +1452,35 @@ export default function App() {
     // must treat as unresolved.
     let memoryXml = ''
     let annotationMemories: AnnotationMemoryInput[] = []
+    let memoryRulesText = ''
     if (settings.enableMemory) {
       try {
         const recallQuery = buildRecallQuery(convo)
-        const view = await api.memoryLedgerRecall(
-          {
-            query: recallQuery,
-            context: { conversation_id: targetId },
-            limit: 8,
-            include_core: true,
-          },
-          true,
-          false,
+        const view = await recallMemory(
+          recallQuery,
+          { conversation_id: targetId },
+          hydrateEmbedding(settings.embedding),
+          { expand: true, includeEvents: false, limit: 8 },
         )
-        memoryXml = buildLedgerRecallXml(view)
-        annotationMemories = view.items.slice(0, 8).map((item) => ({
-          memoryId: item.memory_id,
-          content: item.content,
-          version: item.version,
-          date: item.updated_at ? formatDay(Date.parse(item.updated_at)) : undefined,
-          validFrom: item.valid_from,
-          validTo: item.valid_to,
-        }))
-      } catch {
-        memoryXml = buildLedgerMemoriesXml(memories)
-        annotationMemories = memories
-          .filter((entry) => entry.status === 'active')
+        memoryXml = view.context_xml ?? ''
+        memoryRulesText = view.rules ?? ''
+        annotationMemories = view.items
+          .filter((item) => (item.status ?? 'active') !== 'superseded')
           .slice(0, 8)
-          .map((entry) => ({
-            memoryId: entry.memory_id,
-            content: entry.content,
-            version: entry.version,
-            date: entry.updated_at ? formatDay(Date.parse(entry.updated_at)) : undefined,
-            validFrom: entry.valid_from,
-            validTo: entry.valid_to,
+          .map((item) => ({
+            memoryId: item.memory_id,
+            content: item.content,
+            version: item.version,
+            date: formatDay(Date.parse(item.updated_at)),
+            validFrom: item.valid_from,
+            validTo: item.valid_to,
           }))
+      } catch {
+        memoryXml = ''
+        memoryRulesText = ''
       }
     }
-    const memoryRules = settings.enableMemory ? buildMemoryRules(settings.enableMemoryTools) : ''
+    const memoryRules = settings.enableMemory ? memoryRulesText : ''
     // The identity block is implicit: it names the app and the active
     // provider/model, and must stay ahead of what the user can edit.
     const systemText = composeSystemPrompt(
@@ -1774,16 +1760,6 @@ export default function App() {
                     call.args as Record<string, unknown>,
                     { embedding: hydrateEmbedding(settings.embedding), excludeConvId: targetId },
                   )
-                } else if (
-                  settings.enableMemory &&
-                  settings.enableMemoryTools &&
-                  isMemoryTool(call.name)
-                ) {
-                  usedMemoryTool = true
-                  content = await runMemoryTool(
-                    call.name,
-                    call.args as Record<string, unknown>,
-                  )
                 } else if (call.name === 'query_knowledge_base') {
                   const query = String((call.args as { query?: string })?.query ?? '')
                   const kb = bases.find((b) => b.id === activeBase)
@@ -1993,36 +1969,33 @@ export default function App() {
       }
       try {
         if (!aborted && ok && shouldPersistRun(lifecycle)) {
-          if (settings.enableMemory && usedMemoryTool) {
-            // The agent changed memories through tools; publish the ledger view
-            // now instead of waiting for the next manual refresh.
-            void refreshAll()
-          }
           if (settings.enableMemory && bgModel) {
-            if (!usedMemoryTool && shouldRunMemoryPipeline(convo)) {
-              // Serialized: two quick turns must not run two pipelines against the
-              // same memory snapshot. Wait for a quiet interval so one conversation
-              // settles before spending utility-model calls. Failures are best-effort.
-              // If a memory tool already ran this turn, skip extraction entirely so
-              // it cannot race the explicit tool writes.
-              const snapshot = [...convo]
-              const existingTimer = memoryPipelineTimers.current.get(targetId)
-              if (existingTimer !== undefined) window.clearTimeout(existingTimer)
-              const timer = window.setTimeout(() => {
-                memoryPipelineTimers.current.delete(targetId)
-                void enqueueMemoryPipeline(
-                  snapshot,
-                  bgProvider,
-                  bgModel,
-                  'global',
-                  undefined,
-                  settings.autoConfirmExtracted,
-                )
-                  .then(() => refreshAll())
-                  .catch(() => undefined)
-              }, 20_000)
-              memoryPipelineTimers.current.set(targetId, timer)
-            }
+            // The ledger engine decides whether this turn is worth processing
+            // (trivial acknowledgements finish immediately). Wait for a quiet
+            // interval so one conversation settles before spending utility calls.
+            const existingTimer = memoryPipelineTimers.current.get(targetId)
+            if (existingTimer !== undefined) window.clearTimeout(existingTimer)
+            const timer = window.setTimeout(() => {
+              memoryPipelineTimers.current.delete(targetId)
+              const embeddingCfg = hydrateEmbedding(settings.embedding)
+              void enqueueMemoryPipeline(
+                targetId,
+                bgProvider,
+                bgModel,
+                settings.autoConfirmExtracted,
+              )
+                .then(async () => {
+                  refreshAll()
+                  // Keep the semantic index warm after new events/memories land.
+                  try {
+                    await syncMemoryEmbeddings(embeddingCfg)
+                  } catch {
+                    // Semantic sync is best-effort; lexical recall still works.
+                  }
+                })
+                .catch(() => undefined)
+            }, 20_000)
+            memoryPipelineTimers.current.set(targetId, timer)
           }
           if (bgModel) {
             void maybeGenerateTitle(convo, targetId, bgProvider, bgModel)
@@ -2695,15 +2668,11 @@ export default function App() {
   )?.title || '新对话'
   const toolErrorCount = Object.keys(toolErrors).length
   const historyTools = settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []
-  const memoryTools =
-    settings.enableMemory && settings.enableMemoryTools ? MEMORY_TOOL_SCHEMAS : []
-  const toolCount =
-    tools.length + LOCAL_TOOLS.length + historyTools.length + memoryTools.length
+  const toolCount = tools.length + LOCAL_TOOLS.length + historyTools.length
   const toolNames = [
     ...tools.map((t) => t.name),
     ...LOCAL_TOOLS.map((t) => t.name),
     ...historyTools.map((t) => t.name),
-    ...memoryTools.map((t) => t.name),
   ]
   const themeLabel = theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色' : '深色'
   const themeIcon: IconName = theme === 'system' ? 'monitor' : theme === 'light' ? 'sun' : 'moon'
@@ -2714,45 +2683,70 @@ export default function App() {
   )
   const candidateMemories = memories.filter((m) => m.status === 'candidate')
   const uncertainMemories = memories.filter((m) => m.status === 'uncertain')
+  const supersededMemories = memories.filter((m) => m.status === 'superseded')
   const contextWindow = activeModel
     ? activeModel.contextWindow ??
       inferModelMeta(activeModel.model, activeProvider?.protocol ?? 'openai-chat').contextWindow
     : 0
   const headerRecallQuery = useMemo(() => buildRecallQuery(messages), [messages])
-  // Mirror runChat's recall query for the header estimate; the ledger returns
-  // query-relevant active items plus unresolved conflicts (never all statuses).
+  // Mirror runChat's recall query for the header estimate and the "本次召回"
+  // debug badges; the ledger returns rendered context XML and rules.
   useEffect(() => {
     if (!settings.enableMemory) {
       setRecallXml('')
+      setMemoryRules('')
       setRecalledIds([])
       return
     }
     let cancelled = false
-    api
-      .memoryLedgerRecall(
-        {
-          query: headerRecallQuery,
-          context: activeId ? { conversation_id: activeId } : {},
-          limit: 8,
-          include_core: true,
-        },
-        true,
-        false,
-      )
+    recallMemory(
+      headerRecallQuery,
+      activeId ? { conversation_id: activeId } : {},
+      hydrateEmbedding(settings.embedding),
+      { expand: true, includeEvents: false, limit: 8 },
+    )
       .then((view) => {
         if (cancelled) return
-        setRecallXml(buildLedgerRecallXml(view))
+        setRecallXml(view.context_xml ?? '')
+        setMemoryRules(view.rules ?? '')
         setRecalledIds(view.items.map((item) => item.memory_id))
       })
       .catch(() => {
         if (cancelled) return
-        setRecallXml(buildLedgerMemoriesXml(memories))
+        setRecallXml('')
+        setMemoryRules('')
         setRecalledIds([])
       })
     return () => {
       cancelled = true
     }
-  }, [activeId, headerRecallQuery, memories, settings.enableMemory])
+  }, [activeId, headerRecallQuery, memories, settings.enableMemory, settings.embedding])
+  // Backfill semantic vectors for memories/events once per embedding config.
+  const embeddingSyncKey = useRef('')
+  useEffect(() => {
+    if (!settings.enableMemory) return
+    const cfg = hydrateEmbedding(settings.embedding)
+    if (!cfg.model.trim() || !cfg.baseUrl.trim()) return
+    const key = `${cfg.baseUrl}|${cfg.model}`
+    if (embeddingSyncKey.current === key) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (cancelled) return
+      // Mark only when the timer actually fires: StrictMode's setup→cleanup→
+      // setup pass cancels the first timer and must be able to schedule again.
+      embeddingSyncKey.current = key
+      void syncMemoryEmbeddings(cfg, { batches: 2 })
+        .then(() => refreshAll())
+        .catch(() => {
+          // Let a later settings/pipeline trigger retry this config.
+          embeddingSyncKey.current = ''
+        })
+    }, 3_000)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [settings.enableMemory, settings.embedding, refreshAll])
   const contextUsed = useMemo(() => {
     if (!activeModel) return 0
     // Same system prompt, images and tool schemas as runChat. Image and schema
@@ -2762,7 +2756,7 @@ export default function App() {
         buildIdentityPrompt(activeProviderName, activeModel.model, activeProviderProtocol),
         settings.systemPrompt,
         settings.autoLocation ? buildLocationPrompt(approximateCity(systemTimeZone())) : '',
-        settings.enableMemory ? buildMemoryRules(settings.enableMemoryTools) : '',
+        settings.enableMemory ? memoryRules : '',
         recallXml,
       ),
     )
@@ -2789,7 +2783,7 @@ export default function App() {
     settings.autoLocation,
     settings.historyImageTurns,
     settings.enableMemory,
-    settings.enableMemoryTools,
+    memoryRules,
     recallXml,
   ])
   const contextLabel =
@@ -3436,6 +3430,7 @@ export default function App() {
             archivedMemories={archivedMemories}
             candidateMemories={candidateMemories}
             uncertainMemories={uncertainMemories}
+            supersededMemories={supersededMemories}
             refreshAll={refreshAll}
             memoryRefreshRevision={memoryRefreshRevision}
             setNotice={setNotice}

@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use memory_ledger::{
-    Actor, CandidateInput, ContextView, EventInput, EventNode, FeedbackInput, FeedbackResult,
-    IngestResult, IngestTurnInput, Ledger, LedgerError, LegacyMemoryInput, ListMemoriesQuery,
-    MemoryDetail, MemoryStatus, MemorySummary, MessageInput, ProposeEventOutcome, ProposeOutcome,
-    RecallQuery, ThreadUpdateInput,
+    Actor, CandidateInput, ContextView, EmbeddingOwnerKind, EmbeddingStats, EmbeddingTarget,
+    EngineStep, EventInput, EventNode, FeedbackInput, FeedbackResult, IngestResult,
+    IngestTurnInput, Ledger, LedgerError, LegacyMemoryInput, ListMemoriesQuery, MemoryDetail,
+    MemoryStatus, MemorySummary, MessageInput, ProposeEventOutcome, ProposeOutcome, RecallQuery,
+    SemanticQuery, ThreadUpdateInput,
 };
 use serde_json::Value;
 
@@ -460,21 +461,145 @@ pub async fn memory_ledger_recall(
     query: RecallQuery,
     expand: Option<bool>,
     include_events: Option<bool>,
+    query_embedding: Option<Vec<f32>>,
+    embedding_model: Option<String>,
+    semantic_threshold: Option<f64>,
 ) -> Result<ContextView, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let guard = state.lock()?;
         let ledger = guard.as_ref().ok_or_else(|| state.unavailable())?;
+        let expand = expand.unwrap_or(false);
+        let include_events = include_events.unwrap_or(true);
+        match (query_embedding, embedding_model) {
+            (Some(vector), Some(model)) if !vector.is_empty() && !model.trim().is_empty() => ledger
+                .recall_with_semantic(
+                    query,
+                    SemanticQuery {
+                        embedding: &vector,
+                        model: &model,
+                        threshold: semantic_threshold,
+                    },
+                    expand,
+                    include_events,
+                )
+                .map_err(|e| e.to_string()),
+            _ => ledger
+                .recall_with_options(query, expand, include_events)
+                .map_err(|e| e.to_string()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_begin_turn(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    conversation_id: String,
+    auto_confirm: Option<bool>,
+) -> Result<EngineStep, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
         ledger
-            .recall_with_options(
-                query,
-                expand.unwrap_or(false),
-                include_events.unwrap_or(true),
-            )
+            .begin_engine_turn(&conversation_id, auto_confirm.unwrap_or(true))
             .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_advance_turn(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    run_id: String,
+    output: String,
+) -> Result<EngineStep, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger
+            .advance_engine_turn(&run_id, &output)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_cancel_turn(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    run_id: String,
+) -> Result<bool, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        Ok(ledger.cancel_engine_turn(&run_id))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_embedding_targets(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    model: String,
+    limit: Option<usize>,
+) -> Result<Vec<EmbeddingTarget>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = state.lock()?;
+        let ledger = guard.as_ref().ok_or_else(|| state.unavailable())?;
+        ledger
+            .pending_embeddings(&model, limit)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_put_embedding(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    owner_kind: EmbeddingOwnerKind,
+    owner_id: String,
+    model: String,
+    vector: Vec<f32>,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state.lock()?;
+        let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
+        ledger
+            .put_embedding(owner_kind, &owner_id, &model, vector)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_ledger_embedding_stats(
+    state: tauri::State<'_, Arc<MemoryState>>,
+    model: String,
+) -> Result<EmbeddingStats, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = state.lock()?;
+        let ledger = guard.as_ref().ok_or_else(|| state.unavailable())?;
+        ledger.embedding_stats(&model).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn memory_ledger_narrative_prompt(timeline: String) -> String {
+    memory_ledger::narrative_prompt(&timeline)
 }
 
 #[tauri::command]
@@ -609,11 +734,12 @@ pub async fn memory_ledger_supersede(
         let mut guard = state.lock()?;
         let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
         ledger
-            .supersede_extracted(
+            .resolve_contradiction(
                 &target_memory_id,
                 &content,
                 evidence_ids,
                 event_ids,
+                Actor::Extracted,
                 expected_version,
             )
             .map_err(|e| e.to_string())

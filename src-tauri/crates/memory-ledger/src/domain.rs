@@ -180,6 +180,11 @@ pub enum EventAction {
     Revise,
     Reinforce,
     Contradict,
+    /// Retire a viewpoint in favour of a newer one while keeping it in the
+    /// recall pool as a low-confidence historical belief.
+    Supersede,
+    /// Bring a previously superseded viewpoint back to active (re-assertion).
+    Revive,
     Archive,
     Restore,
     Forget,
@@ -194,6 +199,8 @@ impl EventAction {
             EventAction::Revise => "revise",
             EventAction::Reinforce => "reinforce",
             EventAction::Contradict => "contradict",
+            EventAction::Supersede => "supersede",
+            EventAction::Revive => "revive",
             EventAction::Archive => "archive",
             EventAction::Restore => "restore",
             EventAction::Forget => "forget",
@@ -208,6 +215,8 @@ impl EventAction {
             "revise" => Ok(EventAction::Revise),
             "reinforce" => Ok(EventAction::Reinforce),
             "contradict" => Ok(EventAction::Contradict),
+            "supersede" => Ok(EventAction::Supersede),
+            "revive" => Ok(EventAction::Revive),
             "archive" => Ok(EventAction::Archive),
             "restore" => Ok(EventAction::Restore),
             "forget" => Ok(EventAction::Forget),
@@ -368,6 +377,19 @@ pub enum EventPayload {
     Contradict {
         #[serde(default)]
         contradicting_memory_id: Option<String>,
+    },
+    Supersede {
+        /// The newer viewpoint that replaces this one.
+        superseded_by: String,
+        /// Decayed confidence retained for the historical statement.
+        confidence: f64,
+    },
+    Revive {
+        /// Confidence restored when the old statement is re-asserted.
+        confidence: f64,
+        /// The re-assertion came from the user's own current statement.
+        #[serde(default)]
+        user_explicit: bool,
     },
     Archive,
     Restore,
@@ -632,6 +654,9 @@ pub struct FeedbackResult {
     pub archived_candidate_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_ids_remaining: Vec<String>,
+    /// Set when a contradiction resolution supersedes an older viewpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_memory_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -660,6 +685,14 @@ pub struct RecallQuery {
     pub include_core: Option<bool>,
 }
 
+/// Host-supplied query vector for hybrid lexical + semantic recall.
+#[derive(Debug, Clone)]
+pub struct SemanticQuery<'a> {
+    pub embedding: &'a [f32],
+    pub model: &'a str,
+    pub threshold: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextItem {
     pub memory_id: String,
@@ -671,6 +704,8 @@ pub struct ContextItem {
     pub user_explicit: bool,
     pub evidence_ids: Vec<String>,
     pub version: i64,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
     pub score: f64,
     #[serde(default)]
@@ -687,6 +722,16 @@ pub struct ContextItem {
     pub last_active_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub core: bool,
+    /// Lifecycle status of this recalled item. `superseded` items stay in the
+    /// pool as low-confidence historical beliefs and carry `superseded_by`.
+    #[serde(default = "default_context_status")]
+    pub status: MemoryStatus,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+}
+
+fn default_context_status() -> MemoryStatus {
+    MemoryStatus::Active
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -740,6 +785,52 @@ pub struct ViewpointChange {
     pub event_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingOwnerKind {
+    Memory,
+    Event,
+}
+
+impl EmbeddingOwnerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmbeddingOwnerKind::Memory => "memory",
+            EmbeddingOwnerKind::Event => "event",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, LedgerError> {
+        match s {
+            "memory" => Ok(EmbeddingOwnerKind::Memory),
+            "event" => Ok(EmbeddingOwnerKind::Event),
+            _ => Err(LedgerError::Storage(format!(
+                "invalid embedding owner kind: {s}"
+            ))),
+        }
+    }
+}
+
+/// One memory/event that still needs a vector for the given embedding model
+/// (missing, stale content hash or wrong dimensions).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingTarget {
+    pub owner_kind: EmbeddingOwnerKind,
+    pub owner_id: String,
+    pub content: String,
+    pub content_hash: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingStats {
+    pub model: String,
+    pub memory_total: usize,
+    pub memory_embedded: usize,
+    pub event_total: usize,
+    pub event_embedded: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextView {
     pub as_of: DateTime<Utc>,
@@ -752,6 +843,12 @@ pub struct ContextView {
     /// Version transitions that happened after `as_of` (only when `as_of` was supplied).
     #[serde(default)]
     pub changes: Vec<ViewpointChange>,
+    /// Prompt-ready `<user_profile>` block rendered by the ledger from this view.
+    #[serde(default)]
+    pub context_xml: String,
+    /// Memory comprehension rules that always accompany `context_xml`.
+    #[serde(default)]
+    pub rules: String,
 }
 
 pub fn normalize_content(content: &str) -> String {
