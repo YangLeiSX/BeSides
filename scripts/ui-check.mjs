@@ -606,6 +606,36 @@ await nav.nth(5).click()
 await page.waitForTimeout(300)
 await shot('05-memory-dark')
 
+// Regression: sidebar groups conversation destinations vs configuration, and
+// clicking a recent conversation from a non-chat page returns to chat.
+const navState = await page.evaluate(() => ({
+  labels: [...document.querySelectorAll('.nav-item')].map((el) => el.textContent?.trim() ?? ''),
+  group: document.querySelector('.nav-group-label')?.textContent?.trim() ?? '',
+  separator: Boolean(document.querySelector('.nav-sep')),
+  current: document.querySelector('.nav-item[aria-current="page"]')?.textContent?.trim() ?? '',
+}))
+if (!navState.separator || navState.group !== '配置') {
+  errors.push(`LAYOUT sidebar group missing: ${JSON.stringify(navState)}`)
+}
+if (
+  !navState.labels.some((label) => label.includes('聊天')) ||
+  !navState.labels.some((label) => label.includes('历史与归档')) ||
+  !navState.labels.some((label) => label.includes('设置')) ||
+  !navState.labels.some((label) => label.includes('MCP')) ||
+  !navState.current.includes('长期记忆')
+) {
+  errors.push(`LAYOUT sidebar nav labels/current mismatch: ${JSON.stringify(navState)}`)
+}
+await page.locator('.conv-item').first().click()
+await page.waitForTimeout(450)
+const sidebarChat = await page.evaluate(() => ({
+  hasMessages: Boolean(document.querySelector('.messages')),
+  current: document.querySelector('.nav-item[aria-current="page"]')?.textContent?.trim() ?? '',
+}))
+if (!sidebarChat.hasMessages || sidebarChat.current !== '聊天') {
+  errors.push(`LAYOUT recent conversation did not return to chat: ${JSON.stringify(sidebarChat)}`)
+}
+
 await nav.nth(1).click()
 await page.waitForTimeout(350)
 await page.locator('.history-search input').fill('部署')

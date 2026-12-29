@@ -110,14 +110,23 @@ type ThemeMode = 'system' | 'light' | 'dark'
 
 const THEME_KEY = 'besides.theme.v1'
 
-const NAV: Array<{ id: Page; label: string; icon: IconName }> = [
+// Conversation/daily destinations come first; configuration lives below a
+// subtle divider. The dev-only memory cockpit is filtered out in production.
+const NAV_MAIN: Array<{ id: Page; label: string; icon: IconName }> = [
   { id: 'chat', label: '聊天', icon: 'chat' },
   { id: 'history', label: '历史与归档', icon: 'search' },
+]
+const NAV_CONFIG_BASE: Array<{ id: Page; label: string; icon: IconName }> = [
   { id: 'settings', label: '设置', icon: 'settings' },
   { id: 'mcp', label: 'MCP 服务', icon: 'plug' },
   { id: 'kb', label: '知识库', icon: 'library' },
-  { id: 'memory', label: '长期记忆', icon: 'brain' },
+  { id: 'memory', label: '长期记忆（调试）', icon: 'brain' },
 ]
+// Memory is internal to the ledger now; the transparent cockpit is a
+// development-only inspector, not part of the shipped product surface.
+const NAV_CONFIG = import.meta.env.DEV
+  ? NAV_CONFIG_BASE
+  : NAV_CONFIG_BASE.filter((item) => item.id !== 'memory')
 
 import {
   findModelSelection,
@@ -3120,12 +3129,28 @@ export default function App() {
           <span>新对话</span>
         </button>
 
-        <nav className="nav">
-          {NAV.map((item) => (
+        <nav className="nav" aria-label="主导航">
+          {NAV_MAIN.map((item) => (
             <button
               key={item.id}
               className={`nav-item${page === item.id ? ' active' : ''}`}
               title={item.label}
+              aria-current={page === item.id ? 'page' : undefined}
+              onClick={() => setPage(item.id)}
+            >
+              <Icon name={item.icon} size={17} />
+              <span>{item.label}</span>
+            </button>
+          ))}
+          <div className="nav-sep" role="presentation">
+            <span className="nav-group-label">配置</span>
+          </div>
+          {NAV_CONFIG.map((item) => (
+            <button
+              key={item.id}
+              className={`nav-item${page === item.id ? ' active' : ''}`}
+              title={item.label}
+              aria-current={page === item.id ? 'page' : undefined}
               onClick={() => setPage(item.id)}
             >
               <Icon name={item.icon} size={17} />
@@ -3146,7 +3171,8 @@ export default function App() {
                 key={c.id}
                 className={`conv-item${c.id === activeId ? ' active' : ''}`}
                 onClick={() => {
-                  if (c.id !== activeId) void openConversation(c.id)
+                  setPage('chat')
+                  if (c.id !== activeId || loadingConversation) void openConversation(c.id)
                 }}
               >
                 {runningIds.has(c.id) && (

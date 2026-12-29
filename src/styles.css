@@ -307,6 +307,25 @@ button:disabled {
   padding: 1px 7px;
 }
 
+/* Divider + quiet group label between daily and configuration nav groups. */
+.nav-sep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 10px 4px;
+  border-top: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.16em;
+  user-select: none;
+}
+
+.nav-group-label {
+  line-height: 1;
+}
+
 .conv-section {
   display: flex;
   flex-direction: column;
@@ -2370,6 +2389,15 @@ select {
   .nav-item {
     justify-content: center;
     padding: 0;
+  }
+
+  .nav-sep {
+    margin-top: 8px;
+    padding: 8px 4px 2px;
+  }
+
+  .nav-sep .nav-group-label {
+    display: none;
   }
 
   .sidebar-foot {
