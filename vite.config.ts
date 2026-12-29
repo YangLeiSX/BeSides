@@ -19,7 +19,7 @@ export default defineConfig({
           if (!id.includes('node_modules')) return undefined
           if (/[\\/]node_modules[\\/](react|react-dom)[\\/]/.test(id)) return 'vendor-react'
           if (
-            /[\\/]node_modules[\\/](react-markdown|remark-gfm|remark-math|rehype-katex|katex)[\\/]/.test(
+            /[\\/]node_modules[\\/](react-markdown|remark-gfm|remark-math|remark-cjk-friendly(?:-gfm-strikethrough)?|micromark-extension-cjk-friendly(?:-[a-z-]+)?|rehype-katex|katex)[\\/]/.test(
               id,
             )
           ) {

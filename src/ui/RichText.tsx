@@ -1,5 +1,7 @@
 import { Children, isValidElement, useState, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
+import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly'
+import remarkCjkFriendlyGfmStrikethrough from 'remark-cjk-friendly-gfm-strikethrough/parseOnly'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
@@ -60,9 +62,18 @@ export function RichText({ text }: { text: string }) {
   return (
     <div className="markdown">
       <ReactMarkdown
+        // CJK-friendly emphasis/strikethrough rules: CommonMark leaves `**"引用"**文字`
+        // literal because the closing `**` sits between punctuation and a CJK letter.
         // Single `~` in text such as "A~B 和 C~D" must stay literal; only
-        // explicit `~~text~~` is treated as strikethrough.
-        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath]}
+        // explicit `~~text~~` is treated as strikethrough (strikethrough plugin
+        // takes singleTilde: false). Both plugins are imported from /parseOnly so
+        // serialization-only mdast extensions stay out of the browser bundle.
+        remarkPlugins={[
+          remarkCjkFriendly,
+          [remarkGfm, { singleTilde: false }],
+          remarkMath,
+          [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }],
+        ]}
         rehypePlugins={[rehypeKatex]}
         components={{
           pre: MarkdownPre,

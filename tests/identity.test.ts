@@ -21,7 +21,6 @@ describe('buildIdentityPrompt', () => {
     expect(text).toContain('不要用单个半角“~”')
     expect(text).toContain('确实需要删除线时用“~~文字~~”')
     expect(text).toContain('Markdown 加粗写成 **文字**')
-    expect(text).toContain('避免紧贴汉字导致解析失效')
   })
 
   it('explains the message time labels and how to judge "last time"', () => {
