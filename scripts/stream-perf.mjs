@@ -221,7 +221,6 @@ await context.addInitScript(
         utilityModelId: '',
         systemPrompt: '',
         embedding: { baseUrl: '', apiKey: '', model: 'bge-m3' },
-        mineruBaseUrl: 'http://127.0.0.1:1/',
         providerTools: [],
         enableMemory: false,
         enableMemoryTools: false,

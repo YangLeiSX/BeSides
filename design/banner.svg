@@ -17,7 +17,7 @@
   <text x="72" y="270" font-family="Iowan Old Style, Songti SC, STSong, Georgia, serif" font-size="37" fill="#1A1A1C">记得住，也跟得上。</text>
   <rect x="74" y="292" width="56" height="3" rx="1.5" fill="#D97757"/>
 
-  <text x="72" y="328" font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="15" fill="#63646D">本地优先的个人桌面 AI 助手 · 多模型 / 工具 / 知识库 / 长期记忆</text>
+  <text x="72" y="328" font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="15" fill="#63646D">本地优先的个人桌面 AI 助手 · 多模型 / 工具 / 长期记忆</text>
   <text x="72" y="356" font-family="SFMono-Regular, Consolas, monospace" font-size="11.5" fill="#93949B">Tauri v2  ·  React 19  ·  TypeScript  ·  Rust  ·  WebView2 / WKWebView</text>
 
   <!-- App window -->

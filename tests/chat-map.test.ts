@@ -48,8 +48,8 @@ describe('buildChatMapItems', () => {
         {
           type: 'tool_result',
           id: 'c1',
-          name: 'query_knowledge_base',
-          content: '\n{"hits":[{"score":0.82}]}\n',
+          name: 'search_conversations',
+          content: '\n{"count":1,"results":[{"score":0.82}]}\n',
           status: 'done',
         },
       ]),
@@ -58,7 +58,7 @@ describe('buildChatMapItems', () => {
       {
         id: 't1',
         kind: 'tool',
-        summary: 'query_knowledge_base · {"hits":[{"score":0.82}]}',
+        summary: 'search_conversations · {"count":1,"results":[{"score":0.82}]}',
         at: 1,
       },
     ])

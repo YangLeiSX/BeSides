@@ -4,7 +4,7 @@
  *   npm run dev            (in another terminal)
  *   npm run ui:check
  *
- * Seeds a demo conversation, servers, KB and memories into localStorage, then
+ * Seeds a demo conversation, servers and memories into localStorage, then
  * screenshots the main pages in dark, light and narrow layouts. Requires a local
  * Edge/Chrome install; override with BESIDES_BROWSER=chrome. Screenshots go to
  * %TEMP%/besides-ui-shots (override with BESIDES_SHOTS_DIR).
@@ -49,8 +49,8 @@ await context.addInitScript(() => {
             '需要跟进的三件事：\n\n' +
             '- 统一页面标题的字号与间距\n' +
             '- 输入框聚焦时补一圈柔和的光晕\n' +
-            '- 把知识库绑定状态放进对话头部\n\n' +
-            '| 模块 | 状态 | 负责人 |\n| --- | --- | --- |\n| 导航 | 通过 | 李遥 |\n| 输入区 | 调整中 | 王珂 |\n| 知识库 | 待验收 | 陈默 |\n\n' +
+            '- 把历史检索入口放进对话头部\n\n' +
+            '| 模块 | 状态 | 负责人 |\n| --- | --- | --- |\n| 导航 | 通过 | 李遥 |\n| 输入区 | 调整中 | 王珂 |\n| 历史检索 | 待验收 | 陈默 |\n\n' +
             '行内公式：$a^2 + b^2 = c^2$。\n\n' +
             '$$\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n$$\n\n' +
             '```ts\nconst layout = { sidebar: 268, thread: 800 }\nconst gutter = layout.sidebar > 240 ? 24 : 14\nconsole.log(`gutter: ${gutter}px`)\n```',
@@ -63,7 +63,7 @@ await context.addInitScript(() => {
         },
         {
           text: '表格和代码只保留和布局相关的常量，避免把主声部挤满。',
-          evidence: [{ kind: 'tool', id: 'call_1', label: 'query_knowledge_base' }],
+          evidence: [{ kind: 'tool', id: 'call_1', label: 'search_conversations' }],
         },
       ],
       memoryRefs: [
@@ -77,7 +77,7 @@ await context.addInitScript(() => {
         },
       ],
       sources: [
-        { kind: 'verified', note: '工具 query_knowledge_base 返回支撑' },
+        { kind: 'verified', note: '工具 search_conversations 返回支撑' },
         { kind: 'inferred', note: '未在本轮工具或记忆中核实的判断' },
       ],
       createdAt: now - 590000,
@@ -98,7 +98,7 @@ await context.addInitScript(() => {
       ],
       parts: [
         { type: 'text', text: '' },
-        { type: 'tool_call', id: 'call_1', name: 'query_knowledge_base', args: { query: '导航规范' } },
+        { type: 'tool_call', id: 'call_1', name: 'search_conversations', args: { query: '导航规范' } },
       ],
       createdAt: now - 580000,
     },
@@ -109,8 +109,8 @@ await context.addInitScript(() => {
         {
           type: 'tool_result',
           id: 'call_1',
-          name: 'query_knowledge_base',
-          content: '{"hits":[{"filename":"设计规范.md","score":0.82}]}',
+          name: 'search_conversations',
+          content: '{"count":1,"results":[{"title":"设计评审记录","score":0.82}]}',
           isError: false,
         },
       ],
@@ -168,7 +168,7 @@ await context.addInitScript(() => {
               type: 'text',
               text:
                 '先确认 `.env` 里的网关地址和密钥，再检查模型 ID 与上下文窗口。\n\n' +
-                '1. 部署脚本使用 release 构建\n2. 知识库嵌入模型保持一致\n3. 回收站保留 30 天',
+                '1. 部署脚本使用 release 构建\n2. 历史索引嵌入模型保持一致\n3. 回收站保留 30 天',
             },
           ],
           createdAt: now - 86_400_000 * 3,
@@ -193,31 +193,22 @@ await context.addInitScript(() => {
     },
     servers: [
       {
-        id: 'mineru-gradio',
-        name: 'MinerU Gradio',
+        id: 'demo-http',
+        name: 'Demo HTTP',
         enabled: true,
-        transport: { type: 'http', url: 'http://127.0.0.1:9/gradio_api/mcp/', headers: { Authorization: 'Bearer demo' } },
+        transport: { type: 'http', url: 'http://127.0.0.1:9/mcp/', headers: { Authorization: 'Bearer demo' } },
       },
       {
-        id: 'mineru-upload',
-        name: 'MinerU Upload',
+        id: 'demo-stdio',
+        name: 'Demo STDIO',
         enabled: true,
         transport: {
           type: 'stdio',
           command: 'uvx',
-          args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', 'http://127.0.0.1:9/', 'C:\\uploads'],
-          env: { API_KEY: 'demo-env-secret', HF_ENDPOINT: 'https://hf-mirror.test' },
+          args: ['--from', 'demo-mcp', 'demo-mcp', 'serve', 'C:\\uploads'],
+          env: { API_KEY: 'demo-env-secret', DEMO_ENDPOINT: 'https://demo.test' },
         },
       },
-    ],
-    bases: [
-      { id: 1, name: '产品文档', embeddingModel: 'bge-m3', createdAt: now },
-      { id: 2, name: '旧项目存档', embeddingModel: 'text-embedding-3-small', createdAt: now - 5000 },
-    ],
-    chunks: [
-      { baseId: 1, filename: '设计规范.md', chunkIndex: 0, text: '侧边栏宽度 268px', embedding: [1, 0] },
-      { baseId: 1, filename: '设计规范.md', chunkIndex: 1, text: '正文最大宽度 800px', embedding: [0, 1] },
-      { baseId: 1, filename: 'API 文档.md', chunkIndex: 0, text: 'MCP 工具命名空间', embedding: [1, 1] },
     ],
     memories: [
       {
@@ -296,7 +287,6 @@ await context.addInitScript(() => {
       utilityModelId: 'm2',
       systemPrompt: '',
       embedding: { baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'demo', model: 'bge-m3' },
-      mineruBaseUrl: 'http://127.0.0.1:9/',
       providerTools: [],
       enableMemory: true,
     }),
@@ -583,7 +573,7 @@ const stdioEnvText = await stdioEnvEditor.inputValue()
 if (!stdioPreview || stdioPreview.includes('demo-env-secret') || !stdioPreview.includes('"API_KEY": "***"')) {
   errors.push(`MCP stdio env preview not masked: ${JSON.stringify(stdioPreview)}`)
 }
-if (!stdioEnvText.includes('API_KEY=demo-env-secret') || !stdioEnvText.includes('HF_ENDPOINT=')) {
+if (!stdioEnvText.includes('API_KEY=demo-env-secret') || !stdioEnvText.includes('DEMO_ENDPOINT=')) {
   errors.push(`MCP stdio env editor missing values: ${JSON.stringify(stdioEnvText)}`)
 }
 await shot('03c-mcp-stdio-env-dark')
@@ -596,13 +586,10 @@ const addEnvTextarea = page.locator('.mcp-form textarea')
 if ((await addEnvTextarea.count()) !== 1) {
   errors.push('MCP add form missing STDIO env textarea')
 } else {
-  await addEnvTextarea.fill('API_KEY=add-key\nHF_ENDPOINT=https://hf.test')
+  await addEnvTextarea.fill('API_KEY=add-key\nDEMO_ENDPOINT=https://demo.test')
   await shot('03d-mcp-add-stdio-env-dark')
 }
 await nav.nth(4).click()
-await page.waitForTimeout(300)
-await shot('04-kb-dark')
-await nav.nth(5).click()
 await page.waitForTimeout(300)
 await shot('05-memory-dark')
 

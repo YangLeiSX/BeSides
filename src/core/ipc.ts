@@ -269,20 +269,6 @@ export interface LedgerProposeOutcome {
   existing_memory_id?: string
 }
 
-export interface KnowledgeBase {
-  id: number
-  name: string
-  embeddingModel: string
-  createdAt: number
-  fileCount?: number
-  chunkCount?: number
-}
-
-export interface KbFile {
-  filename: string
-  chunks: number
-}
-
 /** Extract readable text from an MCP `tools/call` result for the transcript. */
 export function resultText(value: unknown): string {
   if (value && typeof value === 'object') {
@@ -303,14 +289,6 @@ interface LocalDb {
   conversationJson: Record<string, string>
   lastActiveId?: string | null
   servers: McpServerConfig[]
-  bases: KnowledgeBase[]
-  chunks: Array<{
-    baseId: number
-    filename: string
-    chunkIndex: number
-    text: string
-    embedding: number[]
-  }>
   memories: Array<Record<string, unknown>>
 }
 
@@ -320,8 +298,6 @@ const EMPTY_DB: LocalDb = {
   conversationJson: {},
   lastActiveId: null,
   servers: [],
-  bases: [],
-  chunks: [],
   memories: [],
 }
 
@@ -345,7 +321,7 @@ function writeDb(db: LocalDb) {
  * The contract is deliberately minimal: the conversation lifecycle (the
  * `npm run perf:stream` probe needs save/rename/list) plus read-only listings
  * for `npm run ui:check` and the seeded demo transcript. Everything that would
- * have to mimic backend semantics — memory versioning and source priority, KB
+ * have to mimic backend semantics — memory versioning and source priority,
  * embedding rules, MCP sessions — throws instead of simulating, so a preview
  * can never silently pass while the real behaviour differs. Verify writes in
  * `npm run tauri dev`.
@@ -551,69 +527,10 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       return { tools: [], errors: {} } as T
     case 'mcp_call_tool':
       throw new Error('浏览器模式下无法调用 MCP；请用 npm run tauri dev 测试')
-    case 'kb_list_bases':
-      return db.bases.map((b) => {
-        const chunks = db.chunks.filter((c) => c.baseId === b.id)
-        return {
-          ...b,
-          fileCount: new Set(chunks.map((c) => c.filename)).size,
-          chunkCount: chunks.length,
-        }
-      }) as T
-    case 'kb_create_base':
-    case 'kb_delete_base':
-    case 'kb_update_embedding_model':
-    case 'kb_base_chunk_texts':
-    case 'kb_reembed_base':
-    case 'kb_add_document':
-    case 'kb_search':
-      throw new Error('预览模式不支持知识库写入与检索；请用 npm run tauri dev 验证真实行为')
-    case 'kb_search_text': {
-      const terms = String(args.query ?? '')
-        .trim()
-        .toLowerCase()
-        .split(/\s+/)
-        .filter(Boolean)
-      if (!terms.length) return [] as T
-      const hits = db.chunks
-        .filter((c) => c.baseId === Number(args.baseId))
-        .map((c) => ({ ...c, lower: c.text.toLowerCase() }))
-        .filter((c) => terms.every((t) => c.lower.includes(t)))
-        .map((c) => ({
-          text: c.text,
-          filename: c.filename,
-          chunkIndex: c.chunkIndex,
-          score: terms.reduce(
-            (sum, term) => sum + c.lower.split(term).length - 1,
-            0,
-          ) as number,
-        }))
-        .sort((a, b) => b.score - a.score || a.chunkIndex - b.chunkIndex)
-        .slice(0, Number(args.topK ?? 5))
-      return hits as T
-    }
-    case 'kb_list_files': {
-      const counts = new Map<string, number>()
-      for (const c of db.chunks) {
-        if (c.baseId !== Number(args.baseId)) continue
-        counts.set(c.filename, (counts.get(c.filename) ?? 0) + 1)
-      }
-      return [...counts.entries()].map(([filename, chunks]) => ({ filename, chunks })) as T
-    }
-    case 'upload_dir':
-      return '/tmp/besides-uploads' as T
     case 'write_debug_log':
       console.log(`[besides ${String(args.name)}]`, args.text)
       localStorage.setItem(`besides.${String(args.name)}`, String(args.text))
       return `localStorage:besides.${String(args.name)}` as T
-    case 'write_upload_file_base64':
-      throw new Error('浏览器模式下无法写入本地文件；请用 npm run tauri dev 测试')
-    case 'copy_upload_file':
-      throw new Error('浏览器模式下无法复制本地文件；请用 npm run tauri dev 测试')
-    case 'read_text_file':
-      throw new Error('浏览器模式下无法读取本地文件；请用 npm run tauri dev 测试')
-    case 'mineru_convert':
-      throw new Error('浏览器模式下无法调用 MinerU；请用 npm run tauri dev 测试')
     case 'memory_ledger_list':
       return [] as T
     case 'memory_ledger_recall':
@@ -723,53 +640,7 @@ export const api = {
   listTools: () => call<McpToolsResult>('mcp_list_tools'),
   callTool: (serverId: string, name: string, args: Record<string, unknown>) =>
     call<unknown>('mcp_call_tool', { serverId, name, args }),
-  listBases: () => call<KnowledgeBase[]>('kb_list_bases'),
-  listFiles: (baseId: number) => call<KbFile[]>('kb_list_files', { baseId }),
-  createBase: (name: string, embeddingModel: string) =>
-    call<number>('kb_create_base', { name, embeddingModel }),
-  deleteBase: (baseId: number) => call<void>('kb_delete_base', { baseId }),
-  listBaseChunkTexts: (baseId: number) =>
-    call<string[]>('kb_base_chunk_texts', { baseId }),
-  reembedBase: (baseId: number, fromModel: string, toModel: string, embeddings: number[][]) =>
-    call<number>('kb_reembed_base', { baseId, fromModel, toModel, embeddings }),
-  addDocument: (
-    baseId: number,
-    filename: string,
-    texts: string[],
-    embeddings: number[][],
-    embeddingModel: string,
-  ) =>
-    call<number>('kb_add_document', { baseId, filename, texts, embeddings, embeddingModel }),
-  searchBase: (
-    baseId: number,
-    embedding: number[],
-    topK: number,
-    embeddingModel: string,
-  ) =>
-    call<Array<{ text: string; filename: string; chunkIndex: number; score: number }>>('kb_search', {
-      baseId,
-      embedding,
-      topK,
-      embeddingModel,
-    }),
-  searchBaseText: (baseId: number, query: string, topK: number) =>
-    call<Array<{ text: string; filename: string; chunkIndex: number; score: number }>>(
-      'kb_search_text',
-      { baseId, query, topK },
-    ),
-  uploadDir: () => call<string>('upload_dir'),
   writeDebugLog: (name: string, text: string) => call<string>('write_debug_log', { name, text }),
-  writeUploadFileBase64: (name: string, data: string) =>
-    call<string>('write_upload_file_base64', { name, data }),
-  copyUploadFile: (path: string) => call<string>('copy_upload_file', { path }),
-  readTextFile: (path: string) => call<string>('read_text_file', { path }),
-  mineruConvert: (
-    filePath: string,
-    baseUrl: string,
-    tier: number,
-    pageRange: string,
-    forceOcr: boolean,
-  ) => call<string>('mineru_convert', { filePath, baseUrl, tier, pageRange, forceOcr }),
   memoryLedgerList: (query: Record<string, unknown> = {}) =>
     call<LedgerMemorySummary[]>('memory_ledger_list', { query }),
   /** Page through the ledger until every matching memory is collected. */

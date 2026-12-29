@@ -34,7 +34,7 @@ describe('embedding health status', () => {
     const status = describeEmbeddingHealth(getEmbeddingHealth(), true)
     expect(status.tone).toBe('danger')
     expect(status.text).toContain('401')
-    expect(status.impact).toContain('文本检索')
+    expect(status.impact).toContain('关键词')
   })
 
   it('keeps a checking state and notifies subscribers', () => {

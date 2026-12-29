@@ -44,7 +44,6 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   utilityModelId: '',
   systemPrompt: '',
   embedding: { baseUrl: 'https://emb.test/v1', apiKey: 'emb-plain', model: 'bge-m3' },
-  mineruBaseUrl: '',
   providerTools: [],
   enableMemory: true,
   enableMemoryTools: true,

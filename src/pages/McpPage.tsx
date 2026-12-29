@@ -21,20 +21,15 @@ export function McpPage({
   servers,
   settings,
   refreshAll,
-  setNotice,
 }: {
   tools: McpToolInfo[]
   toolErrors: Record<string, string>
   servers: McpServerConfig[]
   settings: Settings
   refreshAll: () => Promise<void>
-  setNotice: (text: string) => void
 }) {
   const historyTools = settings.enableHistoryTool ? HISTORY_TOOL_SCHEMAS : []
   const toolCount = tools.length + LOCAL_TOOLS.length + historyTools.length
-  const legacyMineruServers = servers.filter(
-    (s) => s.id === 'mineru-gradio' || s.id === 'mineru-upload',
-  )
   return (
           <div className="page-wrap">
             <div className="page">
@@ -81,29 +76,6 @@ export function McpPage({
                     </div>
                   </div>
                 ))}
-                {legacyMineruServers.length > 0 && (
-                  <div className="alert-row info">
-                    <Icon name="spark" size={14} />
-                    <div>
-                      <strong>MinerU MCP 已不再需要</strong>
-                      <span>
-                        知识库解析已改用原生 Gradio API，这两个服务和相关工具可以删除。
-                      </span>
-                    </div>
-                    <button
-                      className="btn small"
-                      onClick={async () => {
-                        for (const s of legacyMineruServers) {
-                          await api.removeServer(s.id).catch(() => undefined)
-                        }
-                        await refreshAll()
-                        setNotice('已删除 MinerU MCP 服务')
-                      }}
-                    >
-                      删除
-                    </button>
-                  </div>
-                )}
                 <div className="field-hint">
                   高亮的是内置工具：时间、计算、系统信息，以及历史对话检索；其余工具由 MCP 服务提供。
                 </div>

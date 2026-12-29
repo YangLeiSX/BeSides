@@ -10,7 +10,7 @@
 import type { Dispatch, SetStateAction } from 'react'
 import { chunkText, embedTexts } from '../core/kb'
 import { runHistoryTool } from '../core/history-tools'
-import { api, resultText } from '../core/ipc'
+import { api } from '../core/ipc'
 import { inferModelMeta } from '../core/model-meta'
 import type { Settings } from '../core/settings'
 import { textOf, type Message } from '../core/types'
@@ -55,7 +55,6 @@ export async function bootstrapEnvSettings(
         apiKey: env.EMBED_API_KEY?.trim() || s.embedding.apiKey,
         model: env.EMBED_MODEL_ID?.trim() || s.embedding.model,
       },
-      mineruBaseUrl: env.MINERU_BASE_URL?.trim() || s.mineruBaseUrl,
     }))
   } catch (e) {
     setError(`自测读取 .env 失败：${String(e)}`)
@@ -94,64 +93,6 @@ export async function logSendResult(deps: {
     const current = latest.find((c) => c.id === activeId)
     await api.writeDebugLog('selftest-title.log', `title=${current?.title ?? 'missing'}`)
   }, 8000)
-}
-
-/** KB probe: real embeddings -> SQLite add -> native MinerU -> cosine search -> cleanup. */
-export async function runKbProbe(
-  embedding: Settings['embedding'],
-  mineruBaseUrl: string,
-): Promise<void> {
-  const lines: string[] = []
-  let baseId = 0
-  try {
-    for (const old of await api.listBases()) {
-      if (old.name === 'selftest-kb') await api.deleteBase(old.id).catch(() => undefined)
-    }
-    baseId = await api.createBase('selftest-kb', embedding.model)
-    lines.push(`createBase=${baseId}`)
-    const texts = [
-      'BeSides 使用 Tauri v2 和 React 构建桌面应用。',
-      '知识库使用 bge-m3 远程嵌入模型。',
-      'MinerU 负责解析 PDF 与扫描件。',
-    ]
-    const vectors = await embedTexts(texts, embedding)
-    lines.push(`vectors=${vectors.length}x${vectors[0]?.length ?? 0}`)
-    const count = await api.addDocument(baseId, 'selftest.txt', texts, vectors, embedding.model)
-    lines.push(`addDocument=${count}`)
-    const listedFiles = await api.listFiles(baseId)
-    lines.push(`files=${JSON.stringify(listedFiles)}`)
-    const base = (await api.listBases()).find((b) => b.id === baseId)
-    lines.push(`stats=${base?.fileCount ?? '?'}f/${base?.chunkCount ?? '?'}c`)
-
-    const pdf =
-      'JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAzMDAgMjAwXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA1MyA+PgpzdHJlYW0KQlQgL0YxIDE4IFRmIDMwIDEyMCBUZCAoSGVsbG8gQmVTaWRlcyBQREYgdGVzdCkgVGogRVQKZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZvbnQgL0hlbHZldGljYSA+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAwMDAwIG4gCjAwMDAwMDAzNDQgMDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+CnN0YXJ0eHJlZgo0MTQKJSVFT0YK'
-    const pdfPath = await api.writeUploadFileBase64('selftest.pdf', pdf)
-    const mineruText = await api.mineruConvert(pdfPath, mineruBaseUrl, 2, '', true)
-    lines.push(`mineru=${JSON.stringify(mineruText.slice(0, 60))}`)
-    const query = (await embedTexts(['嵌入模型是什么'], embedding))[0] ?? []
-    const hits = await api.searchBase(baseId, query, 2, embedding.model)
-    lines.push(
-      `hits=${JSON.stringify(
-        hits.map((h) => ({
-          file: h.filename,
-          score: Number(h.score.toFixed(3)),
-          text: h.text.slice(0, 18),
-        })),
-      )}`,
-    )
-  } catch (e) {
-    lines.push(`exception=${String(e)}`)
-  } finally {
-    if (baseId) {
-      try {
-        await api.deleteBase(baseId)
-        lines.push('cleaned up')
-      } catch (e) {
-        lines.push(`cleanup failed=${String(e)}`)
-      }
-    }
-  }
-  await api.writeDebugLog('selftest-kb.log', lines.join('\n'))
 }
 
 /** History probe: keyword + semantic search, archive, trash, restore, purge, memory ops. */
@@ -259,46 +200,4 @@ export async function runHistoryProbe(embedding: Settings['embedding']): Promise
     lines.push(`exception=${String(e)}`)
   }
   await api.writeDebugLog('selftest-history.log', lines.join('\n'))
-}
-
-/** MCP probe: register both MinerU servers, list tools, upload one file. */
-export async function runMcpProbe(mineruBaseUrl: string): Promise<void> {
-  const lines: string[] = []
-  const base = mineruBaseUrl.replace(/\/+$/, '')
-  try {
-    await api.saveServer({
-      id: 'selftest-gradio',
-      name: 'selftest gradio',
-      enabled: true,
-      transport: { type: 'http', url: `${base}/gradio_api/mcp/`, headers: {} },
-    })
-    const dir = await api.uploadDir()
-    await api.saveServer({
-      id: 'selftest-upload',
-      name: 'selftest upload',
-      enabled: true,
-      transport: {
-        type: 'stdio',
-        command: 'uvx',
-        args: ['--from', 'gradio[mcp]', 'gradio', 'upload-mcp', `${base}/`, dir],
-        env: {},
-      },
-    })
-    const listed = (await api.listTools()).tools
-    lines.push(`tools=${JSON.stringify(listed.map((t) => t.name))}`)
-    const uploadTool = listed.find((t) => t.remoteName === 'upload_file_to_gradio')
-    if (uploadTool) {
-      const path = await api.writeUploadFileBase64('selftest.txt', btoa('hello mineru'))
-      const uploaded = await api.callTool(uploadTool.serverId, uploadTool.remoteName, { file: path })
-      lines.push(`upload=${resultText(uploaded).slice(0, 120)}`)
-    } else {
-      lines.push('upload tool missing')
-    }
-  } catch (e) {
-    lines.push(`exception=${String(e)}`)
-  } finally {
-    await api.removeServer('selftest-upload').catch(() => undefined)
-    await api.removeServer('selftest-gradio').catch(() => undefined)
-  }
-  await api.writeDebugLog('selftest-mcp.log', lines.join('\n'))
 }

@@ -171,6 +171,7 @@
 - UI：记忆页新增回顾与叙述（datetime-local 选时间点 → 结构化变化卡片 + 可选生成叙述）、事件层列表、每条记忆的“详情与时间线”（版本、相关事件、原文出处、关系、账本事件）；设置页新增“自动确认新抽取的观点”开关。事件层列表随 `refreshAll` 的 revision 信号刷新，详情每次展开重新拉取，避免后台只新增事件/确认候选时显示旧数据。
 - 模型输入预算：`formatRecallTimeline` 与 `memory_timeline` 的模型面输出按仓库既有工具预算硬截断（总量 6000 字符、单条原文 240 字符、当前观点 120 字符），避免长对话原文挤爆上下文。
 - 验收：`memory-ledger/tests/event_layer_tests.rs` 覆盖事件证据必填与 7 天去重、NEW 自动生效与 CONTRADICT 不自动生效、as_of 版本重建与变化列表（含事件/原文/原因）、supersedes 边与事件继承、关系扩展召回、会话清理级联；`tests/extra-memory-actions.test.ts` 覆盖新两阶段管道、事件 id 透传、自动确认开关与无效证据丢弃；`tests/memory-narrative.test.ts` 覆盖结构化时间线与叙述提示词；`ui:check` 重新生成记忆页与设置页截图。
+
 ## D23 — 记忆内收进 ledger、自动消解与语义混合召回？
 
 - 问：透明审计页面和显式记忆工具只是当前 debug 版用于观察效果；终态想要所有记忆逻辑内收到可独立复用的 `memory-ledger` 模块，自动处理矛盾，并且同时具备语义、事件与回看能力。如何落地且不把账本做成重依赖？
@@ -179,3 +180,11 @@
 - 语义：账本自持 `embeddings` 表（owner_kind/owner_id/model/content_hash/dim/vector），向量由宿主 embedding 调用生成后经 `put_embedding` 写入；`pending_embeddings` 找出缺失/过期/换模型的记忆与事件，支持后台回填与模型切换重建；内容哈希变化或模型不匹配的向量不会被使用。`recall_with_semantic` 融合词法（拉丁词+CJK 三元组+FTS 精确短语）、语义余弦、事件图一跳扩展与时间/信任先验；语义阈值默认 0.42，模型不可用时自动退回纯词法召回。宿主召回 embedding 超时 2.5 秒即降级，不阻塞发送。
 - 退场：不再向聊天模型暴露任何记忆工具（删除 `memory-tools.ts`、MCP 页和设置页对应入口）；记忆页面在开发模式保留为调试驾驶舱，生产构建从导航隐藏；调度仍由宿主在每轮后空闲约 20 秒触发，但“是否值得整理/抽取什么/是否取代”全部由账本决定。
 - 验收：`src-tauri/crates/memory-ledger/tests/engine_and_semantic_tests.rs` 覆盖引擎完整阶段、琐碎回复跳过、线索摘要独立运行、自动消解旧说法可召回并带标签/时间、推论不覆盖用户确认记忆、复活旧说法、语义无词法命中、换模型/内容变更失效、旧说法语义召回；Rust workspace 测试、`npm test`、`npm run lint`、`npm run build`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+
+## D24 — 独立知识库功能是否保留？
+
+- 问：知识库（多库、绑定对话、MinerU 文档解析、知识库检索）实测后用户从未使用，是继续维护还是退役？
+- 决定：**退役独立知识库功能**。删除前端 `KbPage`、`BaseRow`、`query_knowledge_base` 工具、所有 `kb_*` / 上传 / `mineru_convert` IPC 与 Rust 命令、`src-tauri/src/mineru.rs`、MinerU 设置与 MCP 清理提示，以及 `tauri-plugin-dialog` / `base64` 依赖和 `dialog:default` 权限。保留共享嵌入基础设施（`src/core/kb.ts` 的 `chunkText`、`embedTexts`、健康检查/探测）继续服务历史语义索引与记忆语义召回；历史搜索、长期记忆、MCP 与设置页嵌入配置不变。
+- 数据策略：**旧 SQLite 数据保持原样**。`store.rs` 迁移脚本中的 `kb_bases` / `kb_chunks` DDL 与索引保留，不执行 DROP 或迁移，已有知识库行继续留在 `besides.sqlite` 中休眠；旧的 `mineruBaseUrl` 等 localStorage 字段不再读取，会在下一次设置迁移/保存后自然消失（不影响旧库数据，也不影响首次启动）。这样升级不会破坏旧库，且未来若需要仍可读取历史数据。
+- 理由：该功能占用大量界面、IPC、Rust 存储与依赖维护成本，却不在真实使用路径上；其嵌入队列与向量检索经验已被历史语义搜索和记忆账本复用，退役功能本身不会削弱这两条能力。
+- 后果：设置页不再有 MinerU 地址，MCP 页不再出现 MinerU 遗留清理提示，聊天头部不再有知识库绑定下拉框，工具列表不再暴露 `query_knowledge_base`；`test` / 仓库不再覆盖知识库搜索。旧 `kb_*` 表不再有写入路径。

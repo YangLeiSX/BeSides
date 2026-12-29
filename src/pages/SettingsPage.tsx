@@ -175,7 +175,7 @@ export function SettingsPage({
             <div className="page">
               <div className="page-head">
                 <h2>设置</h2>
-                <p>模型、后台任务与知识库的默认配置</p>
+                <p>模型、后台任务与嵌入服务的默认配置</p>
               </div>
 
               <Section
@@ -608,7 +608,7 @@ export function SettingsPage({
 
               <Section
                 title="嵌入"
-                desc="OpenAI 兼容 /embeddings；知识库导入与历史语义索引依赖它"
+                desc="OpenAI 兼容 /embeddings；历史语义索引与记忆语义召回依赖它"
                 actions={
                   <button
                     className="btn"
@@ -636,7 +636,7 @@ export function SettingsPage({
                       }}
                     />
                   </Field>
-                  <Field label="模型" hint="新建知识库默认使用此模型；已创建的知识库可在知识库页重新计算向量后切换。可手填或从下拉里选。">
+                  <Field label="模型" hint="历史语义索引与记忆语义召回都使用此模型；更换后会在后台按新模型重建索引。可手填或从下拉里选。">
                     <input
                       value={settings.embedding.model}
                       list="embedding-models"
@@ -725,16 +725,6 @@ export function SettingsPage({
                           .filter(Boolean),
                       })
                     }
-                  />
-                </Field>
-              </Section>
-
-              <Section title="MinerU" desc="知识库 PDF 解析服务地址（可选）">
-                <Field label="服务地址" hint="自托管的 MinerU / Gradio 服务，例如 http://127.0.0.1:7860/；留空则不启用 PDF 解析。">
-                  <input
-                    value={settings.mineruBaseUrl}
-                    placeholder="http://127.0.0.1:7860/"
-                    onChange={(e) => setSettings({ ...settings, mineruBaseUrl: e.target.value })}
                   />
                 </Field>
               </Section>

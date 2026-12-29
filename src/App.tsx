@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { chunkText, embedTexts, probeEmbedding } from './core/kb'
+import { embedTexts, probeEmbedding } from './core/kb'
 import {
   describeEmbeddingHealth,
   embeddingFingerprint,
@@ -17,7 +17,6 @@ import {
   api,
   resultText,
   type Conversation,
-  type KnowledgeBase,
   type LedgerMemorySummary,
   type McpServerConfig,
   type McpToolInfo,
@@ -119,7 +118,6 @@ const NAV_MAIN: Array<{ id: Page; label: string; icon: IconName }> = [
 const NAV_CONFIG_BASE: Array<{ id: Page; label: string; icon: IconName }> = [
   { id: 'settings', label: '设置', icon: 'settings' },
   { id: 'mcp', label: 'MCP 服务', icon: 'plug' },
-  { id: 'kb', label: '知识库', icon: 'library' },
   { id: 'memory', label: '长期记忆（调试）', icon: 'brain' },
 ]
 // Memory is internal to the ledger now; the transparent cockpit is a
@@ -180,7 +178,6 @@ import { HistoryPage } from './pages/HistoryPage'
 import { ChatPage } from './pages/ChatPage'
 import type { HistoryTab, Page } from './core/nav'
 import { McpPage } from './pages/McpPage'
-import { KbPage } from './pages/KbPage'
 import { MemoryPage } from './pages/MemoryPage'
 import { IN_TAURI } from './core/env'
 import { checkForUpdate, type UpdateCheck } from './core/update'
@@ -205,15 +202,6 @@ function outboxToMessage(item: OutboxItem): Message {
     })
   }
   return { id: item.id, role: 'user', parts, createdAt: item.createdAt }
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = ''
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
-  }
-  return btoa(binary)
 }
 
 /** Resolve after the browser painted the previous state update. */
@@ -278,26 +266,7 @@ export default function App() {
   /** Memory comprehension rules rendered by the ledger alongside the recall view. */
   const [memoryRules, setMemoryRules] = useState('')
   const [recalledIds, setRecalledIds] = useState<string[]>([])
-  const [bases, setBases] = useState<KnowledgeBase[]>([])
-  const [activeBase, setActiveBase] = useState(0)
-  const [selectedBase, setSelectedBase] = useState(0)
   const [servers, setServers] = useState<McpServerConfig[]>([])
-  const [kbSearch, setKbSearch] = useState('')
-  const [pendingFile, setPendingFile] = useState<File | null>(null)
-  const [pendingPath, setPendingPath] = useState('')
-  const [newBaseName, setNewBaseName] = useState('')
-  const [newBaseModel, setNewBaseModel] = useState('')
-  const [importing, setImporting] = useState(false)
-  const [importStage, setImportStage] = useState('')
-  const [importName, setImportName] = useState('')
-  const [importStarted, setImportStarted] = useState(0)
-  const [importElapsed, setImportElapsed] = useState(0)
-  const importCancelled = useRef(false)
-  const [reembeddingBase, setReembeddingBase] = useState<number | null>(null)
-  const [reembedStage, setReembedStage] = useState('')
-  const reembedCancelled = useRef(false)
-  const reembedCommitStarted = useRef(false)
-  const [reembedCancellable, setReembedCancellable] = useState(false)
   const [starterState, setStarterState] = useState<StarterState>(() => loadStarters())
   const starterStateRef = useRef(starterState)
   const starterFailureRef = useRef<{ fingerprint: string; at: number } | null>(null)
@@ -309,10 +278,6 @@ export default function App() {
   const manualTitlesRef = useRef<Set<string>>(new Set())
   /** Per-conversation write queue: rename + reload must land in request order. */
   const titleWritesRef = useRef<Map<string, Promise<void>>>(new Map())
-  const [kbHits, setKbHits] = useState<
-    Array<{ text: string; filename: string; score: number; source: 'semantic' | 'text' }>
-  >([])
-  const [kbSearchMode, setKbSearchMode] = useState('')
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState('')
   const [metaStatus, setMetaStatus] = useState<
@@ -327,8 +292,6 @@ export default function App() {
   const bootstrapped = useRef(false)
   const autoSent = useRef(false)
   const autoLogged = useRef(false)
-  const kbRan = useRef(false)
-  const mcpRan = useRef(false)
   const historyRan = useRef(false)
   /** Ignores results from conversation loads that were superseded by another click. */
   const loadTokenRef = useRef(0)
@@ -355,8 +318,6 @@ export default function App() {
   )
   /** Serializes writes that can change the last-active pointer. */
   const sessionWriteRef = useRef<Promise<void>>(Promise.resolve())
-  /** A just-created KB id that must survive the stale `bases` state. */
-  const pendingBaseRef = useRef<number | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
   /** Previous transcript snapshot used to tell content growth from late annotations. */
   const scrollSnapshotRef = useRef<Message[]>([])
@@ -443,7 +404,7 @@ export default function App() {
     ? embeddingStatus.tone === 'danger' || embeddingStatus.tone === 'warn'
       ? `嵌入服务异常：${embeddingStatus.text}；仅关键词搜索可用。`
       : ''
-    : '未配置嵌入服务：知识库检索与历史语义搜索不可用，仅关键词搜索可用。'
+    : '未配置嵌入服务：历史语义搜索与记忆语义索引不可用，仅关键词搜索可用。'
 
   // One-time-per-key migration: plaintext keys in settings move into the OS
   // credential store (Windows Credential Manager / macOS Keychain) and become
@@ -457,7 +418,7 @@ export default function App() {
   const starterReady = Boolean(
     keysReady && settings.enableStarterSuggestions && starterProvider && starterModel,
   )
-  const starterBlocked = runningIds.size > 0 || compactingIds.size > 0 || importing
+  const starterBlocked = runningIds.size > 0 || compactingIds.size > 0
   useEffect(() => {
     const plain =
       settings.providers.some((p) => p.apiKey && p.apiKey !== KEYCHAIN_SENTINEL) ||
@@ -484,8 +445,8 @@ export default function App() {
     })()
   }, [settings])
 
-  // Warm the status once after keys hydrate so the KB/history warnings are not
-  // blank on a fresh launch even when no background indexing work exists.
+  // Warm the status once after keys hydrate so the history/memory warnings are
+  // not blank on a fresh launch even when no background indexing work exists.
   useEffect(() => {
     if (!keysReady || !embeddingConfigured || bootEmbeddingProbe.current) return
     bootEmbeddingProbe.current = true
@@ -738,7 +699,7 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     // Local reads publish their own slices as soon as each finishes. MCP tool
     // discovery is kept off the awaited path: a slow STDIO/HTTP handshake must
-    // never hide the conversation history, KB or memory pages on startup.
+    // never hide the conversation history or memory pages on startup.
     const toolsRequest = ++toolsRefreshSeq.current
     void api
       .listTools()
@@ -759,8 +720,8 @@ export default function App() {
       setArchivedConversations(archivedRows)
       setTrashedConversations(trashedRows)
     })
-    // A broken/unavailable memory ledger must not blank conversations, tools
-    // or KB state on boot; the memory page stays empty until fixed.
+    // A broken/unavailable memory ledger must not blank conversations or tool
+    // state on boot; the memory page stays empty until fixed.
     const memoryJob = api
       .memoryLedgerListAll({})
       .catch((e) => {
@@ -771,14 +732,8 @@ export default function App() {
         setMemories(memRows)
         setMemoryRefreshRevision((value) => value + 1)
       })
-    const basesJob = api.listBases().then(setBases)
     const serversJob = api.listServers().then(setServers)
-    const results = await Promise.allSettled([
-      conversationsJob,
-      memoryJob,
-      basesJob,
-      serversJob,
-    ])
+    const results = await Promise.allSettled([conversationsJob, memoryJob, serversJob])
     const failed = results.find(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
     )
@@ -914,24 +869,6 @@ export default function App() {
       window.clearTimeout(timer)
     }
   }, [historyQuery, historyTab, page, settings.embedding])
-
-  useEffect(() => {
-    if (pendingBaseRef.current !== null) {
-      // Keep a freshly created base selected until refreshAll publishes it.
-      if (bases.some((b) => b.id === pendingBaseRef.current)) pendingBaseRef.current = null
-      return
-    }
-    if (bases.some((b) => b.id === selectedBase)) return
-    setSelectedBase(bases[0]?.id ?? 0)
-  }, [bases, selectedBase])
-
-  useEffect(() => {
-    if (!importing) return
-    const timer = window.setInterval(() => {
-      setImportElapsed(Math.floor((Date.now() - importStarted) / 1000))
-    }, 500)
-    return () => window.clearInterval(timer)
-  }, [importing, importStarted])
 
   const markRunning = (id: string, running: boolean) => {
     setRunningIds((prev) => {
@@ -1250,26 +1187,8 @@ export default function App() {
         providerTool: { type },
       })
     }
-    if (activeBase) {
-      schemas.push({
-        name: 'query_knowledge_base',
-        description: '检索知识库中的相关片段',
-        parameters: {
-          type: 'object',
-          properties: { query: { type: 'string' } },
-          required: ['query'],
-        },
-      })
-    }
     return schemas
-  }, [
-    activeBase,
-    settings.enableHistoryTool,
-    settings.enableMemory,
-    settings.enableMemoryTools,
-    settings.providerTools,
-    tools,
-  ])
+  }, [settings.enableHistoryTool, settings.providerTools, tools])
 
   /** Persist display-only heartspeech annotations for a finished reply. */
   const applyMessageAnnotations = async (
@@ -1769,15 +1688,6 @@ export default function App() {
                     call.args as Record<string, unknown>,
                     { embedding: hydrateEmbedding(settings.embedding), excludeConvId: targetId },
                   )
-                } else if (call.name === 'query_knowledge_base') {
-                  const query = String((call.args as { query?: string })?.query ?? '')
-                  const kb = bases.find((b) => b.id === activeBase)
-                  const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
-                  if (!embeddingModel) throw new Error('知识库没有可用的嵌入模型')
-                  const vector =
-                    (await embedTexts([query], { ...hydrateEmbedding(settings.embedding), model: embeddingModel }))[0] ?? []
-                  const hits = await api.searchBase(activeBase, vector, 5, embeddingModel)
-                  content = JSON.stringify(hits)
                 } else {
                   const tool = tools.find((t) => t.name === call.name)
                   if (!tool) {
@@ -2419,242 +2329,6 @@ export default function App() {
     }
   }
 
-  const pendingName =
-    pendingFile?.name ?? (pendingPath ? (pendingPath.split(/[\\/]/).pop() ?? '') : '')
-
-  const pickFile = async () => {
-    if (!IN_TAURI) {
-      document.getElementById('kb-file')?.click()
-      return
-    }
-    try {
-      const { open } = await import('@tauri-apps/plugin-dialog')
-      const picked = await open({
-        multiple: false,
-        directory: false,
-        filters: [
-          { name: '文档', extensions: ['pdf', 'md', 'txt', 'docx', 'png', 'jpg', 'jpeg'] },
-        ],
-      })
-      if (typeof picked === 'string') {
-        setPendingPath(picked)
-        setPendingFile(null)
-      }
-    } catch (e) {
-      setError(String(e))
-    }
-  }
-
-  const reembedBase = async (baseId: number, nextModelRaw: string) => {
-    const kb = bases.find((b) => b.id === baseId)
-    if (!kb) {
-      setError('知识库不存在')
-      return
-    }
-    const nextModel = nextModelRaw.trim()
-    if (!nextModel) {
-      setError('请填写嵌入模型，例如 bge-m3')
-      return
-    }
-    if (nextModel === kb.embeddingModel) {
-      setNotice(`嵌入模型已经是 ${nextModel}`)
-      return
-    }
-    if (reembeddingBase !== null) return
-    if (importing) {
-      setError('正在导入文档，请稍后再更换嵌入模型')
-      return
-    }
-    if (!embeddingConfigured) {
-      setError('未配置嵌入服务，无法重新计算向量')
-      return
-    }
-    reembedCancelled.current = false
-    reembedCommitStarted.current = false
-    setReembedCancellable(true)
-    setReembeddingBase(baseId)
-    setReembedStage('读取分块文本')
-    setError('')
-    setNotice('')
-    const guard = () => {
-      if (reembedCancelled.current) throw new Error('__cancelled__')
-    }
-    try {
-      const texts = await api.listBaseChunkTexts(baseId)
-      guard()
-      await keychainReady()
-      guard()
-      const cfg = { ...hydrateEmbedding(settings.embedding), model: nextModel }
-      const vectors: number[][] = []
-      const batchSize = 50
-      for (let start = 0; start < texts.length; start += batchSize) {
-        guard()
-        setReembedStage(
-          `重新生成向量 ${Math.min(start + batchSize, texts.length)} / ${texts.length}`,
-        )
-        const part = await embedTexts(texts.slice(start, start + batchSize), cfg)
-        guard()
-        vectors.push(...part)
-      }
-      guard()
-      reembedCommitStarted.current = true
-      setReembedCancellable(false)
-      setReembedStage('写入知识库（提交中，无法取消）')
-      const count = await api.reembedBase(baseId, kb.embeddingModel, nextModel, vectors)
-      await refreshAll()
-      setNotice(`已将「${kb.name}」的嵌入模型改为 ${nextModel}，重新计算 ${count} 个分块`)
-    } catch (e) {
-      if (String(e).includes('__cancelled__')) setNotice('已取消重建，原索引保持不变')
-      else setError(`重建索引失败，原索引保持不变：${String(e)}`)
-    } finally {
-      reembedCommitStarted.current = false
-      setReembedCancellable(false)
-      setReembeddingBase(null)
-      setReembedStage('')
-    }
-  }
-
-  const cancelReembed = () => {
-    if (reembedCommitStarted.current) return
-    reembedCancelled.current = true
-    setReembedStage('正在取消…')
-  }
-
-  const addDocument = async (mineru: boolean) => {
-    if (!selectedBase) {
-      setError('请先在“全部知识库”里选择或创建一个知识库')
-      return
-    }
-    if (reembeddingBase === selectedBase) {
-      setError('该知识库正在重建索引，请稍候')
-      return
-    }
-    if (mineru && !settings.mineruBaseUrl.trim()) {
-      setError('请先在设置中填写 MinerU 服务地址（PDF 解析需要）')
-      return
-    }
-    if (importing) return
-    if (!pendingFile && !pendingPath) {
-      setError('请先选择文件')
-      return
-    }
-    importCancelled.current = false
-    setImporting(true)
-    setImportName(pendingName)
-    setImportStage('准备文件')
-    setImportStarted(Date.now())
-    setImportElapsed(0)
-    setError('')
-    setNotice('')
-    const guard = () => {
-      if (importCancelled.current) throw new Error('__cancelled__')
-    }
-    try {
-      let sourcePath = pendingPath
-      if (!sourcePath && pendingFile) {
-        setImportStage('写入本地临时文件')
-        const bytes = new Uint8Array(await pendingFile.arrayBuffer())
-        guard()
-        sourcePath = await api.writeUploadFileBase64(pendingFile.name, bytesToBase64(bytes))
-        guard()
-      }
-      if (!sourcePath) throw new Error('无法读取所选文件')
-
-      let texts: string[]
-      if (mineru) {
-        setImportStage('MinerU 上传并解析中，大文件可能需要几分钟')
-        const text = await api.mineruConvert(sourcePath, settings.mineruBaseUrl, 2, '', false)
-        guard()
-        texts = chunkText(text)
-      } else {
-        setImportStage('读取文本')
-        const text = pendingPath ? await api.readTextFile(pendingPath) : await pendingFile!.text()
-        guard()
-        texts = chunkText(text)
-      }
-
-      guard()
-      setImportStage(`生成向量（${texts.length} 个分块）`)
-      const kb = bases.find((b) => b.id === selectedBase)
-      const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
-      if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
-      await keychainReady()
-      const embeddings = await embedTexts(texts, { ...hydrateEmbedding(settings.embedding), model: embeddingModel })
-      guard()
-      setImportStage('写入知识库')
-      const count = await api.addDocument(
-        selectedBase,
-        pendingName,
-        texts,
-        embeddings,
-        embeddingModel,
-      )
-      setPendingFile(null)
-      setPendingPath('')
-      setBases(await api.listBases())
-      setNotice(`已写入 ${pendingName}：${count} 个分块`)
-      setPage('kb')
-    } catch (e) {
-      if (String(e).includes('__cancelled__')) {
-        setNotice('已取消导入')
-      } else {
-        setError(String(e))
-      }
-    } finally {
-      setImporting(false)
-      setImportStage('')
-      setImportName('')
-    }
-  }
-
-  const cancelImport = () => {
-    importCancelled.current = true
-    setImportStage('正在取消…')
-  }
-
-  const runKbSearch = async () => {
-    if (!selectedBase || !kbSearch.trim()) return
-    try {
-      const kb = bases.find((b) => b.id === selectedBase)
-      const embeddingModel = (kb?.embeddingModel || settings.embedding.model).trim()
-      if (!embeddingModel) throw new Error('该知识库没有可用的嵌入模型')
-      await keychainReady()
-      let hits: Array<{ text: string; filename: string; score: number }>
-      let source: 'semantic' | 'text'
-      try {
-        if (!embeddingConfigured) throw new Error('未配置嵌入服务')
-        const vector =
-          (await embedTexts([kbSearch], {
-            ...hydrateEmbedding(settings.embedding),
-            model: embeddingModel,
-          }))[0] ?? []
-        hits = await api.searchBase(selectedBase, vector, 5, embeddingModel)
-        source = 'semantic'
-        setKbSearchMode('语义检索')
-      } catch (e) {
-        // Embedding is optional at query time: fall back to plain text instead
-        // of leaving the user with no results at all.
-        hits = await api.searchBaseText(selectedBase, kbSearch, 5)
-        source = 'text'
-        setKbSearchMode(`文本检索（嵌入不可用：${String(e).slice(0, 90)}）`)
-      }
-      setKbHits(hits.map((h) => ({ ...h, source })))
-    } catch (e) {
-      setError(String(e))
-    }
-  }
-
-  // Dev-only KB probe: real embeddings -> SQLite add -> cosine search -> cleanup.
-  useEffect(() => {
-    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
-    if (!keysReady) return
-    if (!settings.embedding.baseUrl || !settings.embedding.model || kbRan.current) return
-    kbRan.current = true
-    void import('./dev/selftest').then((m) =>
-      m.runKbProbe(hydrateEmbedding(settings.embedding), settings.mineruBaseUrl),
-    )
-  }, [settings.embedding, settings.mineruBaseUrl, keysReady])
-
   // Dev-only history probe: keyword + semantic search, archive, trash, restore, purge.
   useEffect(() => {
     if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
@@ -2663,14 +2337,6 @@ export default function App() {
     historyRan.current = true
     void import('./dev/selftest').then((m) => m.runHistoryProbe(hydrateEmbedding(settings.embedding)))
   }, [settings.embedding, keysReady])
-
-  // Dev-only MCP probe: register both MinerU servers, list tools, upload one file.
-  useEffect(() => {
-    if (import.meta.env.VITE_BESIDES_SELFTEST !== '1') return
-    if (!settings.mineruBaseUrl || mcpRan.current) return
-    mcpRan.current = true
-    void import('./dev/selftest').then((m) => m.runMcpProbe(settings.mineruBaseUrl))
-  }, [settings.mineruBaseUrl])
 
   const title = [...conversations, ...archivedConversations, ...trashedConversations].find(
     (c) => c.id === activeId,
@@ -3278,9 +2944,6 @@ export default function App() {
             messages={messages}
             settings={settings}
             setSettings={setSettings}
-            activeBase={activeBase}
-            setActiveBase={setActiveBase}
-            bases={bases}
             refreshAll={refreshAll}
             mapOpen={mapOpen}
             setMapOpen={setMapOpen}
@@ -3397,56 +3060,6 @@ export default function App() {
             servers={servers}
             settings={settings}
             refreshAll={refreshAll}
-            setNotice={setNotice}
-          />
-        )}
-
-        {page === 'kb' && (
-          <KbPage
-            bases={bases}
-            setBases={setBases}
-            activeBase={activeBase}
-            setActiveBase={setActiveBase}
-            selectedBase={selectedBase}
-            setSelectedBase={setSelectedBase}
-            newBaseName={newBaseName}
-            setNewBaseName={setNewBaseName}
-            newBaseModel={newBaseModel}
-            setNewBaseModel={setNewBaseModel}
-            kbSearch={kbSearch}
-            setKbSearch={setKbSearch}
-            kbHits={kbHits}
-            kbSearchMode={kbSearchMode}
-            embeddingIssue={embeddingIssue}
-            importing={importing}
-            importName={importName}
-            importStage={importStage}
-            importElapsed={importElapsed}
-            reembeddingBase={reembeddingBase}
-            reembedStage={reembedStage}
-            reembedCancellable={reembedCancellable}
-            reembedBase={reembedBase}
-            cancelReembed={cancelReembed}
-            pendingName={pendingName}
-            setPendingFile={setPendingFile}
-            pendingPath={pendingPath}
-            setPendingPath={setPendingPath}
-            pickFile={pickFile}
-            addDocument={addDocument}
-            cancelImport={cancelImport}
-            runKbSearch={runKbSearch}
-            onBaseCreated={(id) => {
-              pendingBaseRef.current = id
-            }}
-            onBindToChat={(id, name) => {
-              setActiveBase(id)
-              setPage('chat')
-              setNotice(`已将「${name}」绑定到当前对话`)
-            }}
-            refreshAll={refreshAll}
-            setError={setError}
-            setNotice={setNotice}
-            settings={settings}
           />
         )}
 

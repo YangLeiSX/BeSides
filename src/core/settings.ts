@@ -24,7 +24,6 @@ export interface Settings {
   utilityModelId: string
   systemPrompt: string
   embedding: { baseUrl: string; apiKey: string; model: string }
-  mineruBaseUrl: string
   providerTools: string[]
   enableMemory: boolean
   /** Let the model call the memory ledger tools (save/expire/forget/archive/restore). */
@@ -51,7 +50,6 @@ export const DEFAULT_SETTINGS: Settings = {
   utilityModelId: '',
   systemPrompt: '',
   embedding: { baseUrl: '', apiKey: '', model: 'bge-m3' },
-  mineruBaseUrl: '',
   providerTools: [],
   enableMemory: true,
   enableMemoryTools: true,
@@ -170,8 +168,6 @@ export function migrateSettings(raw: Record<string, unknown>): Settings {
       raw.embedding && typeof raw.embedding === 'object'
         ? { ...DEFAULT_SETTINGS.embedding, ...(raw.embedding as Settings['embedding']) }
         : DEFAULT_SETTINGS.embedding,
-    mineruBaseUrl:
-      typeof raw.mineruBaseUrl === 'string' ? raw.mineruBaseUrl : DEFAULT_SETTINGS.mineruBaseUrl,
     providerTools: Array.isArray(raw.providerTools) ? raw.providerTools.map(String) : [],
     enableMemory: typeof raw.enableMemory === 'boolean' ? raw.enableMemory : true,
     enableMemoryTools:

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chunkText, cosineSimilarity } from '../src/core/kb'
+import { chunkText } from '../src/core/kb'
 
 describe('chunkText edge cases', () => {
   it('clamps the step to 1 when overlap is larger than maxSize', () => {
@@ -30,26 +30,5 @@ describe('chunkText edge cases', () => {
     const overlapped = chunkText(text, 3, 1)
     expect(overlapped.every((c) => c.length <= 3)).toBe(true)
     expect(overlapped[0]).toBe(text.slice(0, 3))
-  })
-})
-
-describe('cosineSimilarity edge cases', () => {
-  it('returns 0 when either vector is all zeros or empty', () => {
-    expect(cosineSimilarity([0, 0], [1, 2])).toBe(0)
-    expect(cosineSimilarity([1, 2], [0, 0])).toBe(0)
-    expect(cosineSimilarity([0, 0], [0, 0])).toBe(0)
-    expect(cosineSimilarity([], [])).toBe(0)
-    expect(cosineSimilarity([], [1])).toBe(0)
-  })
-
-  it('returns -1 for opposite vectors and 0 for mixed opposing signs', () => {
-    expect(cosineSimilarity([-1, 0], [1, 0])).toBeCloseTo(-1)
-    expect(cosineSimilarity([1, 2], [-2, -4])).toBeCloseTo(-1)
-    expect(cosineSimilarity([-3, 4], [3, -4])).toBeCloseTo(-1)
-    expect(cosineSimilarity([1, -1], [1, 1])).toBeCloseTo(0)
-  })
-
-  it('handles negative components that partially cancel', () => {
-    expect(cosineSimilarity([1, -2, 3], [-1, 2, 3])).toBeCloseTo((-1 - 4 + 9) / (Math.sqrt(14) * Math.sqrt(14)))
   })
 })

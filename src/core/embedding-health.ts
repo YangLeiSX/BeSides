@@ -104,7 +104,7 @@ export function describeEmbeddingHealth(
       tone: 'warn',
       text: '未配置嵌入服务（Base URL 或模型为空）',
       impact:
-        '知识库导入与检索不可用；历史语义搜索关闭；聊天、关键词搜索、记忆和标题不受影响。',
+        '历史语义搜索与记忆语义索引关闭；聊天、关键词搜索、记忆召回的词法部分和标题不受影响。',
     }
   }
   if (health.kind === 'checking') {
@@ -126,12 +126,12 @@ export function describeEmbeddingHealth(
       tone: 'danger',
       text: `嵌入服务不可用 · ${bits.filter(Boolean).join(' · ')} · ${health.error ?? '未知错误'}`,
       impact:
-        '知识库导入会失败；知识库检索回退为文本检索；历史语义搜索退化为关键词；聊天不受影响。',
+        '历史语义搜索退化为关键词；记忆语义索引暂停，召回退回词法匹配；聊天不受影响。',
     }
   }
   return {
     tone: 'muted',
-    text: '尚未检测；可点「检测连接」，或直接使用知识库/历史搜索。',
+    text: '尚未检测；可点「检测连接」，或直接使用历史搜索或记忆召回。',
     impact: '',
   }
 }

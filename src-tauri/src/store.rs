@@ -59,33 +59,6 @@ pub const TRASH_RETENTION_DAYS: i64 = 30;
 /// never at exit: async IPC from a closing webview is not reliable.
 const LAST_ACTIVE_CONVERSATION_KEY: &str = "last_active_conversation_id";
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct KnowledgeBase {
-    pub id: i64,
-    pub name: String,
-    pub embedding_model: String,
-    pub created_at: i64,
-    pub file_count: i64,
-    pub chunk_count: i64,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct KbFile {
-    pub filename: String,
-    pub chunks: i64,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchHit {
-    pub text: String,
-    pub filename: String,
-    pub chunk_index: i64,
-    pub score: f64,
-}
-
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -942,288 +915,6 @@ impl Store {
         conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
         Ok(())
     }
-
-    pub fn delete_base(&self, id: i64) -> Result<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM kb_chunks WHERE base_id = ?1", params![id])?;
-        tx.execute("DELETE FROM kb_bases WHERE id = ?1", params![id])?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Chunk texts in the exact order `reembed_base` expects the new vectors.
-    pub fn base_chunk_texts(&self, base_id: i64) -> Result<Vec<String>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT text FROM kb_chunks WHERE base_id = ?1
-             ORDER BY filename, chunk_index, id",
-        )?;
-        let rows = stmt.query_map(params![base_id], |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-
-    /// Swap in vectors computed with a new embedding model without touching chunk
-    /// text or row ids. Everything validates before the single commit, so a failed
-    /// or cancelled rebuild leaves the old vectors and model name intact.
-    pub fn reembed_base(
-        &self,
-        id: i64,
-        from_model: &str,
-        to_model: &str,
-        embeddings: &[Vec<f32>],
-    ) -> Result<usize> {
-        if to_model.trim().is_empty() {
-            return Err(anyhow!("new embedding model must not be empty"));
-        }
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-        let stored: Option<String> = tx
-            .query_row(
-                "SELECT embedding_model FROM kb_bases WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let stored = stored.ok_or_else(|| anyhow!("knowledge base {} does not exist", id))?;
-        if stored != from_model {
-            return Err(anyhow!(
-                "embedding model mismatch: base uses {stored}, request used {from_model}"
-            ));
-        }
-        let chunk_ids: Vec<i64> = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM kb_chunks WHERE base_id = ?1
-                 ORDER BY filename, chunk_index, id",
-            )?;
-            let rows = stmt.query_map(params![id], |row| row.get::<_, i64>(0))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        if chunk_ids.len() != embeddings.len() {
-            return Err(anyhow!(
-                "embedding count {} does not match chunk count {}",
-                embeddings.len(),
-                chunk_ids.len()
-            ));
-        }
-        for (i, (chunk_id, embedding)) in chunk_ids.iter().zip(embeddings.iter()).enumerate() {
-            if embedding.is_empty() {
-                return Err(anyhow!("chunk {} has an empty embedding", i));
-            }
-            let json = serde_json::to_string(embedding)?;
-            tx.execute(
-                "UPDATE kb_chunks SET embedding = ?1 WHERE id = ?2",
-                params![json, chunk_id],
-            )?;
-        }
-        tx.execute(
-            "UPDATE kb_bases SET embedding_model = ?1 WHERE id = ?2",
-            params![to_model, id],
-        )?;
-        tx.commit()?;
-        Ok(chunk_ids.len())
-    }
-
-    pub fn create_base(&self, name: &str, embedding_model: &str) -> Result<i64> {
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO kb_bases (name,embedding_model,created_at) VALUES (?1,?2,?3)",
-            params![name, embedding_model, Self::now()],
-        )?;
-        Ok(conn.last_insert_rowid())
-    }
-
-    pub fn list_bases(&self) -> Result<Vec<KnowledgeBase>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT b.id,b.name,b.embedding_model,b.created_at,
-                (SELECT COUNT(DISTINCT filename) FROM kb_chunks c WHERE c.base_id=b.id),
-                (SELECT COUNT(*) FROM kb_chunks c WHERE c.base_id=b.id)
-             FROM kb_bases b ORDER BY b.id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(KnowledgeBase {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                embedding_model: row.get(2)?,
-                created_at: row.get(3)?,
-                file_count: row.get(4)?,
-                chunk_count: row.get(5)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-
-    pub fn list_files(&self, base_id: i64) -> Result<Vec<KbFile>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT filename, COUNT(*) FROM kb_chunks WHERE base_id = ?1
-             GROUP BY filename ORDER BY filename",
-        )?;
-        let rows = stmt.query_map(params![base_id], |row| {
-            Ok(KbFile {
-                filename: row.get(0)?,
-                chunks: row.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-
-    pub fn add_document(
-        &self,
-        base_id: i64,
-        expected_model: &str,
-        filename: &str,
-        texts: &[String],
-        embeddings: &[Vec<f32>],
-    ) -> Result<usize> {
-        if texts.is_empty() {
-            return Ok(0);
-        }
-        if texts.len() != embeddings.len() {
-            return Err(anyhow!(
-                "embedding count {} does not match chunk count {}",
-                embeddings.len(),
-                texts.len()
-            ));
-        }
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-        let stored: Option<String> = tx
-            .query_row(
-                "SELECT embedding_model FROM kb_bases WHERE id = ?1",
-                params![base_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let stored = stored.ok_or_else(|| anyhow!("knowledge base {} does not exist", base_id))?;
-        if stored != expected_model {
-            return Err(anyhow!(
-                "embedding model mismatch: base uses {stored}, request used {expected_model}"
-            ));
-        }
-        for (i, (text, embedding)) in texts.iter().zip(embeddings.iter()).enumerate() {
-            if embedding.is_empty() {
-                return Err(anyhow!("chunk {} has an empty embedding", i));
-            }
-            let json = serde_json::to_string(embedding)?;
-            tx.execute(
-                "INSERT INTO kb_chunks (base_id,filename,chunk_index,text,embedding) VALUES (?1,?2,?3,?4,?5)",
-                params![base_id, filename, i as i64, text, json],
-            )?;
-        }
-        tx.commit()?;
-        Ok(texts.len())
-    }
-
-    pub fn search(
-        &self,
-        base_id: i64,
-        expected_model: &str,
-        embedding: &[f32],
-        top_k: i64,
-    ) -> Result<Vec<SearchHit>> {
-        let conn = self.conn()?;
-        let stored: Option<String> = conn
-            .query_row(
-                "SELECT embedding_model FROM kb_bases WHERE id = ?1",
-                params![base_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let stored = stored.ok_or_else(|| anyhow!("knowledge base {} does not exist", base_id))?;
-        if stored != expected_model {
-            return Err(anyhow!(
-                "embedding model mismatch: base uses {stored}, query used {expected_model}"
-            ));
-        }
-        let mut stmt = conn.prepare(
-            "SELECT filename, chunk_index, text, embedding FROM kb_chunks WHERE base_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![base_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        let mut hits = Vec::new();
-        for row in rows {
-            let (filename, chunk_index, text, json) = row?;
-            let vec: Vec<f32> = serde_json::from_str(&json).unwrap_or_default();
-            hits.push(SearchHit {
-                text,
-                filename,
-                chunk_index,
-                score: cosine(embedding, &vec) as f64,
-            });
-        }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        hits.truncate(top_k.max(0) as usize);
-        Ok(hits)
-    }
-
-    /// Text-only fallback for a down/unconfigured embedding endpoint. All query
-    /// terms must appear in the chunk (substring, so CJK works without a
-    /// tokenizer); the score is the number of term occurrences.
-    pub fn search_text(&self, base_id: i64, query: &str, top_k: i64) -> Result<Vec<SearchHit>> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|term| term.to_lowercase())
-            .filter(|term| !term.is_empty())
-            .collect();
-        if terms.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut stmt =
-            conn.prepare("SELECT filename, chunk_index, text FROM kb_chunks WHERE base_id = ?1")?;
-        let rows = stmt.query_map(params![base_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut hits = Vec::new();
-        for row in rows {
-            let (filename, chunk_index, text) = row?;
-            let lower = text.to_lowercase();
-            let mut occurrences = 0usize;
-            for term in &terms {
-                let mut from = 0usize;
-                while let Some(at) = lower[from..].find(term) {
-                    occurrences += 1;
-                    from += at + term.len();
-                    if from >= lower.len() {
-                        break;
-                    }
-                }
-            }
-            if occurrences == 0 || !terms.iter().all(|term| lower.contains(term)) {
-                continue;
-            }
-            hits.push(SearchHit {
-                text,
-                filename,
-                chunk_index,
-                score: occurrences as f64,
-            });
-        }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.chunk_index.cmp(&b.chunk_index))
-        });
-        hits.truncate(top_k.max(0) as usize);
-        Ok(hits)
-    }
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -1380,30 +1071,6 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn kb_text_search_falls_back_without_embeddings() {
-        let dir = std::env::temp_dir().join(format!("besides-text-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let store = super::Store::open(&dir.join("text.sqlite")).unwrap();
-        let base = store.create_base("kb", "bge-m3").unwrap();
-        let texts = vec![
-            "OpenAI 兼容的嵌入模型".to_string(),
-            "关键词检索也很有用".to_string(),
-            "嵌入与检索".to_string(),
-        ];
-        let embeddings = vec![vec![1.0f32, 0.0]; 3];
-        store
-            .add_document(base, "bge-m3", "a.txt", &texts, &embeddings)
-            .unwrap();
-        let all_terms = store.search_text(base, "嵌入 检索", 5).unwrap();
-        assert_eq!(all_terms.len(), 1);
-        assert_eq!(all_terms[0].text, "嵌入与检索");
-        let one_term = store.search_text(base, "嵌入", 5).unwrap();
-        assert_eq!(one_term.len(), 2);
-        assert!(store.search_text(base, "不存在", 5).unwrap().is_empty());
-        assert!(store.search_text(base, "   ", 5).unwrap().is_empty());
-    }
-
-    #[test]
     fn annotate_message_merges_display_fields_without_overwriting_turns() {
         let dir = std::env::temp_dir().join(format!("besides-annotate-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1457,66 +1124,6 @@ mod tests {
             "新标题"
         );
         assert_eq!(store.conversation_json("c1", true).unwrap().unwrap(), "[]");
-        let base = store.create_base("kb", "bge-m3").unwrap();
-        let texts = vec!["hello".to_string(), "world".to_string()];
-        let embeddings = vec![vec![1.0f32, 0.0], vec![0.0, 1.0]];
-        assert_eq!(
-            store
-                .add_document(base, "bge-m3", "a.txt", &texts, &embeddings)
-                .unwrap(),
-            2
-        );
-        // A mismatched embedding model must be rejected without writing a partial index.
-        assert!(store
-            .add_document(base, "other-model", "b.txt", &texts, &embeddings)
-            .is_err());
-        assert_eq!(store.list_files(base).unwrap().len(), 1);
-        let hits = store.search(base, "bge-m3", &[1.0, 0.0], 2).unwrap();
-        assert_eq!(hits[0].text, "hello");
-        assert!(hits[0].score > 0.9);
-        assert!(store.search(base, "other-model", &[1.0, 0.0], 2).is_err());
-        assert_eq!(
-            store.base_chunk_texts(base).unwrap(),
-            vec!["hello".to_string(), "world".to_string()]
-        );
-        // Re-embedding fails closed: wrong chunk count, wrong old model or an
-        // empty vector must not touch the existing vectors or model name.
-        assert!(store
-            .reembed_base(base, "bge-m3", "other-model", &[vec![1.0f32, 0.0]])
-            .is_err());
-        assert!(store
-            .reembed_base(base, "wrong", "other-model", &embeddings)
-            .is_err());
-        assert!(store
-            .reembed_base(base, "bge-m3", "other-model", &[vec![1.0f32, 0.0], vec![]])
-            .is_err());
-        assert_eq!(store.list_bases().unwrap()[0].embedding_model, "bge-m3");
-        assert_eq!(
-            store.search(base, "bge-m3", &[1.0, 0.0], 2).unwrap()[0].text,
-            "hello"
-        );
-
-        // A successful re-embed swaps vectors and model name while keeping chunks.
-        let reembedded = vec![vec![0.0f32, 1.0], vec![1.0, 0.0]];
-        assert_eq!(
-            store
-                .reembed_base(base, "bge-m3", "other-model", &reembedded)
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            store.list_bases().unwrap()[0].embedding_model,
-            "other-model"
-        );
-        assert_eq!(store.list_files(base).unwrap()[0].chunks, 2);
-        assert_eq!(
-            store.base_chunk_texts(base).unwrap(),
-            vec!["hello".to_string(), "world".to_string()]
-        );
-        assert!(store.search(base, "bge-m3", &[1.0, 0.0], 2).is_err());
-        let swapped = store.search(base, "other-model", &[1.0, 0.0], 2).unwrap();
-        assert_eq!(swapped[0].text, "world");
-        assert!(swapped[0].score > 0.9);
 
         // A later message save must not revert a title set by the background job.
         store
@@ -1819,5 +1426,49 @@ mod tests {
             assert_eq!(rows, 0);
         }
         assert!(store.conversation_json("v1", true).unwrap().is_some());
+    }
+
+    #[test]
+    fn reopening_keeps_dormant_kb_tables_and_rows_untouched() {
+        let (store, path) = fresh_store("kb-dormant");
+        {
+            let conn = store.conn().unwrap();
+            conn.execute(
+                "INSERT INTO kb_bases (name, embedding_model, created_at) VALUES ('旧知识库', 'bge-m3', 1)",
+                [],
+            )
+            .unwrap();
+            let base_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO kb_chunks (base_id, filename, chunk_index, text, embedding)
+                 VALUES (?1, 'notes.md', 0, '旧文档内容', '[0.1,0.2]')",
+                [base_id],
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let reopened = super::Store::open(&path).unwrap();
+        let conn = reopened.conn().unwrap();
+        let bases: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kb_bases", [], |r| r.get(0))
+            .unwrap();
+        let chunks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kb_chunks", [], |r| r.get(0))
+            .unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM kb_bases LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_chunks_base'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bases, 1);
+        assert_eq!(chunks, 1);
+        assert_eq!(name, "旧知识库");
+        assert_eq!(index, 1);
     }
 }

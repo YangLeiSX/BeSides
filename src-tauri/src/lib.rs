@@ -1,6 +1,5 @@
 mod mcp;
 mod memory;
-mod mineru;
 mod store;
 
 use mcp::{McpState, ServerConfig};
@@ -360,126 +359,6 @@ async fn mcp_call_tool(
 }
 
 #[tauri::command]
-fn kb_list_bases(store: State<'_, Arc<Store>>) -> Result<Vec<store::KnowledgeBase>, String> {
-    store.list_bases().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn kb_list_files(base_id: i64, store: State<'_, Arc<Store>>) -> Result<Vec<store::KbFile>, String> {
-    store.list_files(base_id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn kb_create_base(
-    name: String,
-    embedding_model: String,
-    store: State<'_, Arc<Store>>,
-) -> Result<i64, String> {
-    store
-        .create_base(&name, &embedding_model)
-        .map_err(|e| e.to_string())
-}
-
-/// One import can be thousands of chunks; the transaction must not block the UI.
-#[tauri::command]
-async fn kb_add_document(
-    base_id: i64,
-    embedding_model: String,
-    filename: String,
-    texts: Vec<String>,
-    embeddings: Vec<Vec<f32>>,
-    store: State<'_, Arc<Store>>,
-) -> Result<usize, String> {
-    let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store
-            .add_document(base_id, &embedding_model, &filename, &texts, &embeddings)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn kb_delete_base(base_id: i64, store: State<'_, Arc<Store>>) -> Result<(), String> {
-    let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store.delete_base(base_id).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn kb_base_chunk_texts(
-    base_id: i64,
-    store: State<'_, Arc<Store>>,
-) -> Result<Vec<String>, String> {
-    let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store.base_chunk_texts(base_id).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Recompute a base's vectors in place for a new embedding model; chunks are kept.
-#[tauri::command]
-async fn kb_reembed_base(
-    base_id: i64,
-    from_model: String,
-    to_model: String,
-    embeddings: Vec<Vec<f32>>,
-    store: State<'_, Arc<Store>>,
-) -> Result<usize, String> {
-    let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store
-            .reembed_base(base_id, &from_model, &to_model, &embeddings)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Brute-force cosine over every chunk of a base; same scan-shape as history vectors.
-#[tauri::command]
-async fn kb_search(
-    base_id: i64,
-    embedding_model: String,
-    embedding: Vec<f32>,
-    top_k: i64,
-    store: State<'_, Arc<Store>>,
-) -> Result<Vec<store::SearchHit>, String> {
-    let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store
-            .search(base_id, &embedding_model, &embedding, top_k)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Text fallback when the embedding endpoint is down or unconfigured.
-#[tauri::command]
-async fn kb_search_text(
-    base_id: i64,
-    query: String,
-    top_k: i64,
-    store: State<'_, Arc<Store>>,
-) -> Result<Vec<store::SearchHit>, String> {
-    let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store
-            .search_text(base_id, &query, top_k)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
 async fn write_debug_log(
     name: String,
     text: String,
@@ -498,127 +377,6 @@ async fn write_debug_log(
         let path = dir.join(safe);
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         Ok(path.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn upload_dir(app: tauri::AppHandle) -> Result<String, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("uploads");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-fn write_upload(name: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<String, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("uploads");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let path = dir.join(safe);
-    std::fs::write(&path, data).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-async fn write_upload_file_base64(
-    name: String,
-    data: String,
-    app: tauri::AppHandle,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data.as_bytes())
-            .map_err(|e| e.to_string())?;
-        write_upload(name, bytes, app)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn copy_upload_file(src: String, app: tauri::AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || copy_upload_file_blocking(src, app))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-fn copy_upload_file_blocking(src: String, app: tauri::AppHandle) -> Result<String, String> {
-    let source = std::path::Path::new(&src);
-    if !source.is_file() {
-        return Err(format!("文件不存在：{src}"));
-    }
-    let name = source
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "无效的文件名".to_string())?;
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("uploads");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let dest = dir.join(format!("{stamp}_{safe}"));
-    std::fs::copy(source, &dest).map_err(|e| e.to_string())?;
-    Ok(dest.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-async fn read_text_file(path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-        if meta.len() > 40 * 1024 * 1024 {
-            return Err("文本文件超过 40MB".to_string());
-        }
-        std::fs::read_to_string(&path).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn mineru_convert(
-    file_path: String,
-    base_url: String,
-    tier: i64,
-    page_range: String,
-    force_ocr: bool,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        mineru::convert(&file_path, &base_url, tier, &page_range, force_ocr)
-            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -703,7 +461,6 @@ async fn secret_delete(key: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_http::init())
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // Remember geometry only. Never persist VISIBLE: a future tray-hide
         // would otherwise make the next launch start with no window at all.
@@ -789,21 +546,7 @@ pub fn run() {
             mcp_remove_server,
             mcp_list_tools,
             mcp_call_tool,
-            kb_list_bases,
-            kb_list_files,
-            kb_create_base,
-            kb_add_document,
-            kb_search,
-            kb_search_text,
-            kb_delete_base,
-            kb_base_chunk_texts,
-            kb_reembed_base,
-            upload_dir,
             write_debug_log,
-            write_upload_file_base64,
-            copy_upload_file,
-            read_text_file,
-            mineru_convert,
             memory::memory_ledger_list,
             memory::memory_ledger_detail,
             memory::memory_ledger_recall,

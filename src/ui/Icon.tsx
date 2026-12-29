@@ -2,7 +2,6 @@ export type IconName =
   | 'chat'
   | 'settings'
   | 'plug'
-  | 'library'
   | 'brain'
   | 'plus'
   | 'send'
@@ -13,7 +12,6 @@ export type IconName =
   | 'refresh'
   | 'copy'
   | 'check'
-  | 'upload'
   | 'search'
   | 'x'
   | 'cpu'
@@ -58,13 +56,6 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
       return (
         <svg {...common}>
           <path d="M9 3v5M15 3v5M7 8h10v3a5 5 0 0 1-5 5 5 5 0 0 1-5-5V8ZM12 16v5" />
-        </svg>
-      )
-    case 'library':
-      return (
-        <svg {...common}>
-          <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5v-13Z" />
-          <path d="M4 17.5A2.5 2.5 0 0 1 6.5 15H20" />
         </svg>
       )
     case 'brain':
@@ -129,12 +120,6 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
       return (
         <svg {...common}>
           <path d="m5 12 4.5 4.5L19 7" />
-        </svg>
-      )
-    case 'upload':
-      return (
-        <svg {...common}>
-          <path d="M12 16V4M7 9l5-5 5 5M4 20h16" />
         </svg>
       )
     case 'search':

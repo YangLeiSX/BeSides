@@ -1,6 +1,5 @@
 import type { Dispatch, RefObject, SetStateAction } from 'react'
 import { useImeGuard } from '../core/ime'
-import type { KnowledgeBase } from '../core/ipc'
 import type { ModelSetting, ProviderSetting, Settings } from '../core/settings'
 import type { ImageAttachment } from '../core/images'
 import type { OutboxItem } from '../core/outbox'
@@ -19,9 +18,6 @@ export function ChatPage({
   messages,
   settings,
   setSettings,
-  activeBase,
-  setActiveBase,
-  bases,
   refreshAll,
   mapOpen,
   setMapOpen,
@@ -73,9 +69,6 @@ export function ChatPage({
   messages: Message[]
   settings: Settings
   setSettings: Dispatch<SetStateAction<Settings>>
-  activeBase: number
-  setActiveBase: Dispatch<SetStateAction<number>>
-  bases: KnowledgeBase[]
   refreshAll: () => Promise<void>
   mapOpen: boolean
   setMapOpen: Dispatch<SetStateAction<boolean>>
@@ -186,17 +179,6 @@ export function ChatPage({
                     ))}
                   </select>
                 </label>
-                <label className="control">
-                  <Icon name="library" size={15} />
-                  <select value={activeBase} onChange={(e) => setActiveBase(Number(e.target.value))}>
-                    <option value={0}>不绑定知识库</option>
-                    {bases.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
                 <button className="icon-btn" title="刷新工具" onClick={() => void refreshAll()}>
                   <Icon name="refresh" size={16} />
                 </button>
@@ -267,7 +249,7 @@ export function ChatPage({
                 <div className="empty">
                   <div className="empty-mark">B</div>
                   <h1>今天想聊点什么？</h1>
-                  <p>模型、MCP 工具、知识库和长期记忆都已就位。</p>
+                  <p>模型、MCP 工具和长期记忆都已就位。</p>
                   <div className="suggestions">
                     {suggestions.map((s, index) => (
                       <button key={`${index}:${s}`} onClick={() => onSuggestionClick(s)}>
