@@ -85,15 +85,16 @@ jobs:
           body: |
             ## BeSides ${{ inputs.tag || github.ref_name }}
 
-            本地优先的个人桌面 AI 助手：多模型对话、MCP 工具、知识库（MinerU + bge-m3）、长期记忆、历史混合检索。
+            本地优先的个人 AI 助手：多模型流式对话（OpenAI Chat Completions / Responses / Anthropic，支持图片输入）、MCP 工具、长期记忆与自动整理、历史会话关键词 + 语义混合检索、时间感知与上下文压缩。桌面端使用系统 WebView（Windows WebView2 / macOS WKWebView）；Android 端已支持自用调试构建。
 
             ### 安装
 
             - **Windows**：`BeSides_*_x64-setup.exe`（NSIS，推荐）或 `BeSides_*_x64_en-US.msi`
             - **macOS**：`BeSides_*_universal.dmg`（Apple Silicon 与 Intel 通用）
+            - **Android**：暂不提供预编译安装包；可自行从源码构建调试 APK（见 README 的「Android（个人真机调试）」一节）。
 
             ### 注意
 
             - 安装包**未签名**。Windows 上 SmartScreen 会提示「已保护你的电脑」，点「更多信息 → 仍要运行」；macOS 首次打开请右键 →「打开」，或执行 `xattr -cr /Applications/BeSides.app`。
             - Windows 需要 WebView2（Win10/11 通常已内置），macOS 需要 11+。
-            - 首次使用请在「设置」中填写模型供应商（Base URL / API Key / 模型）；API Key 存入系统凭据管理器。知识库 PDF 解析需要自托管 MinerU 服务地址。
+            - 首次使用请在「设置」中填写模型供应商（Base URL / API Key / 模型）；API Key 存入系统凭据管理器 / Keychain（Android 为 Android Keystore）。
