@@ -45,7 +45,10 @@ android {
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.local.besides"
-        minSdk = 24
+        // The bundled web UI targets modern Chromium (Chrome 87 baseline); very
+        // old factory WebViews on Android 7 cannot parse it. Android 8+ ships a
+        // Play-updatable System WebView.
+        minSdk = 26
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
@@ -62,6 +65,11 @@ android {
     }
     buildTypes {
         getByName("debug") {
+            // Distinct applicationId: debug builds use the default Android debug
+            // keystore while release upgrades are signed with the project
+            // keystore. Sharing the id made installs mutually exclusive and
+            // forced an uninstall that wipes all chats and Keystore API keys.
+            applicationIdSuffix = ".debug"
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
@@ -94,6 +102,22 @@ android {
     }
     buildFeatures {
         buildConfig = true
+    }
+}
+
+// Never silently produce *-unsigned.apk. Inspect the resolved task graph so
+// aggregate tasks (`build`, `assemble`, `check`, ...) that reach a *Release
+// packaging task are caught too, not just invocation names containing "Release".
+gradle.taskGraph.whenReady {
+    val wantsRelease = allTasks.any { task ->
+        task.name.matches(Regex("(?i)(assemble|bundle|package).*release.*"))
+    }
+    if (wantsRelease && !hasReleaseSigning) {
+        throw GradleException(
+            "缺少 Android release 签名配置：请设置 ANDROID_KEYSTORE_PATH / " +
+                "ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD，" +
+                "或把 keystore.properties 复制到 src-tauri/gen/android/（本地正式签名位于 ../signing/）"
+        )
     }
 }
 
