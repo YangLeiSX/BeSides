@@ -169,7 +169,7 @@ jobs:
           body: |
             ## BeSides ${{ inputs.tag || github.ref_name }}
 
-            本地优先的个人 AI 助手：多模型流式对话（OpenAI Chat Completions / Responses / Anthropic，支持图片输入）、MCP 工具、长期记忆与自动整理、历史会话关键词 + 语义混合检索、时间感知与上下文压缩。桌面端使用系统 WebView（Windows WebView2 / macOS WKWebView）；Android 端已支持自用调试构建。
+            本地优先的个人 AI 助手：多模型流式对话（OpenAI Chat Completions / Responses / Anthropic，支持图片输入）、MCP 工具、长期记忆与自动整理、历史会话关键词 + 语义混合检索、时间感知与上下文压缩。桌面端使用系统 WebView（Windows WebView2 / macOS WKWebView）；Android 端提供自签名 arm64 Release APK。
 
             ### 安装
 
