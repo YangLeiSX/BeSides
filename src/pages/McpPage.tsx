@@ -1,6 +1,7 @@
 import { api, type McpServerConfig, type McpToolInfo } from '../core/ipc'
 import { LOCAL_TOOLS } from '../core/local-tools'
 import { HISTORY_TOOL_SCHEMAS } from '../core/history-tools'
+import { IS_ANDROID } from '../core/platform'
 import type { Settings } from '../core/settings'
 import { AddMcpForm, EnvEditor, HeaderEditor } from '../ui/McpForms'
 import { Section } from '../ui/Form'
@@ -35,7 +36,11 @@ export function McpPage({
             <div className="page">
               <div className="page-head">
                 <h2>MCP 服务</h2>
-                <p>Streamable HTTP 与 STDIO，工具名自动按服务命名空间隔离</p>
+                <p>
+                  {IS_ANDROID
+                    ? 'Streamable HTTP，工具名自动按服务命名空间隔离'
+                    : 'Streamable HTTP 与 STDIO，工具名自动按服务命名空间隔离'}
+                </p>
               </div>
 
               <Section
@@ -124,7 +129,10 @@ export function McpPage({
                 </section>
               ))}
 
-              <Section title="添加 MCP 服务" desc="HTTP 端点或本地 STDIO 命令">
+              <Section
+                title="添加 MCP 服务"
+                desc={IS_ANDROID ? 'HTTP 端点（Android 不支持本地 STDIO 进程）' : 'HTTP 端点或本地 STDIO 命令'}
+              >
                 <AddMcpForm onAdded={refreshAll} />
               </Section>
             </div>

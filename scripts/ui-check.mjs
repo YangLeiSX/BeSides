@@ -466,6 +466,49 @@ const checkChatHeader = async (label) => {
   }
 }
 
+/** Phone shell (<= 640px): compact mobile header replaces the desktop toolbar. */
+const checkMobileChatHeader = async (label) => {
+  const m = await page.evaluate(() => {
+    const box = (el) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
+    }
+    const header = document.querySelector('.chat-mobile-header')
+    const desktop = document.querySelector('.chat-header')
+    const models = document.querySelector('.chat-mobile-models label.control')
+    const tools = document.querySelector('.chat-mobile-models button.control')
+    return {
+      header: box(header),
+      headerDisplay: header ? getComputedStyle(header).display : 'none',
+      desktopDisplay: desktop ? getComputedStyle(desktop).display : '',
+      rows: [...document.querySelectorAll('.chat-mobile-row')].map(box),
+      models: box(models),
+      tools: box(tools),
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }
+  })
+  if (!m.header || m.headerDisplay === 'none') {
+    errors.push(`LAYOUT ${label}: mobile chat header missing`)
+    return
+  }
+  if (m.desktopDisplay !== 'none') errors.push(`LAYOUT ${label}: desktop chat toolbar still visible`)
+  if (m.docOverflow > 0) errors.push(`LAYOUT ${label}: page overflows horizontally by ${m.docOverflow}px`)
+  if (m.header.height > 110) {
+    errors.push(`LAYOUT ${label}: mobile chat header too tall (${m.header.height.toFixed(1)}px)`)
+  }
+  for (const row of m.rows) {
+    if (!row || row.width <= 0 || row.height <= 0) {
+      errors.push(`LAYOUT ${label}: mobile header row collapsed`)
+    } else if (row.left < m.header.left - 1 || row.right > m.header.right + 1) {
+      errors.push(`LAYOUT ${label}: mobile header row spills outside header`)
+    }
+  }
+  if (m.models && m.tools && m.tools.right > m.header.right + 1) {
+    errors.push(`LAYOUT ${label}: mobile model/tool controls overflow header`)
+  }
+}
+
 await page.goto('http://localhost:5173', { waitUntil: 'networkidle' })
 await page.waitForSelector('.chat')
 await page.waitForTimeout(700)
@@ -483,7 +526,8 @@ await page.waitForTimeout(250)
 for (const width of [1280, 1100, 1000, 900, 861, 860, 760, 601, 600, 480, 420]) {
   await page.setViewportSize({ width, height: 820 })
   await page.waitForTimeout(180)
-  await checkChatHeader(`header-${width}`)
+  if (width <= 640) await checkMobileChatHeader(`mobile-header-${width}`)
+  else await checkChatHeader(`header-${width}`)
   if (width === 1000) await shot('01i-header-1000-dark')
 }
 await page.setViewportSize({ width: 1280, height: 820 })
@@ -514,12 +558,12 @@ await page.waitForTimeout(900)
 await shot('01g-attach-dark')
 await page.locator('.attach-remove').first().click()
 await page.waitForTimeout(200)
-await page.locator('[title="对话大纲"]').click()
+await page.locator('.chat-controls [title="对话大纲"]').click()
 await page.waitForTimeout(300)
 const toolRows = await page.locator('.map-row.tool').count()
 if (toolRows < 2) errors.push(`PAGEERROR chat map has ${toolRows} tool rows`)
 await shot('01e-outline-dark')
-await page.locator('[title="对话大纲"]').click()
+await page.locator('.chat-controls [title="对话大纲"]').click()
 await page.waitForTimeout(200)
 await page.locator('.nav-item').nth(2).click()
 await page.waitForTimeout(250)
@@ -663,9 +707,59 @@ await checkChatHeader('header-760-light')
 await shot('08-narrow-light')
 await page.setViewportSize({ width: 420, height: 800 })
 await page.waitForTimeout(400)
-await checkChatHeader('header-420-light')
+await checkMobileChatHeader('mobile-header-420-light')
 await shot('09-phone-light')
-await page.locator('.nav-item').nth(1).click()
+const quickInfo = await page.evaluate(() => {
+  const bar = document.querySelector('.mobile-quickbar')
+  const composer = document.querySelector('.composer')
+  if (!bar || !composer) return null
+  const r = bar.getBoundingClientRect()
+  const c = composer.getBoundingClientRect()
+  return {
+    display: getComputedStyle(bar).display,
+    visible: r.width > 0 && r.height > 0,
+    labels: [...bar.querySelectorAll('button')].map((b) => b.textContent.trim()),
+    overflowY: bar.scrollHeight - bar.clientHeight,
+    belowComposer: r.top >= c.bottom - 1,
+    insideViewport: r.left >= -1 && r.right <= window.innerWidth + 1,
+  }
+})
+if (!quickInfo || quickInfo.display === 'none' || !quickInfo.visible) {
+  errors.push(`LAYOUT mobile-quickbar: missing ${JSON.stringify(quickInfo)}`)
+} else if (
+  quickInfo.labels.length < 5 ||
+  quickInfo.labels.some((label) => !label) ||
+  quickInfo.overflowY > 1 ||
+  !quickInfo.belowComposer ||
+  !quickInfo.insideViewport
+) {
+  errors.push(`LAYOUT mobile-quickbar: ${JSON.stringify(quickInfo)}`)
+}
+await shot('09a-phone-quickbar-light')
+await page.locator('.chat-mobile-header .mobile-menu-btn').click()
+await page.waitForTimeout(350)
+const drawerInfo = await page.evaluate(() => {
+  const sidebar = document.querySelector('.sidebar')
+  const conv = document.querySelector('.conv-section')
+  const item = document.querySelector('.conv-item')
+  const visible = (el) => {
+    if (!el) return false
+    const r = el.getBoundingClientRect()
+    const s = getComputedStyle(el)
+    return r.width > 0 && r.height > 0 && s.visibility === 'visible' && r.left >= -1
+  }
+  return {
+    drawer: visible(sidebar),
+    conversations: visible(conv),
+    items: document.querySelectorAll('.conv-item').length,
+    firstItem: visible(item),
+  }
+})
+if (!drawerInfo.drawer || !drawerInfo.conversations || drawerInfo.items < 1 || !drawerInfo.firstItem) {
+  errors.push(`LAYOUT mobile-drawer: ${JSON.stringify(drawerInfo)}`)
+}
+await shot('09b-phone-drawer-light')
+await page.locator('.sidebar .nav-item').nth(1).click()
 await page.waitForTimeout(300)
 await page.locator('.history-search input').fill('部署')
 await page.waitForTimeout(600)

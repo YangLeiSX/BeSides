@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api, type McpServerConfig } from '../core/ipc'
 import { formatEnvLines, parseEnvLines } from '../core/mcp-env'
 import { formatHeaderLines, parseHeaderLines } from '../core/mcp-headers'
+import { IS_ANDROID } from '../core/platform'
 import { Field } from './Form'
 import { Icon } from './Icon'
 
@@ -46,7 +47,7 @@ export function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void })
         <Field label="类型">
           <select value={kind} onChange={(e) => setKind(e.target.value as 'http' | 'stdio')}>
             <option value="http">HTTP / SSE</option>
-            <option value="stdio">STDIO</option>
+            {!IS_ANDROID && <option value="stdio">STDIO</option>}
           </select>
         </Field>
       </div>

@@ -266,6 +266,8 @@ export function SettingsPage({
                       />
                       <input
                         className="provider-name"
+                        aria-label="供应商名称"
+                        placeholder="供应商名称"
                         value={p.name}
                         onChange={(e) => patchProvider(p.id, { name: e.target.value })}
                       />

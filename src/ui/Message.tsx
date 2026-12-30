@@ -27,8 +27,16 @@ export function MessageImage({ part }: { part: ImagePart }) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setOpen(false)
     }
+    const onBack = (event: Event) => {
+      event.preventDefault()
+      setOpen(false)
+    }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('besides:back', onBack)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('besides:back', onBack)
+    }
   }, [open])
   return (
     <>

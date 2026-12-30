@@ -61,6 +61,7 @@ export function ChatPage({
   compacting,
   suggestions,
   onSuggestionClick,
+  onOpenNav,
 }: {
   title: string
   titleKey: string
@@ -112,9 +113,41 @@ export function ChatPage({
   compacting: boolean
   suggestions: string[]
   onSuggestionClick: (text: string) => void
+  /** Opens the Android/mobile navigation drawer (recent conversations + pages). */
+  onOpenNav: () => void
 }) {
   const ime = useImeGuard()
   const hs = useHeartspeech()
+  const phone =
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches
+
+  const modelSelect = (
+    <select
+      value={settings.activeModelId}
+      onChange={(e) => setSettings({ ...settings, activeModelId: e.target.value })}
+    >
+      {settings.providers.every((p) => p.models.length === 0) && (
+        <option value="">未配置模型</option>
+      )}
+      {settings.providers.map((p) => (
+        <optgroup key={p.id} label={p.name}>
+          {p.models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.model || '未命名模型'}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
+  )
+
+  const toolTitle =
+    toolCount > 0
+      ? toolNames.join('\n')
+      : toolErrorCount > 0
+        ? 'MCP 连接失败，点开查看原因'
+        : '没有可用工具'
+
   const thread = (
     <div className="thread">
       {messages.map((m, index) => (
@@ -136,6 +169,32 @@ export function ChatPage({
   )
   return (
           <div className="chat">
+            <header className="chat-mobile-header">
+              <div className="chat-mobile-row">
+                <button
+                  type="button"
+                  className="icon-btn mobile-menu-btn"
+                  aria-label="打开导航与最近对话"
+                  onClick={onOpenNav}
+                >
+                  <Icon name="menu" size={20} />
+                </button>
+                <div className="chat-mobile-title">
+                  {canRename ? (
+                    <EditableTitle key={titleKey} className="chat-title" title={title} onSave={onRename} />
+                  ) : (
+                    <div className="chat-title">{title}</div>
+                  )}
+                </div>
+              </div>
+              <div className="chat-mobile-row chat-mobile-models">
+                <label className="control">
+                  <Icon name="cpu" size={15} />
+                  {modelSelect}
+                </label>
+              </div>
+            </header>
+
             <header className="chat-header">
               <div className="chat-heading">
                 {canRename ? (
@@ -161,23 +220,7 @@ export function ChatPage({
               <div className="chat-controls">
                 <label className="control">
                   <Icon name="cpu" size={15} />
-                  <select
-                    value={settings.activeModelId}
-                    onChange={(e) => setSettings({ ...settings, activeModelId: e.target.value })}
-                  >
-                    {settings.providers.every((p) => p.models.length === 0) && (
-                      <option value="">未配置模型</option>
-                    )}
-                    {settings.providers.map((p) => (
-                      <optgroup key={p.id} label={p.name}>
-                        {p.models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.model || '未命名模型'}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
+                  {modelSelect}
                 </label>
                 <button className="icon-btn" title="刷新工具" onClick={() => void refreshAll()}>
                   <Icon name="refresh" size={16} />
@@ -223,13 +266,7 @@ export function ChatPage({
                 <button
                   className={`control static${toolErrorCount > 0 ? ' warn' : ''}`}
                   onClick={onOpenMcp}
-                  title={
-                    toolCount > 0
-                      ? toolNames.join('\n')
-                      : toolErrorCount > 0
-                        ? 'MCP 连接失败，点开查看原因'
-                        : '没有可用工具'
-                  }
+                  title={toolTitle}
                 >
                   <Icon name="plug" size={15} />
                   <span>工具 {toolCount}</span>
@@ -392,10 +429,14 @@ export function ChatPage({
                   }}
                   placeholder={
                     busy
-                      ? '生成中，输入下一条，Enter 加入队列'
+                      ? phone
+                        ? '生成中，输入下一条…'
+                        : '生成中，输入下一条，Enter 加入队列'
                       : pendingImages.length > 0
                         ? '给这些图片补充说明（可留空）'
-                        : '输入消息，Enter 发送'
+                        : phone
+                          ? '输入消息…'
+                          : '输入消息，Enter 发送'
                   }
                 />
                 <div className="send-cluster">
@@ -429,11 +470,62 @@ export function ChatPage({
                   )}
                 </div>
               </div>
+              <div className="mobile-quickbar" role="toolbar" aria-label="对话快捷操作">
+                <button type="button" onClick={() => void refreshAll()} title="刷新工具">
+                  <Icon name="refresh" size={15} />
+                  <span>刷新</span>
+                </button>
+                <button
+                  type="button"
+                  className={hs.flags.layer ? 'active' : ''}
+                  aria-pressed={hs.flags.layer}
+                  title={hs.flags.layer ? '心声流：开' : '心声流：关'}
+                  onClick={hs.toggleLayer}
+                >
+                  <Icon name="brain" size={15} />
+                  <span>心流</span>
+                </button>
+                <button
+                  type="button"
+                  className={mapOpen ? 'active' : ''}
+                  aria-pressed={mapOpen}
+                  title="对话大纲"
+                  onClick={() => setMapOpen((v) => !v)}
+                >
+                  <Icon name="list" size={15} />
+                  <span>大纲</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canCompact || compacting}
+                  title={
+                    compacting
+                      ? '正在压缩…'
+                      : busy
+                        ? '生成中，稍后再试'
+                        : messages.length < 2
+                          ? '对话太短（至少 2 条消息）'
+                          : '压缩较早的对话历史'
+                  }
+                  onClick={() => void onCompact()}
+                >
+                  {compacting ? <span className="spinner" /> : <Icon name="spark" size={15} />}
+                  <span>{compacting ? '压缩中' : '压缩'}</span>
+                </button>
+                <button type="button" onClick={onOpenMcp} title={toolTitle}>
+                  <Icon name="plug" size={15} />
+                  <span>工具 {toolCount}</span>
+                </button>
+              </div>
               <div className="composer-hint">
                 <span>
-                  {busy
-                    ? 'Enter 加入队列 · Ctrl+Enter 打断并发送 · Shift+Enter 换行'
-                    : 'Enter 发送 · Shift+Enter 换行 · 可粘贴或拖入图片'}
+                  {phone
+                    ? busy
+                      ? '生成中，可继续输入'
+                      : '可粘贴或选择图片'
+                    : busy
+                      ? 'Enter 加入队列 · Ctrl+Enter 打断并发送 · Shift+Enter 换行'
+                      : 'Enter 发送 · Shift+Enter 换行 · 可粘贴或拖入图片'}
                 </span>
                 <span
                   title={

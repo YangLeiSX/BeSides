@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use store::Store;
 use tauri::{Manager, State};
+#[cfg(desktop)]
 use tauri_plugin_window_state::StateFlags;
 
 /// Geometry only. VISIBLE is deliberately excluded: if a future tray-hide is
 /// added, persisting it would make the next launch start with no window.
+#[cfg(desktop)]
 const WINDOW_STATE_FLAGS: StateFlags = StateFlags::POSITION
     .union(StateFlags::SIZE)
     .union(StateFlags::MAXIMIZED);
@@ -383,31 +385,54 @@ async fn write_debug_log(
 }
 
 /// Credential-store service name; one entry per stored API key.
-#[cfg(any(windows, target_os = "macos"))]
 const SECRET_SERVICE: &str = "com.local.besides";
 
-#[cfg(any(windows, target_os = "macos"))]
-fn secret_entry(key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SECRET_SERVICE, key).map_err(|e| e.to_string())
+/// Initialize the platform's native credential store once per process.
+/// Windows Credential Manager / macOS Keychain / Android Keystore.
+fn init_credential_store() -> Result<(), String> {
+    static INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            let store = windows_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+            keyring_core::set_default_store(store);
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let store =
+                apple_native_keyring_store::keychain::Store::new().map_err(|e| e.to_string())?;
+            keyring_core::set_default_store(store);
+            Ok(())
+        }
+        #[cfg(target_os = "android")]
+        {
+            let store = android_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+            keyring_core::set_default_store(store);
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+        {
+            Err("当前平台没有系统凭据存储".to_string())
+        }
+    })
+    .clone()
+}
+
+fn secret_entry(key: &str) -> Result<keyring_core::Entry, String> {
+    init_credential_store()?;
+    keyring_core::Entry::new(SECRET_SERVICE, key).map_err(|e| e.to_string())
 }
 
 /// Store an API key in the OS credential store (Windows Credential Manager /
-/// macOS Keychain). Unavailable platforms and the browser preview return an
-/// error; the frontend then keeps the key in plain settings.
+/// macOS Keychain / Android Keystore). Unavailable platforms and the browser
+/// preview return an error; the frontend then keeps the key in plain settings.
 #[tauri::command]
 async fn secret_put(key: String, value: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            secret_entry(&key)?
-                .set_password(&value)
-                .map_err(|e| e.to_string())
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = (key, value);
-            Err("当前平台没有系统凭据存储".to_string())
-        }
+        secret_entry(&key)?
+            .set_password(&value)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -416,20 +441,10 @@ async fn secret_put(key: String, value: String) -> Result<(), String> {
 /// Read a stored key; `None` means the entry does not exist yet.
 #[tauri::command]
 async fn secret_get(key: String) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            match secret_entry(&key)?.get_password() {
-                Ok(value) => Ok(Some(value)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(e.to_string()),
-            }
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = key;
-            Err("当前平台没有系统凭据存储".to_string())
-        }
+    tauri::async_runtime::spawn_blocking(move || match secret_entry(&key)?.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
     })
     .await
     .map_err(|e| e.to_string())?
@@ -438,20 +453,10 @@ async fn secret_get(key: String) -> Result<Option<String>, String> {
 /// Remove a stored key (provider deletion). Missing entries are not an error.
 #[tauri::command]
 async fn secret_delete(key: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            match secret_entry(&key)?.delete_credential() {
-                Ok(()) => Ok(()),
-                Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(e.to_string()),
-            }
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = key;
-            Err("当前平台没有系统凭据存储".to_string())
-        }
+    tauri::async_runtime::spawn_blocking(move || match secret_entry(&key)?.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring_core::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
     })
     .await
     .map_err(|e| e.to_string())?
@@ -459,16 +464,20 @@ async fn secret_delete(key: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_http::init())
-        .plugin(tauri_plugin_opener::init())
-        // Remember geometry only. Never persist VISIBLE: a future tray-hide
-        // would otherwise make the next launch start with no window at all.
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(WINDOW_STATE_FLAGS)
-                .build(),
-        )
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init());
+    // Remember geometry only. Never persist VISIBLE: a future tray-hide
+    // would otherwise make the next launch start with no window at all.
+    // The plugin is a no-op crate on Android/iOS, so it is desktop-only.
+    #[cfg(desktop)]
+    let builder = builder.plugin(
+        tauri_plugin_window_state::Builder::default()
+            .with_state_flags(WINDOW_STATE_FLAGS)
+            .build(),
+    );
+    builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -591,6 +600,7 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    #[cfg(desktop)]
     #[test]
     fn window_state_flags_never_persist_visibility() {
         assert!(!WINDOW_STATE_FLAGS.contains(StateFlags::VISIBLE));

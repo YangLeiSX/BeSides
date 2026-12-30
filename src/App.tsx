@@ -180,8 +180,16 @@ import type { HistoryTab, Page } from './core/nav'
 import { McpPage } from './pages/McpPage'
 import { MemoryPage } from './pages/MemoryPage'
 import { IN_TAURI } from './core/env'
+import { copyText } from './core/clipboard'
 import { checkForUpdate, type UpdateCheck } from './core/update'
 
+
+declare global {
+  interface Window {
+    /** Android back callback installed by App: returns true when handled. */
+    __besidesHandleBack?: () => boolean
+  }
+}
 
 /** A conversation that is currently generating; kept while the user browses elsewhere. */
 interface ActiveRun {
@@ -238,6 +246,7 @@ export default function App() {
   const [indexing, setIndexing] = useState(false)
   const [focusMessageId, setFocusMessageId] = useState('')
   const [mapOpen, setMapOpen] = useState(false)
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [activeId, setActiveId] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
@@ -677,6 +686,33 @@ export default function App() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [mapOpen])
+
+  // Android hardware/gesture back: overlays get first refusal via the
+  // cancelable `besides:back` event, then non-chat pages return to chat.
+  // Returning false tells the native shell nothing was handled (background app).
+  useEffect(() => {
+    window.__besidesHandleBack = () => {
+      const overlay = new Event('besides:back', { cancelable: true })
+      window.dispatchEvent(overlay)
+      if (overlay.defaultPrevented) return true
+      if (mobileNavOpen) {
+        setMobileNavOpen(false)
+        return true
+      }
+      if (mapOpen) {
+        setMapOpen(false)
+        return true
+      }
+      if (page !== 'chat') {
+        setPage('chat')
+        return true
+      }
+      return false
+    }
+    return () => {
+      delete window.__besidesHandleBack
+    }
+  }, [mapOpen, mobileNavOpen, page])
 
   useEffect(() => {
     const el = inputRef.current
@@ -2517,7 +2553,7 @@ export default function App() {
 
   const copyMessage = async (m: Message) => {
     try {
-      await navigator.clipboard.writeText(messageText(m))
+      await copyText(messageText(m))
       setCopiedId(m.id)
       setTimeout(() => setCopiedId(''), 1400)
     } catch {
@@ -2777,9 +2813,30 @@ export default function App() {
     })
   }
 
+  const mobilePageTitle =
+    page === 'settings'
+      ? '设置'
+      : page === 'mcp'
+        ? 'MCP 服务'
+        : page === 'history'
+          ? '历史与归档'
+          : page === 'memory'
+            ? '记忆'
+            : ''
+
   return (
-    <div className="app">
-      <aside className="sidebar">
+    <div className={`app${mobileNavOpen ? ' mobile-nav-open' : ''}`}>
+      <aside
+        className="sidebar"
+        onClick={(e) => {
+          const target = e.target as HTMLElement
+          // Renaming a conversation keeps the drawer open while the input has focus.
+          if (target.closest('.editable-edit, input')) return
+          if (target.closest('.nav-item, .conv-item, .new-chat, .conv-links, .theme-toggle')) {
+            setMobileNavOpen(false)
+          }
+        }}
+      >
         <div className="brand">
           <div className="brand-mark">
             <LogoMark size={36} />
@@ -2917,8 +2974,26 @@ export default function App() {
           <span className="version">{appVersion ? `v${appVersion}` : 'dev'}</span>
         </div>
       </aside>
+      <div
+        className="nav-backdrop"
+        aria-hidden="true"
+        onClick={() => setMobileNavOpen(false)}
+      />
 
       <main className="main">
+        {page !== 'chat' && (
+          <header className="mobile-topbar">
+            <button
+              type="button"
+              className="icon-btn mobile-menu-btn"
+              aria-label="打开导航与最近对话"
+              onClick={() => setMobileNavOpen(true)}
+            >
+              <Icon name="menu" size={20} />
+            </button>
+            <span className="mobile-page-title">{mobilePageTitle}</span>
+          </header>
+        )}
         {(error || notice) && (
           <div className={`banner ${error ? 'danger' : 'ok'}`}>
             <span>{error || notice}</span>
@@ -2987,6 +3062,7 @@ export default function App() {
             compacting={compacting}
             suggestions={displayStarters(starterState, settings.enableStarterSuggestions)}
             onSuggestionClick={pickStarter}
+            onOpenNav={() => setMobileNavOpen(true)}
           />
         )}
 

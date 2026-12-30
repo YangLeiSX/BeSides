@@ -5,9 +5,17 @@ export default defineConfig({
   plugins: [react()],
   clearScreen: false,
   server: {
+    host: true,
     port: 5173,
     strictPort: true,
-    watch: { ignored: ['**/src-tauri/target/**', '**/dist/**', '**/node_modules/**'] },
+    watch: {
+      ignored: [
+        '**/src-tauri/target/**',
+        '**/src-tauri/gen/**',
+        '**/dist/**',
+        '**/node_modules/**',
+      ],
+    },
   },
   build: {
     rollupOptions: {

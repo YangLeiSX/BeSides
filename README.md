@@ -2,7 +2,7 @@
 
 ![BeSides — 本地优先的个人桌面 AI 助手](design/banner.svg)
 
-本地优先的个人桌面 AI 助手。Tauri v2 + React 19 + TypeScript + Rust，使用系统 WebView（Windows WebView2 / macOS WKWebView），无 Electron、无内置 Chromium。
+本地优先的个人 AI 助手。Tauri v2 + React 19 + TypeScript + Rust，使用系统 WebView（Windows WebView2 / macOS WKWebView / Android WebView），无 Electron、无内置 Chromium。
 
 ## 功能
 
@@ -26,6 +26,17 @@ npm run tauri dev        # 桌面开发模式
 ## 下载
 
 预编译安装包见 [Releases](https://github.com/YangLeiSX/BeSides/releases)：Windows 提供 NSIS（推荐）与 MSI，macOS 提供 Universal DMG（Apple Silicon 与 Intel 通用）。安装包未签名，首次运行的放行步骤见 Release 说明。
+
+## Android（个人真机调试）
+
+Android 版本目前是自用调试构建，不发布预编译包。需要 Android Studio 的 SDK / NDK / JDK，并设置 `ANDROID_HOME`、`NDK_HOME`、`JAVA_HOME`：
+
+```powershell
+npm run tauri android build -- --debug --apk -t aarch64   # 真机（模拟器用 x86_64）
+adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+```
+
+首次使用在设置页手动填写供应商，API Key 存入 Android Keystore。手机端左上角「☰」打开抽屉：最近对话、新对话、历史与归档、设置、MCP 都在里面；输入框下方一排快捷按钮是刷新工具、心流、大纲、压缩与工具入口。Android 上 MCP 仅支持 Streamable HTTP（不能启动本地 STDIO 进程）；系统返回键会依次关闭图片预览/底部菜单/抽屉、从其他页面回到聊天页，再退到后台；软键盘弹出时输入框保持在键盘上方。`src-tauri/gen/android` 已入库，可直接用 Android Studio 打开；详细设计与已知限制见 `docs/decisions.md` D25。
 
 ## 许可
 
@@ -53,4 +64,4 @@ npm run tauri dev        # 桌面开发模式
 - `src/pages/` + `src/ui/` — 页面与叶子组件；状态集中在 `App.tsx`。
 - `src-tauri/src/` — SQLite 存储（版本化迁移）、MCP 客户端、记忆账本桥接。
 
-状态：Windows 端已打包验证（MSI + NSIS）；macOS 已配置未构建。
+状态：Windows 端已打包验证（MSI + NSIS）；macOS 已配置未构建；Android 已在模拟器验证（安装、Keystore、流式对话、持久化、软键盘、返回键、剪贴板），真机待装 aarch64 调试包。

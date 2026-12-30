@@ -2,12 +2,16 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+#[cfg(any(not(target_os = "android"), test))]
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(any(not(target_os = "android"), test))]
 use std::path::PathBuf;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout};
+#[cfg(any(not(target_os = "android"), test))]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -67,6 +71,7 @@ pub struct McpState {
 /// macOS GUI apps inherit launchd's minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`),
 /// so tools installed by Homebrew or uv (`~/.local/bin/uvx`) are invisible unless
 /// we add the common user bin directories ourselves.
+#[cfg(any(not(target_os = "android"), test))]
 fn stdio_search_path(env: &HashMap<String, String>) -> OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let current = env
@@ -102,6 +107,7 @@ fn stdio_search_path(env: &HashMap<String, String>) -> OsString {
 }
 
 /// Resolve a STDIO command against the augmented PATH and expand a leading `~/`.
+#[cfg(any(not(target_os = "android"), test))]
 fn resolve_stdio_command(command: &str, path: &OsStr) -> PathBuf {
     let trimmed = command.trim();
     let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
@@ -125,28 +131,38 @@ fn resolve_stdio_command(command: &str, path: &OsStr) -> PathBuf {
 }
 
 fn spawn_stdio(command: &str, args: &[String], env: &HashMap<String, String>) -> Result<Child> {
-    let path = stdio_search_path(env);
-    let resolved = resolve_stdio_command(command, &path);
-    let mut cmd = Command::new(&resolved);
-    cmd.args(args)
-        .envs(env)
-        .env("PATH", &path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            anyhow!(
-                "找不到 STDIO 命令 `{}`（{}）：请填写可执行文件绝对路径，或确认已安装且在 PATH 中",
-                resolved.display(),
-                e
-            )
-        } else {
-            anyhow!("启动 STDIO 命令 `{}` 失败：{}", resolved.display(), e)
-        }
-    })
+    #[cfg(target_os = "android")]
+    {
+        let _ = (command, args, env);
+        Err(anyhow!(
+            "Android 不支持 STDIO MCP 服务，请改用 Streamable HTTP"
+        ))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let path = stdio_search_path(env);
+        let resolved = resolve_stdio_command(command, &path);
+        let mut cmd = Command::new(&resolved);
+        cmd.args(args)
+            .envs(env)
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow!(
+                    "找不到 STDIO 命令 `{}`（{}）：请填写可执行文件绝对路径，或确认已安装且在 PATH 中",
+                    resolved.display(),
+                    e
+                )
+            } else {
+                anyhow!("启动 STDIO 命令 `{}` 失败：{}", resolved.display(), e)
+            }
+        })
+    }
 }
 
 /// Read one child's stdout forever, routing responses to their waiting callers.

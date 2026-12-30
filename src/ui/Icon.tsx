@@ -25,6 +25,8 @@ export type IconName =
   | 'archive'
   | 'list'
   | 'image'
+  | 'menu'
+  | 'more'
 
 export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   const common = {
@@ -211,6 +213,20 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
           <rect x="3" y="4" width="18" height="16" rx="2.5" />
           <circle cx="8.5" cy="9.5" r="1.5" />
           <path d="m21 15-5-5-9 9" />
+        </svg>
+      )
+    case 'menu':
+      return (
+        <svg {...common}>
+          <path d="M4 6h16M4 12h16M4 18h16" />
+        </svg>
+      )
+    case 'more':
+      return (
+        <svg {...common}>
+          <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
         </svg>
       )
   }

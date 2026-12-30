@@ -6,6 +6,12 @@ authors = ["yanglei <yangleisx@sjtu.edu.cn>"]
 license = "MIT"
 edition = "2021"
 
+[lib]
+name = "besides"
+# cdylib is what Android loads (libbesides.so); staticlib keeps an iOS build
+# possible without reshaping the crate later.
+crate-type = ["lib", "staticlib", "cdylib"]
+
 [workspace]
 members = ["crates/memory-ledger"]
 default-members = [".", "crates/memory-ledger"]
@@ -17,21 +23,43 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-http = "2"
+tauri-plugin-clipboard-manager = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls", "multipart"] }
+# No default-tls (native-tls → OpenSSL) so Android can cross-compile with
+# rustls/ring only; charset/http2/system-proxy preserve the previous defaults.
+reqwest = { version = "0.12", default-features = false, features = [
+  "blocking",
+  "json",
+  "rustls-tls",
+  "multipart",
+  "charset",
+  "http2",
+  "system-proxy",
+] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 memory-ledger = { path = "crates/memory-ledger" }
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
 # Exact pins keep Cargo.lock on the current Tauri toolchain.
-tauri-plugin-window-state = "=2.2.0"
-tauri-plugin-opener = "=2.2.0"
+# 2.2.0 registered Kotlin package app.tauri.shell while Rust asked for
+# app.tauri.opener, crashing Android at startup; 2.7.x fixes the package.
+tauri-plugin-opener = "=2.7.3"
 
 # API keys live in the OS credential store (Windows Credential Manager /
-# macOS Keychain); localStorage only ever holds the sentinel.
+# macOS Keychain / Android Keystore); localStorage only ever holds the sentinel.
+# keyring-core is the store-agnostic entry API; each platform links its own
+# native store below.
+keyring-core = "1"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-window-state = "=2.2.0"
+
 [target.'cfg(windows)'.dependencies]
-keyring = { version = "3", features = ["windows-native"] }
+windows-native-keyring-store = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2"
