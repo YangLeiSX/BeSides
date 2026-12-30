@@ -87,28 +87,48 @@ fn load_env_blocking(
 
 #[tauri::command]
 async fn load_env(path: String, app: tauri::AppHandle) -> Result<HashMap<String, String>, String> {
-    tauri::async_runtime::spawn_blocking(move || load_env_blocking(path, app))
-        .await
-        .map_err(|e| e.to_string())?
+    // Deferred self-test helper only: release binaries must not expose a command
+    // that can read arbitrary `.../.env` files from disk.
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (path, app);
+        Err("自测 .env 读取仅在开发构建中可用".to_string())
+    }
+    #[cfg(debug_assertions)]
+    {
+        tauri::async_runtime::spawn_blocking(move || load_env_blocking(path, app))
+            .await
+            .map_err(|e| e.to_string())?
+    }
 }
 
 #[tauri::command]
-fn list_conversations(
+async fn list_conversations(
     view: String,
     store: State<'_, Arc<Store>>,
 ) -> Result<Vec<store::Conversation>, String> {
-    store.list_conversations(&view).map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.list_conversations(&view).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_conversation(
+async fn get_conversation(
     id: String,
     include_trash: bool,
     store: State<'_, Arc<Store>>,
 ) -> Result<Option<String>, String> {
-    store
-        .conversation_json(&id, include_trash)
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .conversation_json(&id, include_trash)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Save-and-index is O(conversation size): JSON parse plus a full FTS rebuild.
@@ -157,57 +177,111 @@ async fn annotate_message(
 }
 
 #[tauri::command]
-fn load_active_conversation(store: State<'_, Arc<Store>>) -> Result<Option<String>, String> {
-    store.load_active_conversation().map_err(|e| e.to_string())
+async fn load_active_conversation(store: State<'_, Arc<Store>>) -> Result<Option<String>, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.load_active_conversation().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn set_last_active_conversation(
+async fn set_last_active_conversation(
     id: Option<String>,
     store: State<'_, Arc<Store>>,
 ) -> Result<(), String> {
-    store
-        .set_last_active_conversation(id.as_deref())
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .set_last_active_conversation(id.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rename_conversation(
+async fn rename_conversation(
     id: String,
     title: String,
     store: State<'_, Arc<Store>>,
 ) -> Result<(), String> {
-    store
-        .rename_conversation(&id, &title)
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .rename_conversation(&id, &title)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn conversations_set_state(
+async fn conversations_set_state(
     ids: Vec<String>,
     action: String,
     store: State<'_, Arc<Store>>,
 ) -> Result<usize, String> {
-    store.set_state(&ids, &action).map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.set_state(&ids, &action).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-/// Permanently delete conversations from both the app store and the memory
-/// ledger's evidence layer. Ledger evidence is removed first so a failure can
-/// be retried while the rows still exist; a broken/unavailable ledger must not
-/// block emptying the trash (it reports `unavailable` instead of touching data).
+/// Retry ledger evidence cleanup for ids already deleted from `besides.sqlite`.
+/// Ids whose ledger purge still fails stay queued for the next attempt; a
+/// broken or unavailable ledger must never block emptying the trash, and a
+/// store deletion is never lost because the cleanup duty is committed in the
+/// same SQLite transaction as the row deletion.
+fn drain_pending_ledger_purge(store: &Store, memory: &MemoryState) -> usize {
+    let Ok(pending) = store.pending_ledger_purge() else {
+        return 0;
+    };
+    if pending.is_empty() {
+        return 0;
+    }
+    let mut purged_ids = Vec::new();
+    for id in pending {
+        match memory.purge_conversation(&id) {
+            Ok(_) => purged_ids.push(id),
+            Err(err) => eprintln!("[memory-ledger] deferred evidence purge for {id}: {err}"),
+        }
+    }
+    // Only remove the ids this attempt actually purged, inside one transaction:
+    // a concurrent purge may have appended new ids since our snapshot.
+    if let Err(err) = store.complete_pending_ledger_purge(&purged_ids) {
+        eprintln!("[memory-ledger] failed to persist pending evidence purge: {err}");
+    }
+    purged_ids.len()
+}
+
+/// Permanently delete explicit conversations: one SQLite transaction removes
+/// the rows/search artefacts, tombstones the ids and queues ledger cleanup;
+/// the ledger purge is attempted immediately and retried later on failure.
 fn purge_conversations_with_memory(
     store: &Store,
     memory: &MemoryState,
     ids: &[String],
 ) -> Result<usize, String> {
-    for id in ids {
-        if memory.is_available() {
-            memory.purge_conversation(id)?;
-        } else {
-            eprintln!("[memory-ledger] ledger unavailable; skipped evidence purge for {id}");
-        }
-    }
-    store.purge(ids).map_err(|e| e.to_string())
+    let deleted = store.purge(ids).map_err(|e| e.to_string())?;
+    drain_pending_ledger_purge(store, memory);
+    Ok(deleted.len())
+}
+
+/// Atomically delete only conversations that are still trashed and expired at
+/// deletion time, so a concurrent restore can never be deleted by a stale id
+/// list. The ledger cleanup follows the same retry queue as manual purges.
+fn purge_expired_conversations_with_memory(
+    store: &Store,
+    memory: &MemoryState,
+    days: i64,
+) -> Result<usize, String> {
+    let deleted = store.purge_expired(days).map_err(|e| e.to_string())?;
+    drain_pending_ledger_purge(store, memory);
+    Ok(deleted.len())
 }
 
 #[tauri::command]
@@ -234,22 +308,31 @@ async fn conversations_purge_expired(
     let store = store.inner().clone();
     let memory = memory.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let ids = store
-            .expired_trash_ids(days.unwrap_or(store::TRASH_RETENTION_DAYS))
-            .map_err(|e| e.to_string())?;
-        purge_conversations_with_memory(&store, &memory, &ids)
+        purge_expired_conversations_with_memory(
+            &store,
+            &memory,
+            days.unwrap_or(store::TRASH_RETENTION_DAYS),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn history_search_fts(
+async fn history_search_fts(
     query: String,
     limit: i64,
+    exclude_conv_id: Option<String>,
     store: State<'_, Arc<Store>>,
 ) -> Result<Vec<store::HistoryHit>, String> {
-    store.search_fts(&query, limit).map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .search_fts_excluding(&query, limit, exclude_conv_id.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The vector scan reads every `conv_chunks` row, so keep it off the main thread.
@@ -258,12 +341,13 @@ async fn history_search_vectors(
     model: String,
     embedding: Vec<f32>,
     limit: i64,
+    exclude_conv_id: Option<String>,
     store: State<'_, Arc<Store>>,
 ) -> Result<Vec<store::HistoryHit>, String> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         store
-            .search_vectors(&model, &embedding, limit)
+            .search_vectors_excluding(&model, &embedding, limit, exclude_conv_id.as_deref())
             .map_err(|e| e.to_string())
     })
     .await
@@ -271,18 +355,23 @@ async fn history_search_vectors(
 }
 
 #[tauri::command]
-fn history_index_pending(
+async fn history_index_pending(
     model: String,
     limit: i64,
     store: State<'_, Arc<Store>>,
 ) -> Result<Vec<store::PendingMessage>, String> {
-    store
-        .pending_index(&model, limit)
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .pending_index(&model, limit)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn history_put_embeddings(
+async fn history_put_embeddings(
     conv_id: String,
     msg_id: String,
     model: String,
@@ -291,60 +380,107 @@ fn history_put_embeddings(
     embeddings: Vec<Vec<f32>>,
     store: State<'_, Arc<Store>>,
 ) -> Result<usize, String> {
-    store
-        .put_embeddings(&conv_id, &msg_id, &model, &hash, &texts, &embeddings)
-        .map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .put_embeddings(&conv_id, &msg_id, &model, &hash, &texts, &embeddings)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn history_index_stats(
+async fn history_index_stats(
     model: String,
     store: State<'_, Arc<Store>>,
 ) -> Result<store::IndexStats, String> {
-    store.index_stats(&model).map_err(|e| e.to_string())
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.index_stats(&model).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mcp_list_servers(store: State<'_, Arc<Store>>) -> Result<Vec<ServerConfig>, String> {
-    let mut out = Vec::new();
-    for raw in store.all_server_configs().map_err(|e| e.to_string())? {
-        if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
-            out.push(cfg);
+async fn mcp_list_servers(store: State<'_, Arc<Store>>) -> Result<Vec<ServerConfig>, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for raw in store.all_server_configs().map_err(|e| e.to_string())? {
+            if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
+                out.push(cfg);
+            }
         }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn validate_mcp_server(server: &ServerConfig) -> Result<(), String> {
+    if server.id.trim().is_empty() {
+        return Err("MCP 服务器 ID 不能为空".to_string());
     }
-    Ok(out)
+    if server.id.chars().count() > 64 {
+        return Err("MCP 服务器 ID 最长 64 个字符".to_string());
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn mcp_save_server(
+async fn mcp_save_server(
     server: ServerConfig,
     state: State<'_, Arc<McpState>>,
     store: State<'_, Arc<Store>>,
 ) -> Result<(), String> {
-    let raw = serde_json::to_string(&server).map_err(|e| e.to_string())?;
-    store
-        .save_server(&server.id, &server.name, server.enabled, &raw)
-        .map_err(|e| e.to_string())?;
-    mcp::evict(state.inner().as_ref(), &server.id);
-    if server.enabled {
-        state
-            .servers
-            .lock()
-            .map_err(|e| e.to_string())?
-            .insert(server.id.clone(), server);
-    }
-    Ok(())
+    validate_mcp_server(&server)?;
+    let state = state.inner().clone();
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw = serde_json::to_string(&server).map_err(|e| e.to_string())?;
+        store
+            .save_server(&server.id, &server.name, server.enabled, &raw)
+            .map_err(|e| e.to_string())?;
+        // Publish the new config first, then evict old runtime state. An
+        // in-flight call therefore resolves the new config on its next lookup
+        // (respawned children also carry a config fingerprint) and can never
+        // resurrect the old environment.
+        let saved_id = server.id.clone();
+        {
+            let mut servers = state.servers.lock().map_err(|e| e.to_string())?;
+            if server.enabled {
+                servers.insert(saved_id.clone(), server);
+            } else {
+                servers.remove(&saved_id);
+            }
+        }
+        mcp::evict(state.as_ref(), &saved_id);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mcp_remove_server(
+async fn mcp_remove_server(
     id: String,
     state: State<'_, Arc<McpState>>,
     store: State<'_, Arc<Store>>,
 ) -> Result<(), String> {
-    store.remove_server(&id).map_err(|e| e.to_string())?;
-    mcp::evict(state.inner().as_ref(), &id);
-    Ok(())
+    let state = state.inner().clone();
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.remove_server(&id).map_err(|e| e.to_string())?;
+        if let Ok(mut servers) = state.servers.lock() {
+            servers.remove(&id);
+        }
+        mcp::evict(state.as_ref(), &id);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -472,6 +608,45 @@ async fn secret_delete(key: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+fn looks_like_corrupt_db(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "not a database",
+        "malformed",
+        "corrupt",
+        "file is encrypted",
+        "database disk image",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Visible startup failure: release Windows builds have no console, so a bare
+/// `expect`/`?` panic would just exit silently.
+fn show_startup_error(message: &str) {
+    eprintln!("[startup] {message}");
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut core::ffi::c_void,
+                text: *const u16,
+                caption: *const u16,
+                utype: u32,
+            ) -> i32;
+        }
+        let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let caption: Vec<u16> = "BeSides 启动失败"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -489,51 +664,136 @@ pub fn run() {
     );
     builder
         .setup(|app| {
-            let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
-            let store = Store::open(&dir.join("besides.sqlite"))?;
-            let memory = MemoryState::open(&dir.join("memory-ledger.db"));
-            // Import pre-ledger memories once, then remember that the import ran
-            // so later deletions/forgets are never resurrected on restart. Only
-            // mark completion when every row migrated (unavailable ledger / row
-            // failures leave the flag clear so the next start retries).
-            if memory.is_available() && !store.legacy_memories_migrated()? {
-                let legacy = store.legacy_memories()?;
-                let outcome = memory.migrate_legacy_memories(&legacy);
-                if !legacy.is_empty() {
+            let dir = match app.path().app_data_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    show_startup_error(&format!("无法定位应用数据目录：{err}"));
+                    return Err(err.into());
+                }
+            };
+            if let Err(err) = std::fs::create_dir_all(&dir) {
+                show_startup_error(&format!(
+                    "无法创建应用数据目录 {}：{err}",
+                    dir.display()
+                ));
+                return Err(err.into());
+            }
+            let db_path = dir.join("besides.sqlite");
+            let store = match Store::open(&db_path) {
+                Ok(store) => store,
+                Err(err) if looks_like_corrupt_db(&err.to_string()) => {
+                    // Quarantine a corrupt database instead of silently exiting
+                    // forever; the user can still recover the backup file.
+                    let backup = dir.join(format!(
+                        "besides.sqlite.corrupt-{}.bak",
+                        store::now_secs()
+                    ));
                     eprintln!(
-                        "[memory-ledger] migrated {}/{} legacy memories ({} failed)",
-                        outcome.migrated,
-                        legacy.len(),
-                        outcome.failed
+                        "[startup] besides.sqlite appears corrupt ({err}); moving to {}",
+                        backup.display()
                     );
+                    let _ = std::fs::rename(&db_path, &backup);
+                    for suffix in ["-wal", "-shm", "-journal"] {
+                        let _ = std::fs::rename(
+                            dir.join(format!("besides.sqlite{suffix}")),
+                            dir.join(format!("{}{suffix}", backup.display())),
+                        );
+                    }
+                    match Store::open(&db_path) {
+                        Ok(store) => store,
+                        Err(err) => {
+                            show_startup_error(&format!(
+                                "本地数据库损坏且无法重建：{err}\n原文件已备份为 {}",
+                                backup.display()
+                            ));
+                            return Err(err.into());
+                        }
+                    }
                 }
-                if outcome.failed == 0 {
-                    // The ledger now owns these rows; remove the legacy copy so
-                    // forget/purge cannot leave readable text in besides.sqlite.
-                    store.clear_legacy_memories()?;
-                    store.mark_legacy_memories_migrated()?;
+                Err(err) => {
+                    show_startup_error(&format!(
+                        "无法打开本地数据库 {}：{err}\n请检查磁盘空间与目录权限。",
+                        db_path.display()
+                    ));
+                    return Err(err.into());
                 }
-            }
-            // Deleted conversations are only restorable for a limited window;
-            // expired trash must also drop its ledger evidence.
-            let expired = store.expired_trash_ids(store::TRASH_RETENTION_DAYS)?;
-            if let Err(err) = purge_conversations_with_memory(&store, &memory, &expired) {
-                eprintln!("[memory-ledger] purge expired conversations failed: {err}");
-            }
-            let mut servers = HashMap::new();
-            for raw in store.all_server_configs()? {
-                if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
-                    servers.insert(cfg.id.clone(), cfg);
+            };
+            let memory = MemoryState::open(&dir.join("memory-ledger.db"));
+            let servers = {
+                let mut map = HashMap::new();
+                match store.all_server_configs() {
+                    Ok(rows) => {
+                        for raw in rows {
+                            if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&raw) {
+                                map.insert(cfg.id.clone(), cfg);
+                            }
+                        }
+                    }
+                    Err(err) => eprintln!("[startup] failed to load MCP servers: {err}"),
                 }
-            }
+                map
+            };
+            let store = Arc::new(store);
+            let memory = Arc::new(memory);
             app.manage(Arc::new(McpState {
                 servers: Mutex::new(servers),
                 ..Default::default()
             }));
-            app.manage(Arc::new(store));
-            app.manage(Arc::new(memory));
+            app.manage(Arc::clone(&store));
+            app.manage(Arc::clone(&memory));
+            // Mark ready only after all managed state exists (see AppReady docs).
             app.manage(AppReady);
+
+            // Heavy maintenance runs in the background so the window becomes
+            // usable immediately and never trips the frontend's 20s ready gate:
+            // 1) index backfill for pre-index conversations,
+            // 2) one-time legacy memory import,
+            // 3) expired-trash cleanup + retry of any deferred ledger purge.
+            let maintenance_store = Arc::clone(&store);
+            let maintenance_memory = Arc::clone(&memory);
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(err) = maintenance_store.backfill_index() {
+                    eprintln!("[startup] search index backfill failed: {err}");
+                }
+                match maintenance_store.legacy_memories_migrated() {
+                    Ok(false) if maintenance_memory.is_available() => {
+                        match maintenance_store.legacy_memories() {
+                            Ok(legacy) => {
+                                let outcome =
+                                    maintenance_memory.migrate_legacy_memories(&legacy);
+                                if !legacy.is_empty() {
+                                    eprintln!(
+                                        "[memory-ledger] migrated {}/{} legacy memories ({} failed)",
+                                        outcome.migrated,
+                                        legacy.len(),
+                                        outcome.failed
+                                    );
+                                }
+                                if outcome.failed == 0 {
+                                    if let Err(err) = maintenance_store.clear_legacy_memories() {
+                                        eprintln!("[memory-ledger] clearing legacy rows failed: {err}");
+                                    } else if let Err(err) =
+                                        maintenance_store.mark_legacy_memories_migrated()
+                                    {
+                                        eprintln!("[memory-ledger] marking legacy migration failed: {err}");
+                                    }
+                                }
+                            }
+                            Err(err) => eprintln!("[memory-ledger] reading legacy rows failed: {err}"),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => eprintln!("[memory-ledger] legacy migration flag read failed: {err}"),
+                }
+                if let Err(err) = purge_expired_conversations_with_memory(
+                    &maintenance_store,
+                    &maintenance_memory,
+                    store::TRASH_RETENTION_DAYS,
+                ) {
+                    eprintln!("[memory-ledger] purge expired conversations failed: {err}");
+                }
+                drain_pending_ledger_purge(&maintenance_store, &maintenance_memory);
+            });
             // Windows caches the exe icon by path; set the window icon explicitly
             // so the taskbar picks up a regenerated brand mark on launch.
             #[cfg(windows)]
@@ -599,8 +859,9 @@ pub fn run() {
                 // Never leave uvx/python MCP children orphaned on Windows.
                 if let Some(state) = app_handle.try_state::<Arc<McpState>>() {
                     if let Ok(mut children) = state.children.lock() {
-                        for (_, mut child) in children.drain() {
-                            let _ = child.kill();
+                        for (_, mut entry) in children.drain() {
+                            let _ = entry.child.kill();
+                            let _ = entry.child.wait();
                         }
                     }
                 }
@@ -619,5 +880,51 @@ mod tests {
         assert!(WINDOW_STATE_FLAGS.contains(StateFlags::POSITION));
         assert!(WINDOW_STATE_FLAGS.contains(StateFlags::SIZE));
         assert!(WINDOW_STATE_FLAGS.contains(StateFlags::MAXIMIZED));
+    }
+
+    #[test]
+    fn purge_queues_ledger_cleanup_when_ledger_is_unavailable_and_retries_later() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("besides-purge-queue-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("store.sqlite")).unwrap();
+        store
+            .save_conversation(
+                "c1",
+                "secret",
+                r#"[{"id":"u1","role":"user","parts":[{"type":"text","text":"secret chat"}]}]"#,
+                true,
+            )
+            .unwrap();
+        store.set_state(&["c1".into()], "trash").unwrap();
+        store.test_execute("UPDATE conversations SET deleted_at = 0 WHERE id = 'c1'");
+        // A ledger that failed to open at startup must not block trash cleanup.
+        let broken = MemoryState::open(&dir.join("missing-dir").join("memory-ledger.db"));
+        assert!(!broken.is_available());
+        assert_eq!(
+            purge_expired_conversations_with_memory(&store, &broken, 30).unwrap(),
+            1
+        );
+        assert!(store.conversation_json("c1", true).unwrap().is_none());
+        assert_eq!(
+            store.pending_ledger_purge().unwrap(),
+            vec!["c1".to_string()]
+        );
+
+        // The deleted row's evidence still exists until a later, working ledger
+        // drains the persisted cleanup queue.
+        let healthy = MemoryState::open(std::path::Path::new(":memory:"));
+        assert!(healthy.is_available());
+        healthy.ingest_conversation(
+            "c1",
+            r#"[{"id":"u1","role":"user","parts":[{"type":"text","text":"secret chat"}],"createdAt":1766400000000}]"#,
+        );
+        assert!(healthy.conversation_evidence_for_test("c1").is_some());
+        assert_eq!(drain_pending_ledger_purge(&store, &healthy), 1);
+        assert!(store.pending_ledger_purge().unwrap().is_empty());
+        assert!(healthy.conversation_evidence_for_test("c1").is_none());
     }
 }

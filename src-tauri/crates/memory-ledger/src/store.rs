@@ -136,11 +136,25 @@ CREATE TABLE IF NOT EXISTS embeddings (
     PRIMARY KEY (owner_kind, owner_id, model)
 );
 
+-- Per-conversation progress cursor for the host-driven engine. It points at the
+-- last message rowid (ingestion order) already processed by a completed pass.
+CREATE TABLE IF NOT EXISTS engine_cursors (
+    conversation_id TEXT PRIMARY KEY,
+    last_rowid INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     memory_id UNINDEXED,
     content,
     tokenize='trigram'
 );
+
+CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_turns_conv ON turns(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_memory_evidence_msg ON memory_evidence(message_id);
+CREATE INDEX IF NOT EXISTS idx_event_evidence_msg ON event_evidence(message_id);
+CREATE INDEX IF NOT EXISTS idx_mem_event_edges_event ON memory_event_edges(event_id);
 "#;
 
 fn ensure_column(conn: &Connection, table: &str, name: &str, ddl: &str) -> Result<(), LedgerError> {
@@ -156,30 +170,35 @@ fn ensure_column(conn: &Connection, table: &str, name: &str, ddl: &str) -> Resul
 }
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), LedgerError> {
-    conn.execute_batch(SCHEMA)?;
+    // Schema creation, index creation and column migrations run in one
+    // transaction so two processes opening a fresh database cannot race the
+    // check-then-ALTER migration and leave one of them with a broken ledger.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(SCHEMA)?;
     // Lightweight migrations for databases created before newer columns existed.
     ensure_column(
-        conn,
+        &tx,
         "memories",
         "forgotten_previous_status",
         "forgotten_previous_status TEXT",
     )?;
     ensure_column(
-        conn,
+        &tx,
         "memories",
         "kind",
         "kind TEXT NOT NULL DEFAULT 'viewpoint'",
     )?;
-    ensure_column(conn, "memories", "thread_state", "thread_state TEXT")?;
-    ensure_column(conn, "memories", "open_question", "open_question TEXT")?;
-    ensure_column(conn, "memories", "topic", "topic TEXT")?;
+    ensure_column(&tx, "memories", "thread_state", "thread_state TEXT")?;
+    ensure_column(&tx, "memories", "open_question", "open_question TEXT")?;
+    ensure_column(&tx, "memories", "topic", "topic TEXT")?;
     ensure_column(
-        conn,
+        &tx,
         "memories",
         "occurrence_count",
         "occurrence_count INTEGER NOT NULL DEFAULT 1",
     )?;
-    ensure_column(conn, "memories", "last_active_at", "last_active_at TEXT")?;
+    ensure_column(&tx, "memories", "last_active_at", "last_active_at TEXT")?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -328,6 +347,14 @@ pub(crate) fn require_memory(conn: &Connection, memory_id: &str) -> Result<Memor
 }
 
 pub(crate) fn current_content(conn: &Connection, memory_id: &str) -> Result<String, LedgerError> {
+    current_content_opt(conn, memory_id)?
+        .ok_or_else(|| LedgerError::NotFound(format!("memory {memory_id}")))
+}
+
+pub(crate) fn current_content_opt(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Option<String>, LedgerError> {
     let content: Option<String> = conn
         .query_row(
             "SELECT v.content FROM memories m
@@ -337,7 +364,7 @@ pub(crate) fn current_content(conn: &Connection, memory_id: &str) -> Result<Stri
             |r| r.get(0),
         )
         .optional()?;
-    content.ok_or_else(|| LedgerError::NotFound(format!("memory {memory_id}")))
+    Ok(content)
 }
 
 pub(crate) fn evidence_ids(conn: &Connection, memory_id: &str) -> Result<Vec<String>, LedgerError> {
@@ -442,7 +469,8 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
             )?;
             for sid in &ev.source_ids {
                 conn.execute(
-                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id) VALUES (?1, ?2)",
+                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id)
+                     SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE message_id = ?2)",
                     params![ev.memory_id, sid],
                 )?;
             }
@@ -560,7 +588,8 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
             }
             for sid in &ev.source_ids {
                 conn.execute(
-                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id) VALUES (?1, ?2)",
+                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id)
+                     SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE message_id = ?2)",
                     params![ev.memory_id, sid],
                 )?;
             }
@@ -682,7 +711,8 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
             }
             for sid in &ev.source_ids {
                 conn.execute(
-                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id) VALUES (?1, ?2)",
+                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id)
+                     SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE message_id = ?2)",
                     params![ev.memory_id, sid],
                 )?;
             }
@@ -773,10 +803,16 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                 )
                 .optional()?;
             if replacement_exists.is_some() {
+                // A memory can supersede the same predecessor again after
+                // A -> B -> A oscillations. Refresh `created_at` so readers that
+                // pick the newest incoming `supersedes` edge (`superseded_by`)
+                // keep pointing at the actually active successor.
                 conn.execute(
-                    "INSERT OR IGNORE INTO memory_relations
+                    "INSERT INTO memory_relations
                         (from_memory_id, to_memory_id, kind, created_at)
-                     VALUES (?1, ?2, 'supersedes', ?3)",
+                     VALUES (?1, ?2, 'supersedes', ?3)
+                     ON CONFLICT(from_memory_id, to_memory_id, kind)
+                     DO UPDATE SET created_at = excluded.created_at",
                     params![superseded_by, ev.memory_id, now_str],
                 )?;
             }
@@ -813,9 +849,15 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                     ev.memory_id,
                 ],
             )?;
+            // A revived memory is active again; no other memory supersedes it.
+            conn.execute(
+                "DELETE FROM memory_relations WHERE to_memory_id = ?1 AND kind = 'supersedes'",
+                params![ev.memory_id],
+            )?;
             for sid in &ev.source_ids {
                 conn.execute(
-                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id) VALUES (?1, ?2)",
+                    "INSERT OR IGNORE INTO memory_evidence (memory_id, message_id)
+                     SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE message_id = ?2)",
                     params![ev.memory_id, sid],
                 )?;
             }
@@ -823,7 +865,10 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
         EventAction::Archive => {
             let m = require_memory(conn, &ev.memory_id)?;
             match m.status {
-                MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {
+                MemoryStatus::Candidate
+                | MemoryStatus::Active
+                | MemoryStatus::Uncertain
+                | MemoryStatus::Superseded => {
                     conn.execute(
                         "UPDATE memories SET status = 'archived', previous_status = ?1,
                             forgotten_previous_status = NULL, updated_at = ?2
@@ -902,7 +947,10 @@ pub(crate) fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<(), Led
                         params![now_str, ev.memory_id],
                     )?;
                 }
-                MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {
+                MemoryStatus::Candidate
+                | MemoryStatus::Active
+                | MemoryStatus::Uncertain
+                | MemoryStatus::Superseded => {
                     conn.execute(
                         "UPDATE memories SET status = 'forgotten', previous_status = NULL,
                             forgotten_previous_status = ?1, updated_at = ?2

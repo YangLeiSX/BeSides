@@ -113,6 +113,15 @@ struct TurnMessage {
     text: String,
 }
 
+/// One evidence row as seen by the engine's conversation cursor.
+#[derive(Debug, Clone)]
+pub(crate) struct EngineRow {
+    pub(crate) rowid: i64,
+    pub(crate) message_id: String,
+    pub(crate) role: String,
+    pub(crate) content: String,
+}
+
 #[derive(Debug, Clone)]
 struct ExistingViewpoint {
     id: String,
@@ -149,6 +158,11 @@ enum Stage {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TurnRun {
+    conversation_id: String,
+    /// Rowid of the last message row covered by this pass. The cursor only
+    /// advances when the pass completes (or is skipped as trivial), so a
+    /// cancelled/failed run is retried and quick follow-up turns are never lost.
+    cursor_target: i64,
     turn: Vec<TurnMessage>,
     allowed_ids: HashSet<String>,
     user_ids: HashSet<String>,
@@ -161,24 +175,95 @@ pub(crate) struct TurnRun {
 }
 
 impl Ledger {
-    /// Start an automatic memory pass for the latest turn of `conversation_id`.
-    /// The conversation messages must already have been ingested as evidence.
-    /// Trivial acknowledgements and turns without usable text finish
-    /// immediately with `done = true`.
+    /// Start an automatic memory pass for all unprocessed complete turns of
+    /// `conversation_id` (compatibility wrapper: every ingested message counts
+    /// as part of the current transcript).
     pub fn begin_engine_turn(
         &mut self,
         conversation_id: &str,
         auto_confirm: bool,
+    ) -> Result<EngineStep, LedgerError> {
+        self.begin_engine_turn_with_transcript(conversation_id, auto_confirm, None)
+    }
+
+    /// Start a pass over the messages after the conversation's engine cursor,
+    /// restricted to `valid_ids` — the message ids of the conversation's
+    /// currently saved transcript. Messages that were edited away or replaced
+    /// by regeneration stay in the immutable evidence table, but are ignored
+    /// here so the engine never extracts from discarded branches.
+    pub fn begin_engine_turn_for_transcript(
+        &mut self,
+        conversation_id: &str,
+        auto_confirm: bool,
+        valid_ids: &HashSet<String>,
+    ) -> Result<EngineStep, LedgerError> {
+        self.begin_engine_turn_with_transcript(conversation_id, auto_confirm, Some(valid_ids))
+    }
+
+    fn begin_engine_turn_with_transcript(
+        &mut self,
+        conversation_id: &str,
+        auto_confirm: bool,
+        valid_ids: Option<&HashSet<String>>,
     ) -> Result<EngineStep, LedgerError> {
         if conversation_id.trim().is_empty() {
             return Err(LedgerError::InvalidInput(
                 "conversation_id must not be empty".into(),
             ));
         }
+        // Ensure the conversation exists so a typo/purged id is still NotFound.
         let snapshot = self.conversation_evidence(conversation_id)?;
-        let Some(turn) = latest_turn_messages(&snapshot.messages) else {
+        let _ = snapshot;
+        let cursor = self.engine_cursor_rowid(conversation_id)?;
+        let mut rows = self.engine_rows_after(conversation_id, cursor)?;
+        if let Some(valid) = valid_ids {
+            rows.retain(|m| valid.contains(&m.message_id));
+        }
+        if rows.is_empty() {
             return Ok(done_step(0));
+        }
+        // Only complete turns are processed. On the host path (`valid_ids` is
+        // given), a pending slice without any assistant — a trailing user
+        // message whose reply has not been ingested yet (e.g. the next turn was
+        // saved mid-stream while this pass was queued) — waits for a later pass
+        // without advancing the cursor. Raw user-evidence callers keep the
+        // legacy fallback and process the last pending row.
+        let end_idx = match rows.iter().rposition(|m| m.role == "assistant") {
+            Some(idx) => idx,
+            None if valid_ids.is_some() => return Ok(done_step(0)),
+            None => rows.len() - 1,
         };
+        let boundary_rowid = rows[end_idx].rowid;
+        // Regeneration keeps the user message id (behind the cursor) and
+        // appends a new assistant reply after it; pair that reply with the
+        // latest valid user turn so it is not skipped as an assistant-only
+        // slice.
+        let mut turn_rows: Vec<EngineRow> = rows[..=end_idx].to_vec();
+        if valid_ids.is_some() && !turn_rows.iter().any(|m| m.role == "user") {
+            if let Some(user_row) =
+                self.engine_last_user_row_at_or_before(conversation_id, cursor, valid_ids)?
+            {
+                turn_rows.insert(0, user_row);
+            }
+        }
+        let turn: Vec<TurnMessage> = turn_rows
+            .iter()
+            .filter(|m| {
+                (m.role == "user" || m.role == "assistant")
+                    && !m.message_id.is_empty()
+                    && m.message_id != "streaming"
+                    && !m.content.trim().is_empty()
+            })
+            .map(|m| TurnMessage {
+                id: m.message_id.clone(),
+                role: m.role.clone(),
+                text: m.content.clone(),
+            })
+            .collect();
+        if turn.is_empty() {
+            self.advance_engine_cursor(conversation_id, boundary_rowid)?;
+            return Ok(done_step(0));
+        }
         let user_text = turn
             .iter()
             .filter(|m| m.role == "user")
@@ -186,6 +271,7 @@ impl Ledger {
             .collect::<Vec<_>>()
             .join("\n");
         if !should_run_pipeline_text(&user_text) {
+            self.advance_engine_cursor(conversation_id, boundary_rowid)?;
             return Ok(done_step(0));
         }
         let allowed_ids: HashSet<String> = turn.iter().map(|m| m.id.clone()).collect();
@@ -195,6 +281,8 @@ impl Ledger {
             .map(|m| m.id.clone())
             .collect();
         let run = TurnRun {
+            conversation_id: conversation_id.to_string(),
+            cursor_target: boundary_rowid,
             turn,
             allowed_ids,
             user_ids,
@@ -214,6 +302,13 @@ impl Ledger {
             saved: 0,
             done: false,
         })
+    }
+
+    fn complete_engine_run(&self, run: &TurnRun) -> Result<(), LedgerError> {
+        if run.cursor_target > 0 {
+            self.advance_engine_cursor(&run.conversation_id, run.cursor_target)?;
+        }
+        Ok(())
     }
 
     /// Feed the raw text produced for the current job. Returns either the next
@@ -244,6 +339,7 @@ impl Ledger {
                     self.engine_runs.insert(run_id.to_string(), run);
                     return Ok(job_step(run_id, job, saved));
                 }
+                self.complete_engine_run(&run)?;
                 Ok(done_step(run.saved))
             }
             Stage::EventExtract => {
@@ -283,6 +379,7 @@ impl Ledger {
                         self.engine_runs.insert(run_id.to_string(), run);
                         return Ok(job_step(run_id, job, saved));
                     }
+                    self.complete_engine_run(&run)?;
                     return Ok(done_step(run.saved));
                 }
                 run.existing = self.active_viewpoints()?;
@@ -304,11 +401,13 @@ impl Ledger {
                     self.engine_runs.insert(run_id.to_string(), run);
                     return Ok(job_step(run_id, job, saved));
                 }
+                self.complete_engine_run(&run)?;
                 Ok(done_step(run.saved))
             }
             Stage::ThreadDigest => {
                 let decisions = parse_thread_decisions(output, &run.allowed_ids, run.threads.len());
                 self.apply_thread_decisions(&mut run, &decisions);
+                self.complete_engine_run(&run)?;
                 Ok(done_step(run.saved))
             }
         }
@@ -440,10 +539,13 @@ impl Ledger {
                 }
                 "CONTRADICT" => {
                     let Some(target) = target else { continue };
-                    let from_current_user =
-                        event.evidence.iter().any(|id| run.user_ids.contains(id));
                     let target_confirmed = target.user_explicit || target.actor == Actor::User;
-                    if from_current_user || !target_confirmed {
+                    if !target_confirmed {
+                        // Automatic extraction is inference-only: it may
+                        // replace another inferred viewpoint, but never a
+                        // statement the user explicitly confirmed. Citing a
+                        // user message in `evidence` is not proof the user
+                        // stated this contradicting claim.
                         let resolved = self.resolve_contradiction(
                             &target.id,
                             &content,
@@ -456,9 +558,8 @@ impl Ledger {
                             run.saved += 1;
                         }
                     } else {
-                        // An inference-only contradiction may not overwrite a
-                        // user-confirmed statement. Keep it as a pending
-                        // conflict candidate instead of auto-resolving.
+                        // Keep it as a pending conflict candidate instead of
+                        // auto-resolving; the user resolves it explicitly.
                         let outcome = self.propose_memory_linked(
                             CandidateInput {
                                 content,
@@ -602,29 +703,6 @@ fn job_step(run_id: &str, job: EngineJob, saved: usize) -> EngineStep {
     }
 }
 
-fn latest_turn_messages(messages: &[crate::extract::EvidenceMessage]) -> Option<Vec<TurnMessage>> {
-    let last_user = messages.iter().rposition(|m| m.role == "user")?;
-    let mut out = Vec::new();
-    for m in &messages[last_user..] {
-        if (m.role == "user" || m.role == "assistant")
-            && !m.message_id.is_empty()
-            && m.message_id != "streaming"
-            && !m.content.trim().is_empty()
-        {
-            out.push(TurnMessage {
-                id: m.message_id.clone(),
-                role: m.role.clone(),
-                text: m.content.clone(),
-            });
-        }
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
 fn fill_prompt(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = template.to_string();
     for (key, value) in vars {
@@ -647,7 +725,7 @@ fn plain_conversation(turn: &[TurnMessage]) -> String {
         .map(|m| format!("{}: {}", m.role, m.text))
         .collect::<Vec<_>>()
         .join("\n");
-    truncate_tail(&text, 8000)
+    truncate_tail(&text, 12000)
 }
 
 fn labelled_conversation(turn: &[TurnMessage]) -> String {
@@ -656,7 +734,7 @@ fn labelled_conversation(turn: &[TurnMessage]) -> String {
         .map(|m| format!("[{}] {}: {}", m.id, m.role, m.text))
         .collect::<Vec<_>>()
         .join("\n");
-    truncate_tail(&text, 8000)
+    truncate_tail(&text, 12000)
 }
 
 fn gatekeeper_job(run: &TurnRun) -> EngineJob {

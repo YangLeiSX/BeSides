@@ -222,7 +222,10 @@ fn replay_status_at(
             crate::domain::EventAction::Archive => {
                 let mut next = current;
                 match next.status {
-                    MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {
+                    MemoryStatus::Candidate
+                    | MemoryStatus::Active
+                    | MemoryStatus::Uncertain
+                    | MemoryStatus::Superseded => {
                         next.previous_status = Some(next.status);
                         next.status = MemoryStatus::Archived;
                     }
@@ -255,7 +258,10 @@ fn replay_status_at(
                         next.forgotten_previous_status = Some(MemoryStatus::Archived);
                         next.status = MemoryStatus::Forgotten;
                     }
-                    MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {
+                    MemoryStatus::Candidate
+                    | MemoryStatus::Active
+                    | MemoryStatus::Uncertain
+                    | MemoryStatus::Superseded => {
                         next.forgotten_previous_status = Some(next.status);
                         next.previous_status = None;
                         next.status = MemoryStatus::Forgotten;

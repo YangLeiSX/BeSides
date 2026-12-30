@@ -272,9 +272,9 @@ fn engine_auto_resolves_contradiction_and_keeps_old_statement_recallable() {
         .find(|m| m.content == "用户使用 Cursor")
         .expect("new statement active");
     assert_eq!(new.status, MemoryStatus::Active);
-    // A direct user statement that wins a contradiction keeps user-confirmed
-    // provenance so later inference-only contradictions cannot overwrite it.
-    assert!(new.user_explicit);
+    // Automatic extraction is inference-only: even when the event quotes a
+    // user message, it never stamps the new viewpoint as user-confirmed.
+    assert!(!new.user_explicit);
     assert_eq!(
         old.relations
             .iter()
@@ -345,13 +345,15 @@ fn engine_keeps_inference_only_contradiction_against_user_confirmed_memory_as_ca
             evidence_ids: vec!["u1".into()],
         })
         .unwrap();
-    // The event cites only the assistant message: an inference, not a direct
-    // current-user statement, so the confirmed memory stays active.
+    // The event is an inference and cites u2 (the user's question) plus a2 (the
+    // assistant's speculation). Merely citing a user message id is not proof
+    // that the user directly stated "用户喜欢狗", so the confirmed memory stays
+    // active and the contradiction remains a pending candidate.
     let step = env.drive(
         "c1",
         &[
             "<gate><user_memory>true</user_memory></gate>",
-            r#"{"events":[{"content":"助手认为用户可能更喜欢狗","evidence":["a2"]}]}"#,
+            r#"{"events":[{"content":"助手认为用户可能更喜欢狗","evidence":["a2","u2"]}]}"#,
             r#"[{"index":0,"action":"CONTRADICT","target":0,"content":"用户喜欢狗"}]"#,
             r#"{"threads":[]}"#,
         ],
@@ -383,22 +385,38 @@ fn semantic_recall_matches_without_lexical_overlap_and_ignores_stale_vectors() {
     let code_id = env.active_memory("用户使用 VS Code 编辑器", &["u1"], 0.8);
     let coffee_id = env.active_memory("用户喜欢喝咖啡", &["u2"], 0.8);
     let model = "fake-embed";
-    env.ledger
+    assert!(env
+        .ledger
         .put_embedding(
             EmbeddingOwnerKind::Memory,
             &code_id,
             model,
             vec![1.0, 0.0, 0.0],
+            &content_hash("用户使用 VS Code 编辑器"),
         )
-        .unwrap();
-    env.ledger
+        .unwrap());
+    assert!(env
+        .ledger
         .put_embedding(
             EmbeddingOwnerKind::Memory,
             &coffee_id,
             model,
             vec![0.0, 1.0, 0.0],
+            &content_hash("用户喜欢喝咖啡"),
         )
-        .unwrap();
+        .unwrap());
+    // A vector computed for an older revision is rejected instead of being
+    // stamped with the current content's hash.
+    assert!(!env
+        .ledger
+        .put_embedding(
+            EmbeddingOwnerKind::Memory,
+            &coffee_id,
+            model,
+            vec![0.0, 1.0, 0.0],
+            &content_hash("旧的内容"),
+        )
+        .unwrap());
 
     // No shared lexical terms: only the vector can surface the editor memory.
     let view = env
@@ -506,7 +524,13 @@ fn semantic_recall_keeps_superseded_statement_in_pool_with_low_confidence_tag() 
         .unwrap();
     let model = "fake-embed";
     env.ledger
-        .put_embedding(EmbeddingOwnerKind::Memory, &old_id, model, vec![1.0, 0.0])
+        .put_embedding(
+            EmbeddingOwnerKind::Memory,
+            &old_id,
+            model,
+            vec![1.0, 0.0],
+            &content_hash("用户使用 VS Code 编辑器"),
+        )
         .unwrap();
     env.ledger
         .put_embedding(
@@ -514,6 +538,7 @@ fn semantic_recall_keeps_superseded_statement_in_pool_with_low_confidence_tag() 
             &resolved.memory_id,
             model,
             vec![0.2, 1.0],
+            &content_hash("用户使用 Cursor"),
         )
         .unwrap();
 
@@ -614,7 +639,7 @@ fn reviving_a_superseded_statement_demotes_the_current_one() {
     );
     let revived_detail = env.ledger.memory_detail(&old_id).unwrap();
     assert_eq!(revived_detail.memory.status, MemoryStatus::Active);
-    assert!(revived_detail.memory.user_explicit);
+    assert!(!revived_detail.memory.user_explicit);
     assert_eq!(
         env.ledger
             .memory_detail(&current.memory_id)
@@ -626,7 +651,71 @@ fn reviving_a_superseded_statement_demotes_the_current_one() {
 }
 
 #[test]
-fn direct_user_resolution_protects_new_statement_from_inference_only_contradiction() {
+fn only_explicit_user_actions_can_supersede_confirmed_memories() {
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            ("u1", "user", "我喜欢猫"),
+            ("u2", "user", "我现在更喜欢狗了"),
+            ("a2", "assistant", "狗很可爱"),
+        ],
+    );
+    let confirmed = env
+        .ledger
+        .submit_feedback(FeedbackInput::Remember {
+            content: Some("用户喜欢猫".into()),
+            candidate_id: None,
+            scope: None,
+            valid_from: None,
+            valid_to: None,
+            evidence_ids: vec!["u1".into()],
+        })
+        .unwrap();
+    // An inferred contradiction citing a user message id still cannot
+    // overwrite a user-confirmed memory.
+    let err = env
+        .ledger
+        .resolve_contradiction(
+            &confirmed.memory_id,
+            "用户喜欢狗",
+            vec!["u2".into()],
+            vec![],
+            Actor::Extracted,
+            Some(1),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LedgerError::Conflict(_)));
+    assert_eq!(
+        env.ledger
+            .memory_detail(&confirmed.memory_id)
+            .unwrap()
+            .memory
+            .status,
+        MemoryStatus::Active
+    );
+
+    // An explicit user correction resolves it and keeps user-confirmed
+    // provenance on the new statement.
+    let resolved = env
+        .ledger
+        .resolve_contradiction(
+            &confirmed.memory_id,
+            "用户喜欢狗",
+            vec!["u2".into()],
+            vec![],
+            Actor::User,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(resolved.status, MemoryStatus::Active);
+    let new_detail = env.ledger.memory_detail(&resolved.memory_id).unwrap();
+    assert!(new_detail.memory.user_explicit);
+    assert_eq!(new_detail.memory.confidence, 1.0);
+}
+
+#[test]
+fn automatic_contradiction_resolution_never_marks_new_statement_user_explicit() {
     let mut env = Env::new();
     env.ingest(
         "t1",
@@ -648,30 +737,452 @@ fn direct_user_resolution_protects_new_statement_from_inference_only_contradicti
             Some(1),
         )
         .unwrap();
-    assert!(resolved.status == MemoryStatus::Active);
-    let new_detail = env.ledger.memory_detail(&resolved.memory_id).unwrap();
-    assert!(new_detail.memory.user_explicit);
-    // An assistant-only inference may not auto-overwrite the direct user claim.
-    let err = env
+    assert_eq!(resolved.status, MemoryStatus::Active);
+    let detail = env.ledger.memory_detail(&resolved.memory_id).unwrap();
+    assert!(!detail.memory.user_explicit);
+    assert_eq!(detail.memory.confidence, 0.6);
+}
+
+#[test]
+fn engine_tracks_cursor_across_turns_and_ignores_incomplete_or_discarded_messages() {
+    let mut env = Env::new();
+    // Turn 1 is a long-lived fact; turn 2 is a trivial ack stored before the
+    // first pass runs. Both must be processed together: the ack alone would be
+    // skipped and the fact in turn 1 would otherwise be lost forever.
+    env.ingest(
+        "t1",
+        &[
+            ("u1", "user", "我对青霉素过敏，还有过敏性鼻炎"),
+            ("a1", "assistant", "记住了"),
+        ],
+    );
+    env.ingest("t2", &[("u2", "user", "好的"), ("a2", "assistant", "嗯")]);
+    // A trailing user message whose assistant reply has not been ingested yet
+    // (next turn saved mid-stream while this pass was queued) must be left for
+    // a later pass rather than processed as a half turn.
+    env.ingest("t3", &[("u3", "user", "那平时该注意什么？")]);
+
+    let mut step = env.ledger.begin_engine_turn("c1", true).unwrap();
+    assert!(!step.done);
+    let job = step.job.clone().unwrap();
+    assert_eq!(job.label, "memory-gatekeeper");
+    assert!(job.prompt.contains("青霉素过敏"));
+    assert!(job.prompt.contains("好的"));
+    assert!(!job.prompt.contains("平时该注意什么"));
+    let run_id = step.run_id.clone().unwrap();
+    step = env
+        .ledger
+        .advance_engine_turn(&run_id, "<gate><user_memory>false</user_memory></gate>")
+        .unwrap();
+    assert_eq!(step.job.as_ref().unwrap().label, "memory-thread");
+    step = env
+        .ledger
+        .advance_engine_turn(
+            &run_id,
+            r#"{"threads":[{"action":"NEW","content":"在了解过敏注意事项","topic":"健康","open_question":"日常注意什么","state":"open","confidence":0.7,"evidence":["u1"]}]}"#,
+        )
+        .unwrap();
+    assert!(step.done);
+
+    // The completed pass advanced the cursor; a2 completes turn 3 and a new
+    // pass only sees turn 3, never re-processing turns 1-2.
+    env.ingest("t3", &[("a3", "assistant", "注意避免过敏原")]);
+    let mut step = env.ledger.begin_engine_turn("c1", true).unwrap();
+    assert!(!step.done);
+    let job = step.job.clone().unwrap();
+    assert!(!job.prompt.contains("青霉素过敏"));
+    assert!(job.prompt.contains("平时该注意什么"));
+    let run_id = step.run_id.clone().unwrap();
+    step = env
+        .ledger
+        .advance_engine_turn(&run_id, "<gate><user_memory>false</user_memory></gate>")
+        .unwrap();
+    let run_id = step.run_id.clone().unwrap();
+    let _ = env
+        .ledger
+        .advance_engine_turn(&run_id, r#"{"threads":[]}"#)
+        .unwrap();
+
+    // Editing turn 1 truncates the old tail from the saved transcript. Only
+    // valid transcript ids are eligible, so the discarded old u3/a3 branch can
+    // never be extracted.
+    env.ingest(
+        "t4",
+        &[
+            ("u1-edit", "user", "我对青霉素和头孢都过敏"),
+            ("a1-edit", "assistant", "已更新过敏史"),
+        ],
+    );
+    let valid: std::collections::HashSet<String> = ["u1-edit", "a1-edit"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let mut step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(!step.done);
+    let job = step.job.clone().unwrap();
+    assert!(job.prompt.contains("头孢"));
+    assert!(!job.prompt.contains("平时该注意什么"));
+    let run_id = step.run_id.clone().unwrap();
+    step = env
+        .ledger
+        .advance_engine_turn(&run_id, "<gate><user_memory>false</user_memory></gate>")
+        .unwrap();
+    let run_id = step.run_id.clone().unwrap();
+    let _ = env
+        .ledger
+        .advance_engine_turn(&run_id, r#"{"threads":[]}"#)
+        .unwrap();
+    // Nothing new left for this conversation.
+    let step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(step.done);
+}
+
+#[test]
+fn transcript_engine_waits_for_reply_on_trailing_user_without_advancing_cursor() {
+    use std::collections::HashSet;
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            ("u1", "user", "我对青霉素过敏"),
+            ("a1", "assistant", "记住了"),
+        ],
+    );
+    let valid: HashSet<String> = ["u1", "a1"].into_iter().map(str::to_string).collect();
+    let mut step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(!step.done);
+    let run_id = step.run_id.clone().unwrap();
+    step = env
+        .ledger
+        .advance_engine_turn(&run_id, "<gate><user_memory>false</user_memory></gate>")
+        .unwrap();
+    let run_id = step.run_id.clone().unwrap();
+    let _ = env
+        .ledger
+        .advance_engine_turn(&run_id, r#"{"threads":[]}"#)
+        .unwrap();
+
+    // Only the next user turn is saved; no assistant reply yet. The host path
+    // must leave it pending without moving the cursor.
+    env.ingest("t2", &[("u2", "user", "那平时该注意什么？")]);
+    let valid: HashSet<String> = ["u1", "a1", "u2"].into_iter().map(str::to_string).collect();
+    let step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(step.done);
+
+    // The reply arrives: the complete pair is processed now, never the bare user.
+    env.ingest("t2", &[("a2", "assistant", "避免接触过敏原")]);
+    let valid: HashSet<String> = ["u1", "a1", "u2", "a2"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(!step.done);
+    let job = step.job.clone().unwrap();
+    assert!(job.prompt.contains("那平时该注意什么"));
+    assert!(job.prompt.contains("避免接触过敏原"));
+}
+
+#[test]
+fn excluded_summary_after_cursor_is_not_processed_as_a_turn() {
+    use std::collections::HashSet;
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            ("u1", "user", "我喜欢深色主题"),
+            ("a1", "assistant", "记住了"),
+        ],
+    );
+    let valid: HashSet<String> = ["u1", "a1"].into_iter().map(str::to_string).collect();
+    let mut step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(!step.done);
+    let run_id = step.run_id.clone().unwrap();
+    step = env
+        .ledger
+        .advance_engine_turn(&run_id, "<gate><user_memory>false</user_memory></gate>")
+        .unwrap();
+    let run_id = step.run_id.clone().unwrap();
+    let _ = env
+        .ledger
+        .advance_engine_turn(&run_id, r#"{"threads":[]}"#)
+        .unwrap();
+
+    // Manual compaction appends a new harness summary (role assistant) after
+    // the cursor. The host excludes it from valid_ids, so it must not be
+    // paired with u1 and re-run the pipeline.
+    env.ingest(
+        "t2",
+        &[("s1", "assistant", "以下为此前对话的摘要：用户喜欢深色主题")],
+    );
+    let step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(step.done);
+}
+
+#[test]
+fn regenerated_assistant_is_paired_with_the_user_turn_before_the_cursor() {
+    use std::collections::HashSet;
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            ("u1", "user", "我周末喜欢去爬山"),
+            ("a1", "assistant", "挺好的"),
+        ],
+    );
+    let valid: HashSet<String> = ["u1", "a1"].into_iter().map(str::to_string).collect();
+    let mut step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(!step.done);
+    let run_id = step.run_id.clone().unwrap();
+    step = env
+        .ledger
+        .advance_engine_turn(&run_id, "<gate><user_memory>false</user_memory></gate>")
+        .unwrap();
+    let run_id = step.run_id.clone().unwrap();
+    let _ = env
+        .ledger
+        .advance_engine_turn(&run_id, r#"{"threads":[]}"#)
+        .unwrap();
+
+    // Regenerate: the user message id is unchanged (already behind the
+    // cursor); the old assistant is discarded and a new reply is appended.
+    env.ingest(
+        "t1",
+        &[("a1-regen", "assistant", "爬山对身体很好，你一般去哪里")],
+    );
+    let valid: HashSet<String> = ["u1", "a1-regen"].into_iter().map(str::to_string).collect();
+    let mut step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(!step.done);
+    let job = step.job.clone().unwrap();
+    assert!(job.prompt.contains("我周末喜欢去爬山"));
+    assert!(job.prompt.contains("爬山对身体很好"));
+    assert!(!job.prompt.contains("挺好的"));
+    let run_id = step.run_id.clone().unwrap();
+    step = env
+        .ledger
+        .advance_engine_turn(&run_id, "<gate><user_memory>false</user_memory></gate>")
+        .unwrap();
+    let run_id = step.run_id.clone().unwrap();
+    let _ = env
+        .ledger
+        .advance_engine_turn(&run_id, r#"{"threads":[]}"#)
+        .unwrap();
+    let step = env
+        .ledger
+        .begin_engine_turn_for_transcript("c1", true, &valid)
+        .unwrap();
+    assert!(step.done);
+}
+
+#[test]
+fn deduplicated_event_keeps_new_evidence_so_purging_one_conversation_keeps_the_event() {
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            ("c1u1", "user", "我最近每周健身三次"),
+            ("c1a1", "assistant", "不错"),
+        ],
+    );
+    env.ledger
+        .ingest_turn(IngestTurnInput {
+            conversation_id: "c2".into(),
+            turn_id: "c2-t1".into(),
+            messages: vec![msg("c2u1", "user", "我这周也去健身房三次了")],
+            started_at: None,
+        })
+        .unwrap();
+    let first = match env
+        .ledger
+        .propose_event(EventInput {
+            content: "用户每周健身三次".into(),
+            scope: None,
+            occurred_at: None,
+            evidence_ids: vec!["c1u1".into()],
+        })
+        .unwrap()
+    {
+        ProposeEventOutcome::Created { event_id } => event_id,
+        other => panic!("{other:?}"),
+    };
+    let second = env
+        .ledger
+        .propose_event(EventInput {
+            content: "用户每周健身三次".into(),
+            scope: None,
+            occurred_at: None,
+            evidence_ids: vec!["c2u1".into()],
+        })
+        .unwrap();
+    assert!(matches!(
+        second,
+        ProposeEventOutcome::Duplicate { existing_event_id } if existing_event_id == first
+    ));
+    env.ledger.purge_conversation("c1").unwrap();
+    let events = env.ledger.list_event_nodes(Some(10)).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].evidence_ids, vec!["c2u1".to_string()]);
+}
+
+#[test]
+fn oscillation_keeps_superseded_by_pointing_at_the_active_successor_and_clears_old_edges() {
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[
+            ("u1", "user", "我喜欢 A"),
+            ("u2", "user", "还是改成 B 吧"),
+            ("u3", "user", "再改回 A"),
+            ("u4", "user", "最后又想要 B"),
+        ],
+    );
+    let a = env.active_memory("用户喜欢 A", &["u1"], 0.8);
+    let b = env
         .ledger
         .resolve_contradiction(
-            &resolved.memory_id,
-            "用户其实喜欢猫",
-            vec!["a2".into()],
+            &a,
+            "用户喜欢 B",
+            vec!["u2".into()],
             vec![],
             Actor::Extracted,
             Some(1),
         )
-        .unwrap_err();
-    assert!(matches!(err, LedgerError::Conflict(_)));
+        .unwrap()
+        .memory_id;
+    // B -> A
+    let a_again = env
+        .ledger
+        .resolve_contradiction(
+            &b,
+            "用户喜欢 A",
+            vec!["u3".into()],
+            vec![],
+            Actor::Extracted,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(a_again.memory_id, a);
+    // A -> B again: the old B -> A edge must not linger as a cycle, and the
+    // revived A must not keep claiming it is superseded.
+    let b_again = env
+        .ledger
+        .resolve_contradiction(
+            &a,
+            "用户喜欢 B",
+            vec!["u4".into()],
+            vec![],
+            Actor::Extracted,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(b_again.memory_id, b);
+    let detail_a = env.ledger.memory_detail(&a).unwrap();
+    assert_eq!(detail_a.memory.status, MemoryStatus::Superseded);
     assert_eq!(
-        env.ledger
-            .memory_detail(&resolved.memory_id)
-            .unwrap()
-            .memory
-            .status,
+        detail_a
+            .relations
+            .iter()
+            .filter(|r| r.kind == RelationKind::Supersedes)
+            .count(),
+        1,
+        "only the live supersedes edge should remain: {:?}",
+        detail_a.relations
+    );
+    assert_eq!(
+        detail_a
+            .relations
+            .iter()
+            .find(|r| r.kind == RelationKind::Supersedes)
+            .map(|r| r.from_memory_id.clone()),
+        Some(b.clone())
+    );
+    let detail_b = env.ledger.memory_detail(&b).unwrap();
+    assert_eq!(detail_b.memory.status, MemoryStatus::Active);
+    // B may still be the source of the live edge to A, but no edge may point
+    // at the active B claiming something supersedes it.
+    assert!(!detail_b
+        .relations
+        .iter()
+        .any(|r| r.kind == RelationKind::Supersedes && r.to_memory_id == b));
+    let view = env.ledger.recall(q("喜欢")).unwrap();
+    let former = view
+        .items
+        .iter()
+        .find(|item| item.memory_id == a)
+        .expect("former belief recalled");
+    assert_eq!(former.superseded_by.as_deref(), Some(b.as_str()));
+}
+
+#[test]
+fn superseded_beliefs_can_be_archived_forgotten_and_restored() {
+    let mut env = Env::new();
+    env.ingest(
+        "t1",
+        &[("u1", "user", "我喜欢 A"), ("u2", "user", "现在喜欢 B")],
+    );
+    let a = env.active_memory("用户喜欢 A", &["u1"], 0.8);
+    let b = env
+        .ledger
+        .resolve_contradiction(
+            &a,
+            "用户喜欢 B",
+            vec!["u2".into()],
+            vec![],
+            Actor::Extracted,
+            Some(1),
+        )
+        .unwrap()
+        .memory_id;
+    assert_eq!(
+        env.ledger.archive(&a, Some("cleanup")).unwrap().status,
+        MemoryStatus::Archived
+    );
+    // Restoring an archived former belief returns it to Superseded, not Active.
+    assert_eq!(
+        env.ledger.restore(&a).unwrap().status,
+        MemoryStatus::Superseded
+    );
+    assert_eq!(
+        env.ledger.forget(&a).unwrap().status,
+        MemoryStatus::Forgotten
+    );
+    assert_eq!(
+        env.ledger.restore(&a).unwrap().status,
+        MemoryStatus::Superseded
+    );
+    // The active successor is untouched and still recalled.
+    assert_eq!(
+        env.ledger.memory_detail(&b).unwrap().memory.status,
         MemoryStatus::Active
     );
+    let view = env.ledger.recall(q("喜欢")).unwrap();
+    assert!(view.items.iter().any(|item| item.memory_id == b));
 }
 
 #[test]

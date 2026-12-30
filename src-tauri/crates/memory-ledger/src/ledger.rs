@@ -15,7 +15,7 @@ use crate::domain::{
     MemoryVersion, ProposeEventOutcome, ProposeOutcome, RecallQuery, RelationKind, Scope,
     SemanticQuery, ThreadState, ThreadUpdateInput,
 };
-use crate::engine::TurnRun;
+use crate::engine::{EngineRow, TurnRun};
 use crate::error::LedgerError;
 use crate::extract::{ConversationSnapshot, EvidenceMessage};
 use crate::recall;
@@ -305,6 +305,20 @@ impl Ledger {
         })
     }
 
+    /// Ids of every message already ingested for this conversation. Hosts use
+    /// it to skip unchanged messages instead of re-ingesting the whole
+    /// transcript on every save (immutable evidence never needs updates).
+    pub fn existing_message_ids(
+        &self,
+        conversation_id: &str,
+    ) -> Result<std::collections::HashSet<String>, LedgerError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT message_id FROM messages WHERE conversation_id = ?1")?;
+        let rows = stmt.query_map([conversation_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<std::collections::HashSet<_>, _>>()?)
+    }
+
     // ------------------------------------------------------------------
     // Event plumbing
     // ------------------------------------------------------------------
@@ -401,6 +415,22 @@ impl Ledger {
             )
             .optional()?;
         if let Some(existing_event_id) = existing {
+            // Deduplication must not drop this occurrence's evidence: the event
+            // survives only while at least one quoted message survives, so a
+            // repeated statement in another conversation has to stay linked.
+            let now_str = store::format_ts(now);
+            let tx = self.conn.transaction()?;
+            for message_id in &input.evidence_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO event_evidence (event_id, message_id) VALUES (?1, ?2)",
+                    params![existing_event_id, message_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE event_nodes SET updated_at = ?1 WHERE event_id = ?2",
+                params![now_str, existing_event_id],
+            )?;
+            tx.commit()?;
             return Ok(ProposeEventOutcome::Duplicate { existing_event_id });
         }
         let event_id = Uuid::now_v7().to_string();
@@ -1185,10 +1215,11 @@ impl Ledger {
     /// instead of creating a duplicate, and the current opposing viewpoint is
     /// superseded in turn.
     ///
-    /// Searches/agent-inferred contradictions may not overwrite a user-confirmed
-    /// memory unless the evidence includes a direct user message; a direct user
-    /// statement always wins. This keeps auto-resolution safe while removing
-    /// confirmation prompts from the normal path.
+    /// Automatic (extracted) contradictions may not overwrite a user-confirmed
+    /// memory; only an explicit user action (`Actor::User`) can. Merely citing
+    /// a user message as evidence is not proof that the user stated the
+    /// contradicting claim, so it no longer bypasses the guard or marks the new
+    /// viewpoint `user_explicit`.
     pub fn resolve_contradiction(
         &mut self,
         target_memory_id: &str,
@@ -1241,13 +1272,10 @@ impl Ledger {
             });
         }
         ensure_messages_exist(&self.conn, &evidence_ids)?;
-        let direct_user_evidence = evidence_contains_user_message(&self.conn, &evidence_ids)?;
-        if (target.user_explicit || target.established_actor == Actor::User)
-            && actor != Actor::User
-            && !direct_user_evidence
+        if (target.user_explicit || target.established_actor == Actor::User) && actor != Actor::User
         {
             return Err(LedgerError::Conflict(format!(
-                "memory {target_memory_id} was confirmed by the user and requires a direct user statement to supersede"
+                "memory {target_memory_id} was confirmed by the user and requires an explicit user action to supersede"
             )));
         }
         let normalized = normalize_content(&content);
@@ -1264,14 +1292,8 @@ impl Ledger {
                 "content matches forgotten memory {forgotten}; explicit user remember is required"
             )));
         }
-        let user_origin = actor == Actor::User || direct_user_evidence;
-        let effective_confidence = if actor == Actor::User {
-            1.0
-        } else if direct_user_evidence {
-            0.8
-        } else {
-            0.6
-        };
+        let user_origin = actor == Actor::User;
+        let effective_confidence = if actor == Actor::User { 1.0 } else { 0.6 };
         let decayed_confidence = (target.confidence * 0.25).clamp(0.05, 1.0);
 
         // Reuse an existing current-version memory with the same normalized
@@ -1441,7 +1463,10 @@ impl Ledger {
         let m = store::require_memory(&self.conn, memory_id)?;
         match m.status {
             MemoryStatus::Archived => return self.feedback_result(memory_id, "archive", None),
-            MemoryStatus::Candidate | MemoryStatus::Active | MemoryStatus::Uncertain => {}
+            MemoryStatus::Candidate
+            | MemoryStatus::Active
+            | MemoryStatus::Uncertain
+            | MemoryStatus::Superseded => {}
             other => {
                 return Err(LedgerError::InvalidTransition(format!(
                     "cannot archive memory {memory_id} in status {}",
@@ -1538,13 +1563,8 @@ impl Ledger {
             MemoryStatus::Candidate
             | MemoryStatus::Active
             | MemoryStatus::Uncertain
-            | MemoryStatus::Archived => {}
-            other => {
-                return Err(LedgerError::InvalidTransition(format!(
-                    "cannot forget memory {memory_id} in status {}",
-                    other.as_str()
-                )))
-            }
+            | MemoryStatus::Archived
+            | MemoryStatus::Superseded => {}
         }
         self.commit_drafts(vec![EventDraft {
             memory_id: memory_id.to_string(),
@@ -1791,20 +1811,28 @@ impl Ledger {
         Ok(out)
     }
 
-    /// Store a host-computed vector for a memory or event. The ledger hashes
-    /// the current content itself, so a caller cannot attach a vector for an
-    /// outdated revision.
+    /// Store a host-computed vector for a memory or event. `expected_hash` is
+    /// the `content_hash` of the text that was actually embedded (taken from
+    /// `pending_embeddings`). If the content changed while the embedding call
+    /// was in flight the write is rejected and `Ok(false)` is returned, so a
+    /// stale vector is never stamped with the newer content's hash.
     pub fn put_embedding(
         &mut self,
         owner_kind: EmbeddingOwnerKind,
         owner_id: &str,
         model: &str,
         vector: Vec<f32>,
-    ) -> Result<(), LedgerError> {
+        expected_hash: &str,
+    ) -> Result<bool, LedgerError> {
         let model = model.trim();
         if model.is_empty() {
             return Err(LedgerError::InvalidInput(
                 "embedding model must not be empty".into(),
+            ));
+        }
+        if expected_hash.trim().is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "expected content hash must not be empty".into(),
             ));
         }
         if vector.is_empty() {
@@ -1818,14 +1846,19 @@ impl Ledger {
             ));
         }
         let content = match owner_kind {
-            EmbeddingOwnerKind::Memory => store::current_content(&self.conn, owner_id)?,
-            EmbeddingOwnerKind::Event => {
-                let node = store::load_event_node(&self.conn, owner_id)?
-                    .ok_or_else(|| LedgerError::NotFound(format!("event {owner_id}")))?;
-                node.content
-            }
+            EmbeddingOwnerKind::Memory => match store::current_content_opt(&self.conn, owner_id)? {
+                Some(content) => content,
+                None => return Ok(false),
+            },
+            EmbeddingOwnerKind::Event => match store::load_event_node(&self.conn, owner_id)? {
+                Some(node) => node.content,
+                None => return Ok(false),
+            },
         };
         let hash = store::content_hash(&content);
+        if hash != expected_hash {
+            return Ok(false);
+        }
         let now = store::format_ts(self.clock.now());
         store::store_embedding(
             &self.conn,
@@ -1835,7 +1868,99 @@ impl Ledger {
             &hash,
             &vector,
             &now,
-        )
+        )?;
+        Ok(true)
+    }
+
+    // ------------------------------------------------------------------
+    // Host-driven engine cursor helpers
+    // ------------------------------------------------------------------
+
+    pub(crate) fn engine_cursor_rowid(&self, conversation_id: &str) -> Result<i64, LedgerError> {
+        let rowid: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT last_rowid FROM engine_cursors WHERE conversation_id = ?1",
+                [conversation_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(rowid.unwrap_or(0))
+    }
+
+    pub(crate) fn engine_rows_after(
+        &self,
+        conversation_id: &str,
+        after_rowid: i64,
+    ) -> Result<Vec<EngineRow>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, message_id, role, content FROM messages
+             WHERE conversation_id = ?1 AND rowid > ?2
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id, after_rowid], |r| {
+            Ok(EngineRow {
+                rowid: r.get(0)?,
+                message_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Latest non-empty user row at or before `rowid` (optionally restricted to
+    /// `valid_ids`), used to pair a regenerated assistant reply that arrived
+    /// after the engine cursor with the user turn already behind it.
+    pub(crate) fn engine_last_user_row_at_or_before(
+        &self,
+        conversation_id: &str,
+        rowid: i64,
+        valid_ids: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Option<EngineRow>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, message_id, role, content FROM messages
+             WHERE conversation_id = ?1 AND rowid <= ?2 AND role = 'user'
+             ORDER BY rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id, rowid], |r| {
+            Ok(EngineRow {
+                rowid: r.get(0)?,
+                message_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            if row.message_id == "streaming" || row.content.trim().is_empty() {
+                continue;
+            }
+            if let Some(valid) = valid_ids {
+                if !valid.contains(&row.message_id) {
+                    continue;
+                }
+            }
+            return Ok(Some(row));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn advance_engine_cursor(
+        &self,
+        conversation_id: &str,
+        rowid: i64,
+    ) -> Result<(), LedgerError> {
+        let now = store::format_ts(self.clock.now());
+        self.conn.execute(
+            "INSERT INTO engine_cursors (conversation_id, last_rowid, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+                last_rowid = MAX(last_rowid, excluded.last_rowid),
+                updated_at = excluded.updated_at",
+            params![conversation_id, rowid, now],
+        )?;
+        Ok(())
     }
 
     pub fn embedding_stats(&self, model: &str) -> Result<EmbeddingStats, LedgerError> {
@@ -2346,25 +2471,6 @@ fn count_active_contradictions_excluding(
         |r| r.get(0),
     )?;
     Ok(count)
-}
-
-fn evidence_contains_user_message(
-    conn: &Connection,
-    evidence_ids: &[String],
-) -> Result<bool, LedgerError> {
-    for id in evidence_ids {
-        let role: Option<String> = conn
-            .query_row(
-                "SELECT role FROM messages WHERE message_id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if role.as_deref() == Some("user") {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn find_duplicate_excluding(

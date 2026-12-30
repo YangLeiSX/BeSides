@@ -782,8 +782,8 @@ fn resolve_contradiction_keeps_old_statement_recallable_as_low_confidence_histor
     assert_eq!(historical_old.status, MemoryStatus::Active);
     assert!(!old_as_of.items.iter().any(|item| item.memory_id == new_id));
 
-    // A direct user-confirmed memory can be replaced by a direct user
-    // statement, but not by an assistant-only inference.
+    // A user-confirmed memory can only be replaced by an explicit user action;
+    // automatic extraction stays blocked even when it cites user message ids.
     let explicit = env
         .ledger
         .submit_feedback(FeedbackInput::Remember {
@@ -795,18 +795,20 @@ fn resolve_contradiction_keeps_old_statement_recallable_as_low_confidence_histor
             evidence_ids: vec!["m1".into()],
         })
         .unwrap();
-    let err = env
-        .ledger
-        .resolve_contradiction(
-            &explicit.memory_id,
-            "用户喜欢狗",
-            vec!["m3".into()],
-            vec![],
-            Actor::Extracted,
-            Some(1),
-        )
-        .unwrap_err();
-    assert!(matches!(err, LedgerError::Conflict(_)));
+    for evidence in [vec!["m3".to_string()], vec!["m2".to_string()]] {
+        let err = env
+            .ledger
+            .resolve_contradiction(
+                &explicit.memory_id,
+                "用户喜欢狗",
+                evidence,
+                vec![],
+                Actor::Extracted,
+                Some(1),
+            )
+            .unwrap_err();
+        assert!(matches!(err, LedgerError::Conflict(_)), "got {err:?}");
+    }
     let ok = env
         .ledger
         .resolve_contradiction(
@@ -814,11 +816,13 @@ fn resolve_contradiction_keeps_old_statement_recallable_as_low_confidence_histor
             "用户喜欢狗",
             vec!["m2".into()],
             vec![],
-            Actor::Extracted,
+            Actor::User,
             Some(1),
         )
         .unwrap();
     assert_eq!(ok.status, MemoryStatus::Active);
+    let ok_detail = env.ledger.memory_detail(&ok.memory_id).unwrap();
+    assert!(ok_detail.memory.user_explicit);
     assert_eq!(
         env.ledger
             .memory_detail(&explicit.memory_id)

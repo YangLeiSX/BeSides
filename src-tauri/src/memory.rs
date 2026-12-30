@@ -5,6 +5,7 @@
 //! lives in its own SQLite file (`memory-ledger.db`) so its `conversations` /
 //! `memories` tables never collide with the legacy BeSides app schema.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -17,7 +18,7 @@ use memory_ledger::{
 };
 use serde_json::Value;
 
-use crate::store::LegacyMemory;
+use crate::store::{LegacyMemory, Store};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LegacyMigrationOutcome {
@@ -58,6 +59,16 @@ impl MemoryState {
             .lock()
             .map(|guard| guard.is_some())
             .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conversation_evidence_for_test(&self, conversation_id: &str) -> Option<usize> {
+        let guard = self.ledger.lock().ok()?;
+        let ledger = guard.as_ref()?;
+        ledger
+            .conversation_evidence(conversation_id)
+            .ok()
+            .map(|snapshot| snapshot.messages.len())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<Ledger>>, String> {
@@ -182,6 +193,7 @@ pub fn migrate_legacy_memories(
             Err(LedgerError::Duplicate(existing_id)) => {
                 match ensure_legacy_status(ledger, &existing_id, status) {
                     Ok(true) => outcome.migrated += 1,
+                    // Already in the desired status: nothing to migrate, not a failure.
                     Ok(false) => {}
                     Err(err) => {
                         outcome.failed += 1;
@@ -239,23 +251,37 @@ fn ensure_legacy_status(
     }
     match status {
         MemoryStatus::Archived => match current {
-            MemoryStatus::Active | MemoryStatus::Candidate | MemoryStatus::Uncertain => {
+            MemoryStatus::Active
+            | MemoryStatus::Candidate
+            | MemoryStatus::Uncertain
+            | MemoryStatus::Superseded => {
                 ledger.archive(memory_id, Some("legacy migration"))?;
                 Ok(true)
             }
-            _ => Ok(false),
+            other => Err(LedgerError::InvalidTransition(format!(
+                "legacy archived memory {memory_id} is currently {} and cannot be archived",
+                other.as_str()
+            ))),
         },
         MemoryStatus::Forgotten => match current {
             MemoryStatus::Active
             | MemoryStatus::Candidate
             | MemoryStatus::Uncertain
-            | MemoryStatus::Archived => {
+            | MemoryStatus::Archived
+            | MemoryStatus::Superseded => {
                 ledger.forget(memory_id)?;
                 Ok(true)
             }
-            _ => Ok(false),
+            other => Err(LedgerError::InvalidTransition(format!(
+                "legacy forgotten memory {memory_id} is currently {} and cannot be forgotten",
+                other.as_str()
+            ))),
         },
-        _ => Ok(false),
+        _ => Err(LedgerError::InvalidTransition(format!(
+            "legacy memory {memory_id} is currently {} but the source row is {}; manual review required",
+            current.as_str(),
+            status.as_str()
+        ))),
     }
 }
 
@@ -292,12 +318,28 @@ pub fn ingest_conversation_json(
     let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(json_text) else {
         return 0;
     };
-    let mut turn_id = "turn-start".to_string();
+    // Skip messages already in immutable evidence (one indexed SELECT instead
+    // of re-parsing/cloning and re-ingesting the whole transcript on each save).
+    let existing = ledger
+        .existing_message_ids(conversation_id)
+        .unwrap_or_default();
+    // A conversation may open with assistant messages (a compaction summary or
+    // an interrupted first turn). Scope the fallback turn id to this
+    // conversation so it cannot collide with another conversation's rows in
+    // `turns` (turn_id is a global primary key).
+    let mut turn_id = format!("turn-start-{conversation_id}");
     let mut inserted = 0usize;
-    for message in messages {
+    for message in &messages {
         let Some(id) = message.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if existing.contains(id) {
+            // Keep the turn anchor aligned even when old messages are skipped.
+            if message.get("role").and_then(Value::as_str) == Some("user") {
+                turn_id = format!("turn-{id}");
+            }
+            continue;
+        }
         let role = match message.get("role").and_then(Value::as_str) {
             Some("system") => "system",
             Some("assistant") => "assistant",
@@ -307,11 +349,12 @@ pub fn ingest_conversation_json(
         if role == "user" {
             turn_id = format!("turn-{id}");
         }
-        let parts = message
+        // Borrow the parts slice: no deep clone of base64 image data URLs.
+        let parts: &[Value] = message
             .get("parts")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let created_at = message
             .get("createdAt")
             .and_then(Value::as_i64)
@@ -319,9 +362,9 @@ pub fn ingest_conversation_json(
         let input = MessageInput {
             message_id: id.to_string(),
             role: role.to_string(),
-            content: message_text(&parts),
-            tool_calls: collect_parts(&parts, "tool_call"),
-            tool_results: collect_parts(&parts, "tool_result"),
+            content: message_text(parts),
+            tool_calls: collect_parts(parts, "tool_call"),
+            tool_results: collect_parts(parts, "tool_result"),
             created_at,
         };
         // One message per call: an edited/duplicate old message cannot roll
@@ -493,18 +536,66 @@ pub async fn memory_ledger_recall(
     .map_err(|e| e.to_string())?
 }
 
+/// Message ids present in the conversation's currently saved transcript.
+/// Used to keep the engine from extracting discarded edit/regeneration branches
+/// that remain in the append-only evidence table.
+pub(crate) fn conversation_valid_message_ids(json_text: &str) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(json_text) else {
+        return ids;
+    };
+    for message in messages {
+        // Compaction summaries are harness-generated assistant text, not a
+        // real turn: if a summary lands after the engine cursor it must not be
+        // paired with the previous user message and re-run the pipeline.
+        if message.get("kind").and_then(Value::as_str) == Some("summary") {
+            continue;
+        }
+        if let Some(id) = message.get("id").and_then(Value::as_str) {
+            if !id.is_empty() {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
 #[tauri::command]
 pub async fn memory_ledger_begin_turn(
     state: tauri::State<'_, Arc<MemoryState>>,
+    store: tauri::State<'_, Arc<Store>>,
     conversation_id: String,
     auto_confirm: Option<bool>,
 ) -> Result<EngineStep, String> {
     let state = state.inner().clone();
+    let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let done = EngineStep {
+            run_id: None,
+            job: None,
+            saved: 0,
+            done: true,
+        };
+        let Some(json) = store
+            .conversation_json(&conversation_id, false)
+            .map_err(|e| e.to_string())?
+        else {
+            // Trashed or missing conversations have no active transcript to
+            // process; never extract memories from deleted chats.
+            return Ok(done);
+        };
+        let valid_ids = conversation_valid_message_ids(&json);
+        if valid_ids.is_empty() {
+            return Ok(done);
+        }
         let mut guard = state.lock()?;
         let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
         ledger
-            .begin_engine_turn(&conversation_id, auto_confirm.unwrap_or(true))
+            .begin_engine_turn_for_transcript(
+                &conversation_id,
+                auto_confirm.unwrap_or(true),
+                &valid_ids,
+            )
             .map_err(|e| e.to_string())
     })
     .await
@@ -569,13 +660,20 @@ pub async fn memory_ledger_put_embedding(
     owner_id: String,
     model: String,
     vector: Vec<f32>,
-) -> Result<(), String> {
+    expected_content_hash: String,
+) -> Result<bool, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut guard = state.lock()?;
         let ledger = guard.as_mut().ok_or_else(|| state.unavailable())?;
         ledger
-            .put_embedding(owner_kind, &owner_id, &model, vector)
+            .put_embedding(
+                owner_kind,
+                &owner_id,
+                &model,
+                vector,
+                &expected_content_hash,
+            )
             .map_err(|e| e.to_string())
     })
     .await
@@ -739,7 +837,9 @@ pub async fn memory_ledger_supersede(
                 &content,
                 evidence_ids,
                 event_ids,
-                Actor::Extracted,
+                // This command is the explicit user-initiated correction path;
+                // automatic extraction goes through the engine, not here.
+                Actor::User,
                 expected_version,
             )
             .map_err(|e| e.to_string())
@@ -1054,6 +1154,36 @@ mod tests {
         assert_eq!(snapshot.messages[2].turn_id, "turn-u2");
         // Idempotent re-save inserts nothing new.
         assert_eq!(ingest_conversation_json(&mut ledger, "conv-1", json), 0);
+    }
+
+    #[test]
+    fn fallback_turn_ids_are_scoped_per_conversation_so_summaries_all_ingest() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        // Compacted transcripts start with an assistant summary (no leading user).
+        let a = r#"[{"id":"sa","role":"assistant","kind":"summary","parts":[{"type":"text","text":"摘要 A"}],"createdAt":1766400000000}]"#;
+        let b = r#"[{"id":"sb","role":"assistant","kind":"summary","parts":[{"type":"text","text":"摘要 B"}],"createdAt":1766400001000}]"#;
+        assert_eq!(ingest_conversation_json(&mut ledger, "conv-a", a), 1);
+        assert_eq!(ingest_conversation_json(&mut ledger, "conv-b", b), 1);
+        assert_eq!(
+            ledger.conversation_evidence("conv-a").unwrap().messages[0].message_id,
+            "sa"
+        );
+        assert_eq!(
+            ledger.conversation_evidence("conv-b").unwrap().messages[0].message_id,
+            "sb"
+        );
+    }
+
+    #[test]
+    fn valid_message_ids_ignore_malformed_rows_and_keep_transcript_ids() {
+        let ids = conversation_valid_message_ids(
+            r#"[{"id":"u1","role":"user","parts":[]},{"id":"a1","role":"assistant","parts":[]},{"id":"s1","role":"assistant","kind":"summary","parts":[]},{"id":5}]"#,
+        );
+        assert!(ids.contains("u1"));
+        assert!(ids.contains("a1"));
+        assert!(!ids.contains("s1"), "compaction summaries are not a turn");
+        assert_eq!(ids.len(), 2);
+        assert!(conversation_valid_message_ids("not json").is_empty());
     }
 
     #[test]
