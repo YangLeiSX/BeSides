@@ -4,15 +4,15 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 #[cfg(any(not(target_os = "android"), test))]
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(any(not(target_os = "android"), test))]
 use std::path::PathBuf;
-use std::process::{Child, ChildStdout};
+use std::process::{Child, ChildStdin, ChildStdout};
 #[cfg(any(not(target_os = "android"), test))]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +20,14 @@ use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Hard caps for untrusted server output so a hostile/buggy MCP server cannot
+/// exhaust the app's memory before its timeout fires.
+const MAX_MCP_HTTP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOOL_LIST_PAGES: usize = 50;
+
 static NEXT_ID: AtomicI64 = AtomicI64::new(10);
+static NEXT_CHILD_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -56,16 +63,43 @@ pub struct ToolInfo {
     pub remote_name: String,
 }
 
+/// One live STDIO child. The stdin handle has its own lock so writing a large
+/// JSON-RPC request never holds the global `children` map lock (and therefore
+/// cannot deadlock `evict`/`Exit`, which only touch the map).
+pub struct ChildEntry {
+    pub(crate) child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    generation: u64,
+    /// Fingerprint of the command/args/env this child was spawned with, so a
+    /// saved configuration change can never reuse a process from the old env.
+    config_key: String,
+}
+
+pub struct Waiter {
+    server_id: String,
+    generation: u64,
+    tx: mpsc::Sender<Value>,
+}
+
 #[derive(Default)]
 pub struct McpState {
     pub servers: Mutex<HashMap<String, ServerConfig>>,
-    pub children: Mutex<HashMap<String, Child>>,
+    pub children: Arc<Mutex<HashMap<String, ChildEntry>>>,
     /// JSON-RPC id -> one-shot receiver. A dedicated reader thread per child
     /// dispatches responses so concurrent calls never share a stdout lock.
-    pub waiters: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>>,
+    pub waiters: Arc<Mutex<HashMap<i64, Waiter>>>,
     pub sessions: Mutex<HashMap<String, String>>,
-    pub initialized: Mutex<HashSet<String>>,
+    /// server id -> runtime epoch in which `initialize` completed. A mark is
+    /// only valid while the server's epoch still matches, so a runtime reset
+    /// (config save/evict, child respawn, expired HTTP session) during the
+    /// handshake can never leave a half-initialized connection marked ready.
+    pub initialized: Arc<Mutex<HashMap<String, u64>>>,
+    /// Per-server runtime epoch, bumped on every transport reset.
+    pub epochs: Mutex<HashMap<String, u64>>,
     pub versions: Mutex<HashMap<String, String>>,
+    /// Per-server handshake lock so concurrent list/call requests do not send
+    /// two `initialize` handshakes at once.
+    pub(crate) init_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 /// macOS GUI apps inherit launchd's minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`),
@@ -166,16 +200,52 @@ fn spawn_stdio(command: &str, args: &[String], env: &HashMap<String, String>) ->
 }
 
 /// Read one child's stdout forever, routing responses to their waiting callers.
-fn spawn_reader(stdout: ChildStdout, waiters: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>>) {
+/// On EOF/error/oversized line the reader marks this exact child generation as
+/// dead (removing it from `children`/`initialized` and dropping its waiters so
+/// pending calls fail fast instead of waiting out a 600s timeout).
+fn spawn_reader(
+    stdout: ChildStdout,
+    server_id: String,
+    generation: u64,
+    waiters: Arc<Mutex<HashMap<i64, Waiter>>>,
+    children: Arc<Mutex<HashMap<String, ChildEntry>>>,
+    initialized: Arc<Mutex<HashMap<String, u64>>>,
+) {
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut buf = Vec::new();
+            // Bounded read: at most MAX + 1 bytes per line, so a child that
+            // never emits a newline cannot allocate unbounded memory.
+            let read = (&mut reader)
+                .take(MAX_STDIO_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut buf);
+            let n = match read {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n > MAX_STDIO_LINE_BYTES {
+                eprintln!("[mcp] stdio line from server {server_id} exceeded size limit");
+                break;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
             if let Some(id) = value.get("id").and_then(|v| v.as_i64()) {
-                let sender = waiters.lock().ok().and_then(|mut map| map.remove(&id));
+                let sender = waiters.lock().ok().and_then(|mut map| {
+                    let ours = map
+                        .get(&id)
+                        .is_some_and(|w| w.server_id == server_id && w.generation == generation);
+                    if ours {
+                        map.remove(&id).map(|w| w.tx)
+                    } else {
+                        None
+                    }
+                });
                 if let Some(sender) = sender {
                     let _ = sender.send(value);
                 }
@@ -183,7 +253,49 @@ fn spawn_reader(stdout: ChildStdout, waiters: Arc<Mutex<HashMap<i64, mpsc::Sende
             // Requests/notifications initiated by the server have no matching
             // waiter and are ignored; the client never sends them a response.
         }
+        // Only clean up if this generation is still the registered child; a
+        // newer respawned child must not be torn down by a late old reader.
+        let removed = children.lock().ok().and_then(|mut map| {
+            if map.get(&server_id).map(|c| c.generation) == Some(generation) {
+                map.remove(&server_id)
+            } else {
+                None
+            }
+        });
+        if let Some(mut entry) = removed {
+            // Reap the exited child outside the map lock: on Unix dropping a
+            // Child without wait() leaves a zombie process behind.
+            let _ = entry.child.kill();
+            let _ = entry.child.wait();
+            if let Ok(mut set) = initialized.lock() {
+                set.remove(&server_id);
+            }
+        }
+        if let Ok(mut map) = waiters.lock() {
+            map.retain(|_, w| !(w.server_id == server_id && w.generation == generation));
+        }
     });
+}
+
+fn read_http_text(mut response: reqwest::blocking::Response, limit: usize) -> Result<String> {
+    if let Some(length) = response.content_length() {
+        if length > limit as u64 {
+            return Err(anyhow!("MCP HTTP 响应超过大小上限（{limit} 字节）"));
+        }
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = response.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > limit {
+            return Err(anyhow!("MCP HTTP 响应超过大小上限（{limit} 字节）"));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8(out).map_err(|e| anyhow!("MCP HTTP 响应不是有效 UTF-8：{e}"))
 }
 
 pub fn parse_sse_data(text: &str) -> Vec<Value> {
@@ -227,17 +339,217 @@ fn parse_response(text: &str, id: i64, is_http: bool) -> Result<Value> {
         })
 }
 
+fn current_server(state: &McpState, cfg: &ServerConfig) -> Result<ServerConfig> {
+    let map = state.servers.lock().map_err(|_| anyhow!("lock poisoned"))?;
+    map.get(&cfg.id)
+        .cloned()
+        .ok_or_else(|| anyhow!("MCP server {} is no longer configured", cfg.id))
+}
+
+/// Return the live child for `cfg`, respawning when the previous process has
+/// exited. A respawn clears the stale `initialized` mark so the handshake runs
+/// again; a dead child is removed instead of being reused forever.
+fn stdio_config_key(command: &str, args: &[String], env: &HashMap<String, String>) -> String {
+    let mut env_pairs: Vec<(&String, &String)> = env.iter().collect();
+    env_pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let mut key = String::from(command);
+    for arg in args {
+        key.push('\u{1f}');
+        key.push_str(arg);
+    }
+    for (name, value) in env_pairs {
+        key.push('\u{1e}');
+        key.push_str(name);
+        key.push('=');
+        key.push_str(value);
+    }
+    format!("{:016x}", fnv1a64(&key))
+}
+
+/// Current runtime epoch for a server's transport state (child process / HTTP
+/// session). Reset helpers bump it so an in-flight handshake can detect that
+/// the state it initialized was replaced before it marks the server ready.
+fn runtime_epoch(state: &McpState, id: &str) -> u64 {
+    state
+        .epochs
+        .lock()
+        .ok()
+        .and_then(|map| map.get(id).copied())
+        .unwrap_or(0)
+}
+
+/// Invalidate any `initialized` mark and advance the runtime epoch.
+fn reset_initialized(state: &McpState, id: &str) {
+    if let Ok(mut epochs) = state.epochs.lock() {
+        let entry = epochs.entry(id.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+    if let Ok(mut initialized) = state.initialized.lock() {
+        initialized.remove(id);
+    }
+}
+
+fn is_initialized(state: &McpState, id: &str) -> bool {
+    let Ok(epochs) = state.epochs.lock() else {
+        return false;
+    };
+    let epoch = epochs.get(id).copied().unwrap_or(0);
+    let Ok(initialized) = state.initialized.lock() else {
+        return false;
+    };
+    initialized.get(id).copied() == Some(epoch)
+}
+
+/// Mark initialized only if no transport reset happened since the handshake
+/// started (epoch still matches). Returns whether the mark was recorded.
+fn mark_initialized(state: &McpState, id: &str, handshake_epoch: u64) -> bool {
+    let Ok(epochs) = state.epochs.lock() else {
+        return false;
+    };
+    if epochs.get(id).copied().unwrap_or(0) != handshake_epoch {
+        return false;
+    }
+    let Ok(mut initialized) = state.initialized.lock() else {
+        return false;
+    };
+    initialized.insert(id.to_string(), handshake_epoch);
+    true
+}
+
+fn ensure_stdio_child(
+    state: &McpState,
+    cfg: &ServerConfig,
+) -> Result<(Arc<Mutex<ChildStdin>>, u64)> {
+    let Transport::Stdio { command, args, env } = &cfg.transport else {
+        return Err(anyhow!("MCP server {} is not a STDIO transport", cfg.id));
+    };
+    let config_key = stdio_config_key(command, args, env);
+    let mut children = state
+        .children
+        .lock()
+        .map_err(|_| anyhow!("children lock poisoned"))?;
+    let reuse = children.get_mut(&cfg.id).and_then(|entry| {
+        if entry.config_key == config_key && matches!(entry.child.try_wait(), Ok(None)) {
+            Some((Arc::clone(&entry.stdin), entry.generation))
+        } else {
+            None
+        }
+    });
+    if let Some(found) = reuse {
+        return Ok(found);
+    }
+    // Exited/reaped, or spawned with a stale command/env after a config save.
+    if let Some(mut old) = children.remove(&cfg.id) {
+        let _ = old.child.kill();
+        let _ = old.child.wait();
+    }
+    reset_initialized(state, &cfg.id);
+    let mut child = spawn_stdio(command, args, env)?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("no stdout pipe"))?;
+    let stdin = Arc::new(Mutex::new(
+        child.stdin.take().ok_or_else(|| anyhow!("no stdin pipe"))?,
+    ));
+    let generation = NEXT_CHILD_GEN.fetch_add(1, Ordering::Relaxed);
+    spawn_reader(
+        stdout,
+        cfg.id.clone(),
+        generation,
+        Arc::clone(&state.waiters),
+        Arc::clone(&state.children),
+        Arc::clone(&state.initialized),
+    );
+    children.insert(
+        cfg.id.clone(),
+        ChildEntry {
+            child,
+            stdin: Arc::clone(&stdin),
+            generation,
+            config_key,
+        },
+    );
+    Ok((stdin, generation))
+}
+
+fn clear_http_session(state: &McpState, id: &str) {
+    if let Ok(mut sessions) = state.sessions.lock() {
+        sessions.remove(id);
+    }
+    reset_initialized(state, id);
+}
+
+fn init_lock(state: &McpState, id: &str) -> Result<Arc<Mutex<()>>> {
+    let mut map = state
+        .init_locks
+        .lock()
+        .map_err(|_| anyhow!("init lock map poisoned"))?;
+    Ok(Arc::clone(
+        map.entry(id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    ))
+}
+
+fn rpc_with_session_retry(
+    state: &McpState,
+    cfg: &ServerConfig,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Result<Value> {
+    match rpc(state, cfg, method, params.clone(), timeout) {
+        Ok(value) => Ok(value),
+        Err(err) if err.to_string().contains("MCP HTTP 404") => {
+            // `send` already cleared the expired session; re-initialize and
+            // retry the call once per the Streamable HTTP session contract.
+            ensure_initialized(state, cfg)?;
+            rpc(state, cfg, method, params, timeout)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn send(
     state: &McpState,
     cfg: &ServerConfig,
     body: Value,
     timeout: std::time::Duration,
 ) -> Result<String> {
+    // Always use the latest saved config: an in-flight call that captured an
+    // old snapshot before the user saved new headers/env must not resurrect
+    // the old endpoint or environment.
+    let cfg = current_server(state, cfg)?;
+    if !cfg.enabled {
+        return Err(anyhow!("MCP server {} is disabled", cfg.id));
+    }
     match &cfg.transport {
         Transport::Http { url, headers } => {
+            let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("MCP URL 无效：{e}"))?;
+            let host = parsed
+                .host_str()
+                .unwrap_or("")
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase();
+            let loopback = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+            if parsed.scheme() == "http"
+                && !loopback
+                && headers.values().any(|value| !value.trim().is_empty())
+            {
+                return Err(anyhow!(
+                    "拒绝通过明文 HTTP 向非本机 MCP 服务发送鉴权 Headers，请改用 HTTPS"
+                ));
+            }
             let client = reqwest::blocking::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(8))
                 .timeout(timeout)
+                // Never auto-follow redirects: they would forward custom auth
+                // headers (x-api-key / Bearer) and MCP session ids off-origin.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?;
             let mut builder = client
                 .post(url)
@@ -258,6 +570,13 @@ fn send(
             }
             let response = builder.body(body.to_string()).send()?;
             if !response.status().is_success() {
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    // Streamable HTTP: a 404 for a request carrying (or lacking
+                    // a valid) session means the client must start a new
+                    // session via initialize instead of reusing stale state.
+                    clear_http_session(state, &cfg.id);
+                    return Err(anyhow!("MCP HTTP 404 (session expired)"));
+                }
                 return Err(anyhow!("MCP HTTP {}", response.status()));
             }
             if let Some(sid) = response.headers().get("mcp-session-id") {
@@ -267,25 +586,10 @@ fn send(
                     }
                 }
             }
-            Ok(response.text()?)
+            read_http_text(response, MAX_MCP_HTTP_BYTES)
         }
-        Transport::Stdio { command, args, env } => {
-            {
-                let mut children = state
-                    .children
-                    .lock()
-                    .map_err(|_| anyhow!("children lock poisoned"))?;
-                if !children.contains_key(&cfg.id) {
-                    let mut child = spawn_stdio(command, args, env)?;
-                    let stdout = child
-                        .stdout
-                        .take()
-                        .ok_or_else(|| anyhow!("no stdout pipe"))?;
-                    spawn_reader(stdout, Arc::clone(&state.waiters));
-                    children.insert(cfg.id.clone(), child);
-                }
-            }
-
+        Transport::Stdio { .. } => {
+            let (stdin, generation) = ensure_stdio_child(state, &cfg)?;
             let wanted = body.get("id").and_then(|v| v.as_i64());
             let receiver = if let Some(id) = wanted {
                 let (tx, rx) = mpsc::channel();
@@ -293,25 +597,26 @@ fn send(
                     .waiters
                     .lock()
                     .map_err(|_| anyhow!("waiters lock poisoned"))?
-                    .insert(id, tx);
+                    .insert(
+                        id,
+                        Waiter {
+                            server_id: cfg.id.clone(),
+                            generation,
+                            tx,
+                        },
+                    );
                 Some((id, rx))
             } else {
                 None
             };
-
-            let write_result = (|| -> Result<()> {
-                let mut children = state
-                    .children
-                    .lock()
-                    .map_err(|_| anyhow!("children lock poisoned"))?;
-                let child = children
-                    .get_mut(&cfg.id)
-                    .ok_or_else(|| anyhow!("no child"))?;
-                let stdin = child.stdin.as_mut().ok_or_else(|| anyhow!("no stdin"))?;
-                writeln!(stdin, "{}", body)?;
-                stdin.flush()?;
-                Ok(())
-            })();
+            // Write under the child's own stdin lock, never the global children
+            // map lock: a blocked pipe must not freeze evict/Exit.
+            let write_result = {
+                let mut guard = stdin.lock().map_err(|_| anyhow!("stdin lock poisoned"))?;
+                writeln!(*guard, "{}", body)
+                    .and_then(|_| guard.flush())
+                    .map_err(|e| anyhow!("stdio write failed: {e}"))
+            };
             if let Err(e) = write_result {
                 if let Some((id, _)) = &receiver {
                     if let Ok(mut waiters) = state.waiters.lock() {
@@ -320,7 +625,6 @@ fn send(
                 }
                 return Err(e);
             }
-
             // Notifications have no id: compliant servers never reply. Return immediately.
             let Some((id, rx)) = receiver else {
                 return Ok(String::new());
@@ -360,14 +664,29 @@ fn notify(state: &McpState, cfg: &ServerConfig, method: &str, params: Value) -> 
 }
 
 fn ensure_initialized(state: &McpState, cfg: &ServerConfig) -> Result<()> {
-    if state
-        .initialized
-        .lock()
-        .map_err(|_| anyhow!("lock poisoned"))?
-        .contains(&cfg.id)
-    {
+    // Always resolve the latest saved configuration first: an in-flight call
+    // may have captured an old snapshot before the user saved new headers/env.
+    let mut cfg = current_server(state, cfg)?;
+    if matches!(cfg.transport, Transport::Stdio { .. }) {
+        // Make sure a live child exists first; respawning clears `initialized`.
+        let _ = ensure_stdio_child(state, &cfg)?;
+    }
+    if is_initialized(state, &cfg.id) {
         return Ok(());
     }
+    // Serialize the handshake per server: concurrent list/call requests must
+    // not both send `initialize` and overwrite each other's session id.
+    let lock = init_lock(state, &cfg.id)?;
+    let _guard = lock.lock().map_err(|_| anyhow!("init lock poisoned"))?;
+    // Re-read under the init lock: a save may have landed while we waited.
+    cfg = current_server(state, &cfg)?;
+    if matches!(cfg.transport, Transport::Stdio { .. }) {
+        let _ = ensure_stdio_child(state, &cfg)?;
+    }
+    if is_initialized(state, &cfg.id) {
+        return Ok(());
+    }
+    let handshake_epoch = runtime_epoch(state, &cfg.id);
     let init = json!({
         "protocolVersion": "2025-06-18",
         "capabilities": {},
@@ -375,7 +694,7 @@ fn ensure_initialized(state: &McpState, cfg: &ServerConfig) -> Result<()> {
     });
     let response = rpc(
         state,
-        cfg,
+        &cfg,
         "initialize",
         init,
         std::time::Duration::from_secs(25),
@@ -392,33 +711,97 @@ fn ensure_initialized(state: &McpState, cfg: &ServerConfig) -> Result<()> {
             versions.insert(cfg.id.clone(), version.to_string());
         }
     }
-    notify(state, cfg, "notifications/initialized", json!({}))?;
-    state
-        .initialized
-        .lock()
-        .map_err(|_| anyhow!("lock poisoned"))?
-        .insert(cfg.id.clone());
+    notify(state, &cfg, "notifications/initialized", json!({}))?;
+    if !mark_initialized(state, &cfg.id, handshake_epoch) {
+        // A save/evict, child respawn or HTTP session reset raced the
+        // handshake; the new transport state has not been initialized yet.
+        return Err(anyhow!(
+            "MCP server {} was reset during initialize; please retry",
+            cfg.id
+        ));
+    }
     Ok(())
 }
 
-/// Drop all runtime state for a server so a changed URL/command is re-initialized.
+/// Drop all runtime state for a server so a changed URL/command is
+/// re-initialized immediately. The `servers` map is owned by the caller
+/// (`mcp_save_server` / `mcp_remove_server`), so an evict never leaves a gap
+/// where a concurrent request could fall back to the old configuration.
 pub fn evict(state: &McpState, id: &str) {
-    if let Ok(mut children) = state.children.lock() {
-        if let Some(mut child) = children.remove(id) {
-            let _ = child.kill();
-        }
+    let removed_child = state
+        .children
+        .lock()
+        .ok()
+        .and_then(|mut children| children.remove(id));
+    // Dropping this server's waiters turns every pending `recv_timeout` into
+    // an immediate `Disconnected` error instead of hanging until 600s.
+    if let Ok(mut waiters) = state.waiters.lock() {
+        waiters.retain(|_, waiter| waiter.server_id != id);
     }
     if let Ok(mut sessions) = state.sessions.lock() {
         sessions.remove(id);
     }
-    if let Ok(mut initialized) = state.initialized.lock() {
-        initialized.remove(id);
-    }
+    reset_initialized(state, id);
     if let Ok(mut versions) = state.versions.lock() {
         versions.remove(id);
     }
-    if let Ok(mut servers) = state.servers.lock() {
-        servers.remove(id);
+    // Kill/wait outside every map lock.
+    if let Some(mut entry) = removed_child {
+        let _ = entry.child.kill();
+        let _ = entry.child.wait();
+    }
+}
+
+fn fnv1a64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn sanitize_tool_part(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Stable, provider-safe (OpenAI/Anthropic: `^[A-Za-z0-9_-]{1,64}$`) model-facing
+/// tool name. A hash of the original `(server_id, remote_name)` pair keeps the
+/// mapping injective even when sanitization collapses characters, when `__`
+/// appears in ids/tool names, or when the raw name exceeds 64 characters.
+/// Routing never parses this string; it uses the structured `server_id` and
+/// `remote_name` fields on `ToolInfo`.
+pub(crate) fn model_tool_name(server_id: &str, remote_name: &str) -> String {
+    let mut server = sanitize_tool_part(server_id);
+    if server.is_empty() {
+        server.push_str("server");
+    }
+    let mut remote = sanitize_tool_part(remote_name);
+    if remote.is_empty() {
+        remote.push_str("tool");
+    }
+    let hash = fnv1a64(&format!("{server_id}\u{0}{remote_name}"));
+    let suffix = format!("__{:010x}", hash & 0x00ff_ffff_ffff);
+    let max_base = 64 - suffix.len();
+    let mut base = format!("{server}__{remote}");
+    if base.len() > max_base {
+        base.truncate(max_base);
+    }
+    format!("{base}{suffix}")
+}
+
+fn normalize_input_schema(tool: &Value) -> Value {
+    match tool.get("inputSchema") {
+        Some(schema) if schema.is_object() => schema.clone(),
+        _ => json!({ "type": "object", "properties": {} }),
     }
 }
 
@@ -437,23 +820,44 @@ fn list_server_tools(
     cfg: &ServerConfig,
 ) -> std::result::Result<Vec<ToolInfo>, String> {
     ensure_initialized(state, cfg).map_err(|e| format!("初始化失败：{e}"))?;
-    let response = rpc(
-        state,
-        cfg,
-        "tools/list",
-        json!({}),
-        std::time::Duration::from_secs(25),
-    )
-    .map_err(|e| format!("tools/list 失败：{e}"))?;
-    if let Some(error) = response.get("error") {
-        return Err(format!("tools/list 返回错误：{error}"));
+    let mut tools: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _page in 0..MAX_TOOL_LIST_PAGES {
+        let params = match &cursor {
+            Some(cursor) => json!({ "cursor": cursor }),
+            None => json!({}),
+        };
+        let response = rpc_with_session_retry(
+            state,
+            cfg,
+            "tools/list",
+            params,
+            std::time::Duration::from_secs(25),
+        )
+        .map_err(|e| format!("tools/list 失败：{e}"))?;
+        if let Some(error) = response.get("error") {
+            return Err(format!("tools/list 返回错误：{error}"));
+        }
+        let result = response
+            .get("result")
+            .ok_or_else(|| "tools/list 返回格式错误：缺少 result".to_string())?;
+        let page_tools = result
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .ok_or_else(|| "tools/list 返回格式错误：result.tools 不是数组".to_string())?;
+        tools.extend(page_tools.iter().cloned());
+        cursor = result
+            .get("nextCursor")
+            .and_then(|c| c.as_str())
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
     }
-    let tools = response
-        .get("result")
-        .and_then(|r| r.get("tools"))
-        .and_then(|t| t.as_array())
-        .cloned()
-        .unwrap_or_default();
+    if cursor.is_some() {
+        return Err(format!("tools/list 分页超过 {MAX_TOOL_LIST_PAGES} 页上限"));
+    }
     let mut out = Vec::new();
     for tool in tools {
         let name = tool
@@ -465,15 +869,12 @@ fn list_server_tools(
             continue;
         }
         out.push(ToolInfo {
-            name: format!("{}__{}", cfg.id, name),
+            name: model_tool_name(&cfg.id, &name),
             description: tool
                 .get("description")
                 .and_then(|d| d.as_str())
                 .map(str::to_string),
-            input_schema: tool
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            input_schema: normalize_input_schema(&tool),
             server_id: cfg.id.clone(),
             remote_name: name,
         });
@@ -514,9 +915,19 @@ pub fn list_tools(state: &McpState) -> Result<ToolsResult> {
         });
     let mut out = Vec::new();
     let mut errors = HashMap::new();
+    let mut seen_names = HashSet::new();
     for (id, result) in outcomes {
         match result {
-            Ok(tools) => out.extend(tools),
+            Ok(tools) => {
+                for tool in tools {
+                    // Hash suffixes make cross-server collisions practically
+                    // impossible; still dedupe remote duplicate names so the
+                    // provider never receives two tools with the same name.
+                    if seen_names.insert(tool.name.clone()) {
+                        out.push(tool);
+                    }
+                }
+            }
             Err(message) => {
                 errors.insert(id, message);
             }
@@ -537,7 +948,7 @@ pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> 
         return Err(anyhow!("MCP server {} is disabled", server_id));
     }
     ensure_initialized(state, &cfg)?;
-    let response = rpc(
+    let response = rpc_with_session_retry(
         state,
         &cfg,
         "tools/call",
@@ -554,10 +965,64 @@ pub fn call_tool(state: &McpState, server_id: &str, name: &str, args: Value) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_response, parse_sse_data, resolve_stdio_command, stdio_search_path};
+    use super::{
+        model_tool_name, normalize_input_schema, parse_response, parse_sse_data,
+        resolve_stdio_command, stdio_search_path,
+    };
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn model_tool_names_are_provider_safe_unique_and_bounded() {
+        let valid = |name: &str| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        let a = model_tool_name("我的 服务", "browser.click");
+        assert!(valid(&a), "invalid name: {a}");
+        // Sanitization collapsing two different raw names must not collide.
+        let b = model_tool_name("我的 服务", "browser_click");
+        assert_ne!(a, b);
+        // The historical `__` ambiguity: ("a", "b__c") vs ("a__b", "c").
+        let c = model_tool_name("a", "b__c");
+        let d = model_tool_name("a__b", "c");
+        assert_ne!(c, d);
+        assert!(valid(&c) && valid(&d));
+        let long = model_tool_name(&"server-".repeat(20), &"tool.".repeat(60));
+        assert!(valid(&long), "invalid long name: {long}");
+        assert_eq!(long.len(), 64);
+        // Deterministic across calls.
+        assert_eq!(
+            long,
+            model_tool_name(&"server-".repeat(20), &"tool.".repeat(60))
+        );
+    }
+
+    #[test]
+    fn input_schema_defaults_for_null_and_boolean_schemas() {
+        let from_null = serde_json::json!({ "name": "x", "inputSchema": null });
+        assert_eq!(
+            normalize_input_schema(&from_null),
+            serde_json::json!({ "type": "object", "properties": {} })
+        );
+        let from_bool = serde_json::json!({ "name": "x", "inputSchema": true });
+        assert_eq!(
+            normalize_input_schema(&from_bool),
+            serde_json::json!({ "type": "object", "properties": {} })
+        );
+        let schema = serde_json::json!({
+            "name": "x",
+            "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }
+        });
+        assert_eq!(
+            normalize_input_schema(&schema)["properties"]["q"]["type"],
+            "string"
+        );
+    }
 
     #[test]
     fn resolves_bare_stdio_command_from_search_path() {
@@ -658,8 +1123,8 @@ mod tests {
             .iter()
             .any(|t| t.remote_name == "upload_file_to_gradio"));
         let mut children = state.children.lock().unwrap();
-        if let Some(mut child) = children.remove("upload") {
-            let _ = child.kill();
+        if let Some(mut entry) = children.remove("upload") {
+            let _ = entry.child.kill();
         }
         drop(children);
     }

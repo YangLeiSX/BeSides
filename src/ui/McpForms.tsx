@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, type McpServerConfig } from '../core/ipc'
 import { formatEnvLines, parseEnvLines } from '../core/mcp-env'
+import { parseArgsInput } from '../core/mcp-args'
 import { formatHeaderLines, parseHeaderLines } from '../core/mcp-headers'
 import { IS_ANDROID } from '../core/platform'
 import { Field } from './Form'
@@ -17,17 +18,19 @@ export function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void })
   const [env, setEnv] = useState('')
 
   const submit = async () => {
-    if (!id.trim() || !name.trim()) return
+    const cleanId = id.trim()
+    const cleanName = name.trim()
+    if (!cleanId || !cleanName) return
     const transport: McpServerConfig['transport'] =
       kind === 'http'
         ? { type: 'http', url, headers: parseHeaderLines(headers) }
         : {
             type: 'stdio',
             command,
-            args: args.split(/\s+/).filter(Boolean),
+            args: parseArgsInput(args),
             env: parseEnvLines(env),
           }
-    await api.saveServer({ id, name, enabled: true, transport })
+    await api.saveServer({ id: cleanId, name: cleanName, enabled: true, transport })
     setId('')
     setName('')
     setHeaders('')
@@ -38,8 +41,13 @@ export function AddMcpForm({ onAdded }: { onAdded: () => Promise<void> | void })
   return (
     <div className="mcp-form">
       <div className="provider-grid">
-        <Field label="ID">
-          <input value={id} onChange={(e) => setId(e.target.value)} placeholder="my-server" />
+        <Field label="ID" hint="用于工具命名空间，最长 64 字符；建议使用字母、数字、_ 或 -">
+          <input
+            value={id}
+            onChange={(e) => setId(e.target.value)}
+            placeholder="my-server"
+            maxLength={64}
+          />
         </Field>
         <Field label="名称">
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="显示名称" />
