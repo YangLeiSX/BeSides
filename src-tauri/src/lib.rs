@@ -19,6 +19,16 @@ const WINDOW_STATE_FLAGS: StateFlags = StateFlags::POSITION
     .union(StateFlags::SIZE)
     .union(StateFlags::MAXIMIZED);
 
+/// Managed last in `setup`. Android can load the WebView before the event-loop
+/// Ready callback runs `setup`; `ipc.ts` polls `app_ready` so boot commands wait
+/// until Store/MemoryState/McpState are actually available.
+struct AppReady;
+
+#[tauri::command]
+fn app_ready(app: tauri::AppHandle) -> bool {
+    app.try_state::<AppReady>().is_some()
+}
+
 /// Resolve the `.env` file: use the requested path when it exists, otherwise fall back
 /// to the app data dir, the executable dir, the working dir and its parent.
 fn resolve_env_path(requested: &str, app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
@@ -523,6 +533,7 @@ pub fn run() {
             }));
             app.manage(Arc::new(store));
             app.manage(Arc::new(memory));
+            app.manage(AppReady);
             // Windows caches the exe icon by path; set the window icon explicitly
             // so the taskbar picks up a regenerated brand mark on launch.
             #[cfg(windows)]
@@ -534,6 +545,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            app_ready,
             load_env,
             list_conversations,
             get_conversation,

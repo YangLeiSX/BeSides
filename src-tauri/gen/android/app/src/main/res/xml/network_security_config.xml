@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Release WebView loads the embedded app from http://tauri.localhost
+         (Android WebView blocks cleartext when usesCleartextTraffic=false).
+         Only that virtual host is allowed; everything else stays TLS-only. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">tauri.localhost</domain>
+    </domain-config>
+</network-security-config>

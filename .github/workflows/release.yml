@@ -62,8 +62,89 @@ jobs:
             src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
             src-tauri/target/release/bundle/dmg/*.dmg
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: release-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;36.0.0" "ndk;29.0.14206865"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Check signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing repository secret $name (needed to sign the Android APK)"
+              exit 1
+            fi
+          done
+
+      - name: Restore signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/besides-release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/besides-release.jks" >> "$GITHUB_ENV"
+
+      - run: npm ci
+
+      - name: Build signed Android APK (arm64)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: npx tauri android build --apk -t aarch64
+
+      - name: Collect and verify APK
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          mkdir -p dist-android
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -path '*release*' | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "::error::Release APK not found"
+            exit 1
+          fi
+          cp "$APK" "dist-android/BeSides_${VERSION}_android-arm64.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "dist-android/BeSides_${VERSION}_android-arm64.apk"
+          ls -lh dist-android
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          if-no-files-found: error
+          path: dist-android/*.apk
+
   publish:
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -91,10 +172,11 @@ jobs:
 
             - **Windows**：`BeSides_*_x64-setup.exe`（NSIS，推荐）或 `BeSides_*_x64_en-US.msi`
             - **macOS**：`BeSides_*_universal.dmg`（Apple Silicon 与 Intel 通用）
-            - **Android**：暂不提供预编译安装包；可自行从源码构建调试 APK（见 README 的「Android（个人真机调试）」一节）。
+            - **Android**：`BeSides_*_android-arm64.apk`（arm64 真机，自签名 Release 包；首次安装需允许安装未知来源应用）
 
             ### 注意
 
             - 安装包**未签名**。Windows 上 SmartScreen 会提示「已保护你的电脑」，点「更多信息 → 仍要运行」；macOS 首次打开请右键 →「打开」，或执行 `xattr -cr /Applications/BeSides.app`。
             - Windows 需要 WebView2（Win10/11 通常已内置），macOS 需要 11+。
+            - **Android**：APK 使用项目自签名证书（非应用商店分发），仅支持 arm64 设备；Play Protect 可能提示未知来源风险，允许安装即可。
             - 首次使用请在「设置」中填写模型供应商（Base URL / API Key / 模型）；API Key 存入系统凭据管理器 / Keychain（Android 为 Android Keystore）。

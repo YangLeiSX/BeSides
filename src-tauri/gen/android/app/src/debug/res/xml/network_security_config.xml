@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Debug builds also load the Vite dev server over plain http
+         (tauri android dev uses the machine's LAN address). -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

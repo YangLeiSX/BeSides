@@ -27,14 +27,16 @@ npm run tauri dev        # 桌面开发模式
 
 预编译安装包见 [Releases](https://github.com/YangLeiSX/BeSides/releases)：Windows 提供 NSIS（推荐）与 MSI，macOS 提供 Universal DMG（Apple Silicon 与 Intel 通用）。安装包未签名，首次运行的放行步骤见 Release 说明。
 
-## Android（个人真机调试）
+## Android（个人真机使用）
 
-Android 版本目前是自用调试构建，不发布预编译包。需要 Android Studio 的 SDK / NDK / JDK，并设置 `ANDROID_HOME`、`NDK_HOME`、`JAVA_HOME`：
+Android 版本面向自用：GitHub Releases 会附带 CI 构建的 arm64 自签名 Release APK（`BeSides_*_android-arm64.apk`），直接下载安装即可（需允许安装未知来源应用）。本地构建需要 Android Studio 的 SDK / NDK / JDK，并设置 `ANDROID_HOME`、`NDK_HOME`、`JAVA_HOME`：
 
 ```powershell
-npm run tauri android build -- --debug --apk -t aarch64   # 真机（模拟器用 x86_64）
+npx tauri android build --debug --apk -t aarch64   # 真机调试包（模拟器用 x86_64）
 adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 ```
+
+Release 签名通过环境变量 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`（或 `gen/android/keystore.properties`）提供；CI 使用仓库 Secrets 中的同名凭据，keystore 文件不入库。
 
 首次使用在设置页手动填写供应商，API Key 存入 Android Keystore。手机端左上角「☰」打开抽屉：最近对话、新对话、历史与归档、设置、MCP 都在里面；输入框下方一排快捷按钮是刷新工具、心流、大纲、压缩与工具入口。Android 上 MCP 仅支持 Streamable HTTP（不能启动本地 STDIO 进程）；系统返回键会依次关闭图片预览/底部菜单/抽屉、从其他页面回到聊天页，再退到后台；软键盘弹出时输入框保持在键盘上方。`src-tauri/gen/android` 已入库，可直接用 Android Studio 打开；详细设计与已知限制见 `docs/decisions.md` D25。
 

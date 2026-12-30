@@ -584,8 +584,49 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
 }
 
 const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-const call = <T>(cmd: string, args?: Record<string, unknown>): Promise<T> =>
-  inTauri ? invoke<T>(cmd, args) : invokeBrowser<T>(cmd, args)
+
+/**
+ * Android can show the WebView before Rust's `setup` hook has run, so the
+ * first boot commands would fail with "state not managed for field ...".
+ * `app_ready` succeeds only after Store/MemoryState/McpState are registered;
+ * every Tauri command waits for it once (a no-op after the first success).
+ */
+let backendReady = false
+let backendReadyPromise: Promise<void> | null = null
+
+function waitForBackend(): Promise<void> {
+  if (backendReady) return Promise.resolve()
+  if (!backendReadyPromise) {
+    backendReadyPromise = (async () => {
+      const started = Date.now()
+      while (true) {
+        try {
+          if (await invoke<boolean>('app_ready')) {
+            backendReady = true
+            return
+          }
+        } catch {
+          // The invoke handler itself may not be registered yet during cold start.
+        }
+        if (Date.now() - started > 20_000) {
+          throw new Error('应用后端尚未就绪，请稍后重试')
+        }
+        await new Promise((resolve) => setTimeout(resolve, 80))
+      }
+    })()
+    backendReadyPromise.catch(() => {
+      // Let a later command retry instead of caching the rejection forever.
+      backendReadyPromise = null
+    })
+  }
+  return backendReadyPromise
+}
+
+const call = <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+  if (!inTauri) return invokeBrowser<T>(cmd, args)
+  if (backendReady) return invoke<T>(cmd, args)
+  return waitForBackend().then(() => invoke<T>(cmd, args))
+}
 
 export const api = {
   loadEnv: (path: string) => call<Record<string, string>>('load_env', { path }),
