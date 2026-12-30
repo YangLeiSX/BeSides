@@ -109,6 +109,14 @@ type ThemeMode = 'system' | 'light' | 'dark'
 
 const THEME_KEY = 'besides.theme.v1'
 
+const CONTEXT_OVERFLOW_RE =
+  /context[_\s-]?length|context window|maximum context|too many tokens|prompt is too long|reduce the length|token limit|上下文.{0,6}(超|过长)|超出.{0,6}上下文/i
+
+/** Provider rejected the request because the prompt exceeded its context window. */
+function isContextOverflowError(message: string): boolean {
+  return CONTEXT_OVERFLOW_RE.test(message)
+}
+
 // Conversation/daily destinations come first; configuration lives below a
 // subtle divider. The dev-only memory cockpit is filtered out in production.
 const NAV_MAIN: Array<{ id: Page; label: string; icon: IconName }> = [
@@ -151,7 +159,7 @@ import {
   type Outbox,
   type OutboxItem,
 } from './core/outbox'
-import { normalizeUserTurns } from './core/messages'
+import { normalizeUserTurns, sanitizeStoredMessages } from './core/messages'
 import { generateRecallNarrative } from './core/memory-narrative'
 import { isAnnotationOnlyUpdate } from './core/message-updates'
 import {
@@ -230,9 +238,14 @@ function messageText(m: Message): string {
 export default function App() {
   const [page, setPage] = useState<Page>('chat')
   const [settings, setSettings] = useState<Settings>(loadSettings)
-  const [theme, setTheme] = useState<ThemeMode>(
-    () => (localStorage.getItem(THEME_KEY) as ThemeMode | null) ?? 'system',
-  )
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_KEY)
+      return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
+    } catch {
+      return 'system'
+    }
+  })
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [archivedConversations, setArchivedConversations] = useState<Conversation[]>([])
   const [trashedConversations, setTrashedConversations] = useState<Conversation[]>([])
@@ -244,6 +257,8 @@ export default function App() {
   const [historyConfirm, setHistoryConfirm] = useState<'' | 'purge' | 'empty'>('')
   const [indexStats, setIndexStats] = useState<{ messages: number; indexed: number } | null>(null)
   const [indexing, setIndexing] = useState(false)
+  /** Synchronous re-entry guard for background indexing (state lags a render). */
+  const indexingRef = useRef(false)
   const [focusMessageId, setFocusMessageId] = useState('')
   const [mapOpen, setMapOpen] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -343,6 +358,8 @@ export default function App() {
   const toolsRefreshSeq = useRef(0)
   /** Pending idle memory-pipeline timers, keyed by conversation id. */
   const memoryPipelineTimers = useRef<Map<string, number>>(new Map())
+  /** In-flight memory pipelines so archive/trash/purge can cancel them. */
+  const memoryPipelinesRef = useRef<Map<string, AbortController>>(new Map())
   const activeSelection = findModelSelection(settings, settings.activeModelId)
   // API keys live in the OS credential store (core/secrets.ts); settings keep
   // only the sentinel. Requests use hydrated copies, storage stays raw.
@@ -394,7 +411,12 @@ export default function App() {
   }
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings))
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(settings))
+    } catch {
+      // Quota exceeded / storage disabled: keep working from memory instead of
+      // crashing the React root (there is no recovery UI if the tree unmounts).
+    }
   }, [settings])
 
   // Every real embedding call reports here, so a failure in background indexing
@@ -438,7 +460,38 @@ export default function App() {
         const migrated = await migrateKeysToKeychain(settings)
         if (migrated) {
           current = migrated
-          setSettings(migrated)
+          // Merge only the sentinel bits into the *current* settings. Writing
+          // the whole migrated snapshot back would clobber provider names,
+          // base URLs or prompts edited while the async keychain calls ran.
+          setSettings((prev) => {
+            let changed = false
+            const providers = prev.providers.map((p) => {
+              const before = settings.providers.find((x) => x.id === p.id)
+              const after = migrated.providers.find((x) => x.id === p.id)
+              if (
+                before &&
+                after &&
+                before.apiKey !== KEYCHAIN_SENTINEL &&
+                after.apiKey === KEYCHAIN_SENTINEL &&
+                p.apiKey === before.apiKey
+              ) {
+                changed = true
+                return { ...p, apiKey: KEYCHAIN_SENTINEL }
+              }
+              return p
+            })
+            let embedding = prev.embedding
+            if (
+              settings.embedding.apiKey !== KEYCHAIN_SENTINEL &&
+              migrated.embedding.apiKey === KEYCHAIN_SENTINEL &&
+              prev.embedding.apiKey === settings.embedding.apiKey &&
+              prev.embedding.baseUrl === settings.embedding.baseUrl
+            ) {
+              embedding = { ...prev.embedding, apiKey: KEYCHAIN_SENTINEL }
+              changed = true
+            }
+            return changed ? { ...prev, providers, embedding } : prev
+          })
         }
       }
       // Rows written by the old first-entry path kept an empty key in settings
@@ -446,10 +499,25 @@ export default function App() {
       // hydration) comes back without asking the user to paste the key again.
       const adopted = await adoptStoredKeys(current)
       if (adopted) {
-        current = adopted
-        setSettings(adopted)
+        setSettings((prev) => {
+          let changed = false
+          const providers = prev.providers.map((p) => {
+            const a = adopted.providers.find((x) => x.id === p.id)
+            if (a && p.apiKey === '' && a.apiKey === KEYCHAIN_SENTINEL) {
+              changed = true
+              return { ...p, apiKey: KEYCHAIN_SENTINEL }
+            }
+            return p
+          })
+          let embedding = prev.embedding
+          if (adopted.embedding.apiKey === KEYCHAIN_SENTINEL && prev.embedding.apiKey === '') {
+            embedding = { ...prev.embedding, apiKey: KEYCHAIN_SENTINEL }
+            changed = true
+          }
+          return changed ? { ...prev, providers, embedding } : prev
+        })
       }
-      await loadKeychainCache(current)
+      await loadKeychainCache(adopted ?? current)
       setKeysReady(true)
     })()
   }, [settings])
@@ -585,7 +653,11 @@ export default function App() {
   }
 
   useEffect(() => {
-    localStorage.setItem(THEME_KEY, theme)
+    try {
+      localStorage.setItem(THEME_KEY, theme)
+    } catch {
+      // Theme still applies for this session even if storage is unavailable.
+    }
     const apply = () => {
       const resolved =
         theme === 'system'
@@ -780,23 +852,34 @@ export default function App() {
     async (silent = true) => {
       const model = settings.embedding.model.trim()
       if (!model || !settings.embedding.baseUrl.trim()) return
-      if (indexing) return
+      // State lags a render; a runChat closure may call an older render of this
+      // callback. The ref makes re-entry impossible and only the owner resets it.
+      if (indexingRef.current) return
+      indexingRef.current = true
       setIndexing(true)
       try {
         // The boot backfill can run before the credential cache resolves.
         await keychainReady()
-        const result = await indexHistory(hydrateEmbedding(settings.embedding), 40)
+        let processed = 0
+        // Each `indexHistory` call handles a bounded batch; keep going until
+        // nothing remains (or a round makes no progress).
+        for (let round = 0; round < 50; round += 1) {
+          const result = await indexHistory(hydrateEmbedding(settings.embedding), 40)
+          processed += result.processed
+          if (!result.remaining || result.processed === 0) break
+        }
         setIndexStats(await api.historyIndexStats(model))
-        if (!silent && result.processed > 0) {
-          setNotice(`已建立 ${result.processed} 条历史消息的语义索引`)
+        if (!silent && processed > 0) {
+          setNotice(`已建立 ${processed} 条历史消息的语义索引`)
         }
       } catch (e) {
         if (!silent) setNotice(`语义索引暂不可用：${String(e)}`)
       } finally {
+        indexingRef.current = false
         setIndexing(false)
       }
     },
-    [settings.embedding, indexing],
+    [settings.embedding],
   )
 
   useEffect(() => {
@@ -809,6 +892,10 @@ export default function App() {
         window.clearTimeout(timer)
       }
       memoryPipelineTimers.current.clear()
+      for (const controller of memoryPipelinesRef.current.values()) {
+        controller.abort()
+      }
+      memoryPipelinesRef.current.clear()
     },
     [],
   )
@@ -882,12 +969,22 @@ export default function App() {
     const timer = window.setTimeout(async () => {
       try {
         await keychainReady()
+        if (cancelled) return
         const keyword = await api.searchHistoryFts(query, 60)
+        if (cancelled) return
+        // Keyword hits render immediately; vector search joins when ready and
+        // can never hold the keyword results hostage (even if the embedding
+        // endpoint hangs or the queue is busy).
+        setHistoryHits(mergeHistoryHits(keyword, [], 60))
         let semantic: typeof keyword = []
         const model = settings.embedding.model.trim()
         if (model && settings.embedding.baseUrl.trim()) {
           try {
-            const [vector] = await embedTexts([query], hydrateEmbedding(settings.embedding))
+            const [vector] = await embedTexts([query], hydrateEmbedding(settings.embedding), {
+              timeoutMs: 8_000,
+              priority: true,
+            })
+            if (cancelled) return
             semantic = await api.searchHistoryVectors(model, vector, 60)
           } catch {
             // Keyword results still stand when the embedding endpoint is offline.
@@ -929,6 +1026,9 @@ export default function App() {
   }
 
   const abortRun = async (id: string, discardOnFinish = false): Promise<void> => {
+    // A destructive action overrides a pending Ctrl+Enter interrupt: the run
+    // must drain nothing and the outbox for this conversation is cleared next.
+    if (discardOnFinish) interruptRef.current.delete(id)
     const run = runsRef.current.get(id)
     if (run) {
       await cancelRunLifecycle(run.lifecycle, discardOnFinish)
@@ -950,6 +1050,8 @@ export default function App() {
    */
   const rememberActive = (id: string | null) => {
     const job = sessionWriteRef.current.then(() => api.setLastActiveConversation(id))
+    // Pointer updates are best-effort; never surface an unhandled rejection.
+    job.catch(() => undefined)
     sessionWriteRef.current = job.then(
       () => undefined,
       () => undefined,
@@ -977,7 +1079,12 @@ export default function App() {
 
   /** Abort the run for the conversation on screen (no-op when idle). */
   const stop = () => {
-    if (activeIdRef.current) void abortRun(activeIdRef.current)
+    const id = activeIdRef.current
+    if (!id) return
+    // Stop always means "hold the queue", even if Ctrl+Enter was pressed while
+    // the previous run was still finishing a slow tool or save.
+    interruptRef.current.delete(id)
+    void abortRun(id)
   }
 
   const compactConversation = async (
@@ -1003,6 +1110,10 @@ export default function App() {
     // A live run has the newest transcript; show it instead of hitting SQLite.
     const token = ++loadTokenRef.current
     const live = runsRef.current.get(id)
+    if (!live && trashedConversations.some((c) => c.id === id)) {
+      setNotice('回收站中的对话为只读，请先恢复后再打开')
+      return
+    }
     if (live) {
       activeIdRef.current = id
       rememberActive(id)
@@ -1019,10 +1130,20 @@ export default function App() {
     setError('')
     setNotice('')
     try {
-      const raw = await api.getConversation(id, true)
+      // Chat pages never load trashed conversations (includeTrash=false); a
+      // trashed row must be restored before it can be opened or written to.
+      const raw = await api.getConversation(id, false)
       if (token !== loadTokenRef.current) return
-      const parsed = raw ? (JSON.parse(raw) as Message[]) : []
-      if (!Array.isArray(parsed)) throw new Error('会话数据格式无效')
+      if (raw === null && trashedConversations.some((c) => c.id === id)) {
+        setNotice('回收站中的对话为只读，请先恢复后再打开')
+        return
+      }
+      const decoded: unknown = raw ? JSON.parse(raw) : []
+      if (!Array.isArray(decoded)) throw new Error('会话数据格式无效')
+      // Normalize every message/part so a malformed legacy row can never crash
+      // rendering (which used to cause a boot-time white-screen loop when it
+      // was the remembered last-active conversation).
+      const parsed = sanitizeStoredMessages(decoded)
       activeIdRef.current = id
       if (raw !== null) rememberActive(id)
       // A history jump reads from the middle; following would fight the jump.
@@ -1079,6 +1200,15 @@ export default function App() {
     }
   }
 
+  /** A trashed/archived/purged conversation must not keep spending utility calls. */
+  const cancelMemoryPipeline = (id: string) => {
+    const controller = memoryPipelinesRef.current.get(id)
+    if (controller) {
+      controller.abort()
+      memoryPipelinesRef.current.delete(id)
+    }
+  }
+
   const resetActiveConversation = () => {
     if (activeIdRef.current) {
       clearMemoryTimer(activeIdRef.current)
@@ -1096,16 +1226,18 @@ export default function App() {
   /** Deletion is soft: the conversation waits in 回收站 for 30 days. */
   const trashConversation = async (id: string) => {
     clearMemoryTimer(id)
+    cancelMemoryPipeline(id)
     await abortRun(id, true)
     await cancelManualCompaction(id)
     clearOutbox(id)
     await api.setConversationState([id], 'trash')
-    if (id === activeId) resetActiveConversation()
+    if (id === activeIdRef.current) resetActiveConversation()
     await reloadConversations()
   }
 
   const archiveConversation = async (id: string) => {
     clearMemoryTimer(id)
+    cancelMemoryPipeline(id)
     await abortRun(id, true)
     await cancelManualCompaction(id)
     clearOutbox(id)
@@ -1120,33 +1252,47 @@ export default function App() {
     ids: string[],
   ) => {
     if (ids.length === 0) return
-    if (action === 'archive' || action === 'trash' || action === 'purge') {
-      for (const id of ids) {
-        clearMemoryTimer(id)
-        clearOutbox(id)
+    setError('')
+    try {
+      if (action === 'archive' || action === 'trash' || action === 'purge') {
+        for (const id of ids) {
+          clearMemoryTimer(id)
+          cancelMemoryPipeline(id)
+          clearOutbox(id)
+        }
+        await Promise.all(ids.map((id) => abortRun(id, true)))
+        await Promise.all(ids.map(cancelManualCompaction))
       }
-      await Promise.all(ids.map((id) => abortRun(id, true)))
-      await Promise.all(ids.map(cancelManualCompaction))
+      if (action === 'purge') await api.purgeConversations(ids)
+      else await api.setConversationState(ids, action)
+      setHistorySelection(new Set())
+      setHistoryConfirm('')
+      // Compare against the *current* ref: the user may have switched to
+      // another conversation while the awaits above were running.
+      if (action === 'trash' && ids.includes(activeIdRef.current)) resetActiveConversation()
+      if (action === 'purge' && ids.includes(activeIdRef.current)) resetActiveConversation()
+      if (action === 'archive' && ids.includes(activeIdRef.current)) rememberActive(null)
+      setNotice(
+        action === 'purge'
+          ? `已彻底删除 ${ids.length} 个对话`
+          : action === 'trash'
+            ? `已移入回收站 ${ids.length} 个对话`
+            : action === 'restore'
+              ? `已恢复 ${ids.length} 个对话到最近列表`
+              : action === 'archive'
+                ? `已归档 ${ids.length} 个对话`
+                : `已放回最近对话 ${ids.length} 个`,
+      )
+    } catch (e) {
+      setHistoryConfirm('')
+      setError(`操作失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      try {
+        await reloadConversations()
+      } catch {
+        // Keep the action result visible even if the list refresh fails.
+      }
     }
-    if (action === 'purge') await api.purgeConversations(ids)
-    else await api.setConversationState(ids, action)
-    setHistorySelection(new Set())
-    setHistoryConfirm('')
-    if (action === 'trash' && ids.includes(activeId)) resetActiveConversation()
-    if (action === 'purge' && ids.includes(activeId)) resetActiveConversation()
-    if (action === 'archive' && ids.includes(activeIdRef.current)) rememberActive(null)
-    await reloadConversations()
-    setNotice(
-      action === 'purge'
-        ? `已彻底删除 ${ids.length} 个对话`
-        : action === 'trash'
-          ? `已移入回收站 ${ids.length} 个对话`
-          : action === 'restore'
-            ? `已恢复 ${ids.length} 个对话到最近列表`
-            : action === 'archive'
-              ? `已归档 ${ids.length} 个对话`
-              : `已放回最近对话 ${ids.length} 个`,
-    )
   }
 
   const queueTitleWrite = (id: string, next: string): Promise<void> => {
@@ -1182,12 +1328,20 @@ export default function App() {
       .trim()
     if (!assistantText) return
     titledRef.current.add(targetId)
+    let succeeded = false
     try {
       const title = await generateTitle(messageText(users[0]), assistantText, cfg, model)
-      if (!title || manualTitlesRef.current.has(targetId)) return
-      await queueTitleWrite(targetId, title.slice(0, 30))
+      if (title && !manualTitlesRef.current.has(targetId)) {
+        await queueTitleWrite(targetId, title.slice(0, 30))
+      }
+      succeeded = true
     } catch {
       // A title is best-effort; never surface its failure.
+    } finally {
+      // Keep the reservation after a successful title (one auto-title per
+      // conversation), but release it after a failure so the Set does not
+      // accumulate dead ids forever and a later edit can retry.
+      if (!succeeded) titledRef.current.delete(targetId)
     }
   }
 
@@ -1242,19 +1396,21 @@ export default function App() {
     try {
       const saved = await api.annotateMessage(targetId, messageId, annotations)
       if (!saved) return
+      const patched = (message: Message): Message =>
+        message.id === messageId
+          ? {
+              ...message,
+              whispers: annotations.whispers,
+              memoryRefs: annotations.memoryRefs,
+              sources: annotations.sources,
+            }
+          : message
+      // Keep the live run's transcript in sync too, otherwise switching away
+      // and back re-reads runsRef and loses annotations that arrived late.
+      const live = runsRef.current.get(targetId)
+      if (live) live.messages = live.messages.map(patched)
       if (activeIdRef.current === targetId) {
-        setMessages((prev) =>
-          prev.map((message) =>
-            message.id === messageId
-              ? {
-                  ...message,
-                  whispers: annotations.whispers,
-                  memoryRefs: annotations.memoryRefs,
-                  sources: annotations.sources,
-                }
-              : message,
-          ),
-        )
+        setMessages((prev) => prev.map(patched))
       }
     } catch {
       // Evidence annotations are optional and never surface as a chat error.
@@ -1293,8 +1449,10 @@ export default function App() {
     const controller = new AbortController()
     startingRef.current.set(targetId, controller)
     // A persisted sentinel provider can render before the credential cache has
-    // loaded; wait, then re-hydrate from the raw settings row.
+    // loaded; wait, then re-hydrate from the raw settings row. Retry any owner
+    // whose earlier boot read failed/returned empty first.
     try {
+      await loadKeychainCache(settings)
       await keychainReady()
     } catch (e) {
       if (controller.signal.aborted) {
@@ -1346,6 +1504,10 @@ export default function App() {
     let convo: Message[] = base
     let ok = true
     let aborted = false
+    // A context-length rejection is recoverable by auto-compaction even though
+    // the turn itself failed; without this the poisoned transcript could never
+    // reach compaction and every later message would 400 again.
+    let contextOverflow = false
     // Consecutive unusable tool calls (unknown name, or a call written as text)
     // are counted across tool rounds of this run; a successful call clears it.
     const toolCallGuard = createToolCallGuard()
@@ -1384,6 +1546,27 @@ export default function App() {
       convo = next
       paintNow(next)
     }
+    /** Let a hung tool IPC stop blocking the run once the user presses Stop /
+     *  Ctrl+Enter or the conversation is archived/trashed/purged. */
+    const raceAbort = <T,>(promise: Promise<T>): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(new Error('cancelled'))
+          return
+        }
+        const onAbort = () => reject(new Error('cancelled'))
+        controller.signal.addEventListener('abort', onAbort, { once: true })
+        promise.then(
+          (value) => {
+            controller.signal.removeEventListener('abort', onAbort)
+            resolve(value)
+          },
+          (error) => {
+            controller.signal.removeEventListener('abort', onAbort)
+            reject(error)
+          },
+        )
+      })
     const lifecycle = createRunLifecycle(controller)
     const runState: ActiveRun = { messages: convo, lifecycle }
     runsRef.current.set(targetId, runState)
@@ -1424,7 +1607,7 @@ export default function App() {
           recallQuery,
           { conversation_id: targetId },
           hydrateEmbedding(settings.embedding),
-          { expand: true, includeEvents: false, limit: 8 },
+          { expand: true, includeEvents: false, limit: 8, signal: controller.signal },
         )
         memoryXml = view.context_xml ?? ''
         memoryRulesText = view.rules ?? ''
@@ -1455,26 +1638,38 @@ export default function App() {
       memoryXml,
     )
     const toolSchemas = buildToolSchemas()
-    lifecycle.persisting = true
-    try {
-      await persistConversation(
-        targetId,
-        saveTitle,
-        JSON.stringify(convo),
-        activeIdRef.current === targetId,
-      )
-    } catch {
-      // The final save reports failures; keep streaming meanwhile.
-    } finally {
-      lifecycle.persisting = false
+    // Archive/trash/purge (or a plain Stop) may land while `recallMemory` is
+    // awaiting. Never start the pre-stream save for a discarded/aborted run:
+    // that save could otherwise write into a trashed row or recreate a purged
+    // conversation that is already gone.
+    if (controller.signal.aborted || !shouldPersistRun(lifecycle)) {
+      aborted = true
+    }
+    if (!aborted) {
+      lifecycle.persisting = true
+      try {
+        await persistConversation(
+          targetId,
+          saveTitle,
+          JSON.stringify(convo),
+          activeIdRef.current === targetId,
+        )
+      } catch {
+        // The final save reports failures; keep streaming meanwhile.
+      } finally {
+        lifecycle.persisting = false
+      }
+      try {
+        await reloadConversations()
+      } catch {
+        // The final save reports failures; keep streaming meanwhile.
+      }
     }
     try {
-      await reloadConversations()
-    } catch {
-      // The final save reports failures; keep streaming meanwhile.
-    }
-    try {
-      for (let step = 0; step < 8; step += 1) {
+      if (!aborted) {
+      const MAX_TOOL_STEPS = 8
+      let step = 0
+      for (step = 0; step < MAX_TOOL_STEPS; step += 1) {
         if (controller.signal.aborted) {
           aborted = true
           break
@@ -1487,6 +1682,34 @@ export default function App() {
         const requestConvo = normalizeUserTurns(
           labelUserMessages(trimHistoryImages(convo, settings.historyImageTurns)),
         )
+        // Tool rounds can accumulate a lot of context; check the window before
+        // sending the next step instead of walking into a 400 error.
+        const stepWindow =
+          model.contextWindow ?? inferModelMeta(model.model, provider.protocol).contextWindow
+        if (step > 0 && stepWindow > 0) {
+          const usedNow =
+            estimateTokens(systemText) +
+            requestConvo.reduce((total, message) => total + messageTokens(message), 0) +
+            estimateImageTokens(requestConvo) +
+            estimateTokens(JSON.stringify(toolSchemas))
+          if (usedNow > stepWindow * 0.9) {
+            commit([
+              ...convo,
+              {
+                id: uid(),
+                role: 'assistant',
+                parts: [
+                  {
+                    type: 'text',
+                    text: '工具结果过多，接近上下文上限，已停止继续调用工具。请压缩历史或继续提问。',
+                  },
+                ],
+                createdAt: Date.now(),
+              },
+            ])
+            break
+          }
+        }
         const requestMessages: Message[] = systemText
           ? [
               {
@@ -1586,19 +1809,27 @@ export default function App() {
               })
             } else if (event.type === 'error') {
               streamError = event.message
-              if (activeIdRef.current === targetId) setError(event.message)
+              if (isContextOverflowError(event.message)) contextOverflow = true
+              if (!controller.signal.aborted && activeIdRef.current === targetId) {
+                setError(event.message)
+              }
+              break
             }
           }
         } catch (e) {
           if (controller.signal.aborted) {
             aborted = true
             finishStepMetrics()
-            const partial = streamingParts()
-            if (partial.length > 0) {
+            // Persist only a real partial answer. A reasoning-only or empty
+            // partial would later convert to `content: []` / `content: null`
+            // and brick every following request on strict providers.
+            if (answer) {
               commit([
                 ...convo,
-                { id: uid(), role: 'assistant', parts: partial, createdAt: Date.now() },
+                { id: uid(), role: 'assistant', parts: streamingParts(), createdAt: Date.now() },
               ])
+            } else {
+              paintNow(convo)
             }
             break
           }
@@ -1607,18 +1838,31 @@ export default function App() {
         finishStepMetrics()
         if (controller.signal.aborted) {
           aborted = true
-          const partial = streamingParts()
-          if (partial.length > 0) {
+          if (answer) {
             commit([
               ...convo,
-              { id: uid(), role: 'assistant', parts: partial, createdAt: Date.now() },
+              { id: uid(), role: 'assistant', parts: streamingParts(), createdAt: Date.now() },
             ])
+          } else {
+            paintNow(convo)
           }
           break
         }
         if (aborted) break
-        if (streamError && !answer && calls.length === 0) {
+        if (streamError) {
+          // Any stream error ends the step as a failed turn, even when partial
+          // text or tool calls already arrived. Never execute tools from a
+          // failed stream and never feed a half answer into the memory engine,
+          // title, annotations or auto-compaction as if it succeeded.
           ok = false
+          if (answer) {
+            commit([
+              ...convo,
+              { id: uid(), role: 'assistant', parts: streamingParts(), createdAt: Date.now() },
+            ])
+          } else {
+            paintNow(convo)
+          }
           break
         }
         // A model can write a tool call into its prose instead of emitting a
@@ -1638,15 +1882,21 @@ export default function App() {
           )
         }
         if (calls.length === 0) {
-          commit([
-            ...convo,
-            {
-              id: uid(),
-              role: 'assistant',
-              parts: streamingParts(),
-              createdAt: Date.now(),
-            },
-          ])
+          // An empty completion (no text, no tool calls) must not persist an
+          // empty assistant row / reasoning-only row.
+          if (answer) {
+            commit([
+              ...convo,
+              {
+                id: uid(),
+                role: 'assistant',
+                parts: streamingParts(),
+                createdAt: Date.now(),
+              },
+            ])
+          } else {
+            paintNow(convo)
+          }
           break
         }
         commit([
@@ -1690,6 +1940,31 @@ export default function App() {
             },
           ])
           await nextPaint()
+          if (controller.signal.aborted) {
+            // Stop pressed during the paint frame: never execute a side-effecting
+            // tool after the user already cancelled the run.
+            commit(
+              convo.map((m) =>
+                m.id === toolMessageId
+                  ? {
+                      ...m,
+                      parts: [
+                        {
+                          type: 'tool_result' as const,
+                          id: call.id,
+                          name: call.name,
+                          content: '已取消',
+                          isError: true,
+                          status: 'done' as const,
+                        },
+                      ],
+                    }
+                  : m,
+              ),
+            )
+            aborted = true
+            break
+          }
 
           let content: string
           let isError = false
@@ -1719,10 +1994,12 @@ export default function App() {
                 if (localTool) {
                   content = await localTool.run(call.args as Record<string, unknown>)
                 } else if (settings.enableHistoryTool && isHistoryTool(call.name)) {
-                  content = await runHistoryTool(
-                    call.name,
-                    call.args as Record<string, unknown>,
-                    { embedding: hydrateEmbedding(settings.embedding), excludeConvId: targetId },
+                  content = await raceAbort(
+                    runHistoryTool(call.name, call.args as Record<string, unknown>, {
+                      embedding: hydrateEmbedding(settings.embedding),
+                      excludeConvId: targetId,
+                      signal: controller.signal,
+                    }),
                   )
                 } else {
                   const tool = tools.find((t) => t.name === call.name)
@@ -1730,10 +2007,12 @@ export default function App() {
                     isError = true
                     content = `未知工具：${call.name}`
                   } else {
-                    const result = await api.callTool(
-                      tool.serverId,
-                      tool.remoteName,
-                      call.args as Record<string, unknown>,
+                    const result = await raceAbort(
+                      api.callTool(
+                        tool.serverId,
+                        tool.remoteName,
+                        call.args as Record<string, unknown>,
+                      ),
                     )
                     content = resultText(result)
                     if (result && typeof result === 'object' && (result as { isError?: boolean }).isError) {
@@ -1839,7 +2118,11 @@ export default function App() {
           break
         }
       }
-      if (!aborted) {
+      // Only the loop running out of its step budget counts as hitting the
+      // limit (`step` reaches MAX_TOOL_STEPS only on natural exhaustion). An
+      // error or an empty completion after a tool round also leaves the last
+      // row as `role: 'tool'`, but must not get a misleading step-limit notice.
+      if (!aborted && ok && step === MAX_TOOL_STEPS) {
         const last = convo[convo.length - 1]
         if (last?.role === 'tool') {
           commit([
@@ -1853,11 +2136,13 @@ export default function App() {
           ])
         }
       }
+      }
     } catch (e) {
       if (controller.signal.aborted) {
         aborted = true
       } else {
         ok = false
+        if (isContextOverflowError(String(e))) contextOverflow = true
         if (activeIdRef.current === targetId) setError(String(e))
       }
     } finally {
@@ -1866,7 +2151,8 @@ export default function App() {
       const bgModel = (utilityModel?.model ?? model.model).trim()
       // Auto-compact a successful turn before persisting it, so the saved
       // transcript is the compacted one and the next request stays small.
-      if (settings.autoCompact && !aborted && ok && bgModel) {
+      // A context-length failure may also compact so the conversation heals.
+      if (settings.autoCompact && !aborted && (ok || contextOverflow) && bgModel) {
         const window =
           model.contextWindow ?? inferModelMeta(model.model, provider.protocol).contextWindow
         const requestConvo = labelUserMessages(trimHistoryImages(convo, settings.historyImageTurns))
@@ -1923,7 +2209,7 @@ export default function App() {
         }
       }
       try {
-        if (!aborted && ok && shouldPersistRun(lifecycle)) {
+        if (!aborted && !controller.signal.aborted && ok && shouldPersistRun(lifecycle)) {
           if (settings.enableMemory && bgModel) {
             // The ledger engine decides whether this turn is worth processing
             // (trivial acknowledgements finish immediately). Wait for a quiet
@@ -1933,13 +2219,21 @@ export default function App() {
             const timer = window.setTimeout(() => {
               memoryPipelineTimers.current.delete(targetId)
               const embeddingCfg = hydrateEmbedding(settings.embedding)
+              // Never orphan an older still-running pipeline for this
+              // conversation: abort it before replacing its controller so
+              // archive/trash/purge can always cancel the live pass.
+              memoryPipelinesRef.current.get(targetId)?.abort()
+              const pipelineController = new AbortController()
+              memoryPipelinesRef.current.set(targetId, pipelineController)
               void enqueueMemoryPipeline(
                 targetId,
                 bgProvider,
                 bgModel,
                 settings.autoConfirmExtracted,
+                { signal: pipelineController.signal },
               )
                 .then(async () => {
+                  if (pipelineController.signal.aborted) return
                   refreshAll()
                   // Keep the semantic index warm after new events/memories land.
                   try {
@@ -1949,6 +2243,11 @@ export default function App() {
                   }
                 })
                 .catch(() => undefined)
+                .finally(() => {
+                  if (memoryPipelinesRef.current.get(targetId) === pipelineController) {
+                    memoryPipelinesRef.current.delete(targetId)
+                  }
+                })
             }, 20_000)
             memoryPipelineTimers.current.set(targetId, timer)
           }
@@ -1980,17 +2279,23 @@ export default function App() {
         // Decide after compaction and save: a Stop pressed during those awaits
         // must hold the queue too. The interrupt marker is consumed here, in the
         // same tick that drops the run, so a stale marker cannot outlive it.
-        const stopped = controller.signal.aborted || !shouldPersistRun(lifecycle)
+        const discarding = !shouldPersistRun(lifecycle)
+        const stopped = controller.signal.aborted || discarding
         const interrupted = interruptRef.current.delete(targetId)
-        const reason: DrainReason = stopped ? (interrupted ? 'interrupt' : 'stop') : 'complete'
+        // A destructive discard (archive/trash/purge) must never drain the
+        // outbox, even when a Ctrl+Enter marker was set before it.
+        const reason: DrainReason = stopped
+          ? interrupted && !discarding
+            ? 'interrupt'
+            : 'stop'
+          : 'complete'
         runsRef.current.delete(targetId)
         startingRef.current.delete(targetId)
         markRunning(targetId, false)
-        try {
-          drainRef.current(targetId, convo, reason, saveTitle)
-        } finally {
-          lifecycle.finish()
-        }
+        // Settle waiters (destructive actions awaiting `run.settled`) before
+        // deciding whether the next queued turn may start.
+        lifecycle.finish()
+        drainRef.current(targetId, convo, reason, saveTitle)
       }
     }
   }
@@ -2046,7 +2351,9 @@ export default function App() {
     const text = input.trim()
     if ((!text && pendingImages.length === 0) || loadingConversation) return
     const targetId = activeIdRef.current || uid()
-    if (compactingRef.current.has(targetId)) {
+    // Only a manual compaction blocks composing; auto-compaction runs inside
+    // the finishing run, where Enter is promised to queue into the outbox.
+    if (compactionTasksRef.current.has(targetId)) {
       setNotice('正在压缩，稍后再试')
       return
     }
@@ -2114,7 +2421,7 @@ export default function App() {
     const existingId = activeIdRef.current
     const targetId = existingId || uid()
     if (runsRef.current.has(targetId) || startingRef.current.has(targetId)) return
-    if (compactingRef.current.has(targetId)) {
+    if (compactionTasksRef.current.has(targetId)) {
       setNotice('正在压缩，稍后再试')
       return
     }
@@ -2135,7 +2442,7 @@ export default function App() {
     if (loadingConversation || !text.trim()) return
     const targetId = activeIdRef.current || uid()
     if (runsRef.current.has(targetId) || startingRef.current.has(targetId)) return
-    if (compactingRef.current.has(targetId)) {
+    if (compactionTasksRef.current.has(targetId)) {
       setNotice('正在压缩，稍后再试')
       return
     }
@@ -2392,6 +2699,12 @@ export default function App() {
   const archivedMemories = memories.filter(
     (m) => m.status === 'archived' || m.status === 'forgotten',
   )
+  // The History "memory archive" tab lets regular users inspect and clean up
+  // former beliefs too; superseded items otherwise have no entry point.
+  const historyArchivedMemories = memories.filter(
+    (m) =>
+      m.status === 'archived' || m.status === 'forgotten' || m.status === 'superseded',
+  )
   const candidateMemories = memories.filter((m) => m.status === 'candidate')
   const uncertainMemories = memories.filter((m) => m.status === 'uncertain')
   const supersededMemories = memories.filter((m) => m.status === 'superseded')
@@ -2529,7 +2842,13 @@ export default function App() {
     setHistorySelection(allHistorySelected ? new Set() : new Set(historyRows.map((c) => c.id)))
   }
 
-  const jumpToHit = async (convId: string, msgId: string) => {
+  const jumpToHit = async (convId: string, msgId: string, fromTrash = false) => {
+    if (fromTrash) {
+      // Trashed conversations are read-only until restored; the chat composer
+      // must never write into a row that the 30-day cleanup is still tracking.
+      setNotice('回收站中的对话为只读，请先恢复后再打开')
+      return
+    }
     await openConversation(convId, msgId)
     setPage('chat')
   }
@@ -3104,7 +3423,7 @@ export default function App() {
             setHistoryTab={setHistoryTab}
             archivedConversations={archivedConversations}
             trashedConversations={trashedConversations}
-            archivedMemories={archivedMemories}
+            archivedMemories={historyArchivedMemories}
             historyInputRef={historyInputRef}
             historyQuery={historyQuery}
             setHistoryQuery={setHistoryQuery}

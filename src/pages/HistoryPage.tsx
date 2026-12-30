@@ -1,4 +1,4 @@
-import type { Dispatch, RefObject, SetStateAction } from 'react'
+import { useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import { groupHistoryHits, highlightParts, type MergedHistoryHit } from '../core/history'
 import { api, type Conversation, type LedgerMemorySummary } from '../core/ipc'
 import type { HistoryTab } from '../core/nav'
@@ -48,7 +48,7 @@ export function HistoryPage({
   indexing: boolean
   embeddingIssue: string
   runIndexing: (silent?: boolean) => Promise<void>
-  jumpToHit: (convId: string, msgId: string) => Promise<void>
+  jumpToHit: (convId: string, msgId: string, fromTrash?: boolean) => Promise<void>
   historyRows: Conversation[]
   allHistorySelected: boolean
   historySelection: Set<string>
@@ -65,6 +65,12 @@ export function HistoryPage({
   setNotice: (text: string) => void
 }) {
   const historyGroups = groupHistoryHits(historyHits)
+  const [memoryPurgeConfirm, setMemoryPurgeConfirm] = useState<string | null>(null)
+  const changeTab = (tab: HistoryTab) => {
+    // Switching tabs cancels a half-armed "purge memory" confirmation.
+    setMemoryPurgeConfirm(null)
+    setHistoryTab(tab)
+  }
   return (
           <div className="page-wrap">
             <div className="page">
@@ -76,27 +82,27 @@ export function HistoryPage({
               <div className="tabs">
                 <button
                   className={`tab${historyTab === 'search' ? ' active' : ''}`}
-                  onClick={() => setHistoryTab('search')}
+                  onClick={() => changeTab('search')}
                 >
                   <Icon name="search" size={14} /> 搜索
                 </button>
                 <button
                   className={`tab${historyTab === 'archived' ? ' active' : ''}`}
-                  onClick={() => setHistoryTab('archived')}
+                  onClick={() => changeTab('archived')}
                 >
                   <Icon name="archive" size={14} /> 已归档
                   <em>{archivedConversations.length}</em>
                 </button>
                 <button
                   className={`tab${historyTab === 'trash' ? ' active' : ''}`}
-                  onClick={() => setHistoryTab('trash')}
+                  onClick={() => changeTab('trash')}
                 >
                   <Icon name="trash" size={14} /> 回收站
                   <em>{trashedConversations.length}</em>
                 </button>
                 <button
                   className={`tab${historyTab === 'memory' ? ' active' : ''}`}
-                  onClick={() => setHistoryTab('memory')}
+                  onClick={() => changeTab('memory')}
                 >
                   <Icon name="brain" size={14} /> 记忆归档
                   <em>{archivedMemories.length}</em>
@@ -288,7 +294,7 @@ export function HistoryPage({
                         />
                         <button
                           className="manage-title"
-                          onClick={() => void jumpToHit(conv.id, '')}
+                          onClick={() => void jumpToHit(conv.id, '', historyTab === 'trash')}
                         >
                           {conv.title || '未命名'}
                         </button>
@@ -313,7 +319,7 @@ export function HistoryPage({
               {historyTab === 'memory' && (
                 <Section
                   title="记忆归档"
-                  desc="被归档或用户遗忘的记忆；恢复后按进入前状态回到记忆账本，彻底清除会留下不可恢复的删除记录"
+                  desc="被归档、遗忘或已被新说法取代的旧观点；恢复后按进入前状态回到记忆账本，彻底清除需再次点击确认且不可恢复"
                   actions={
                     <button className="btn" onClick={() => void refreshAll()}>
                       <Icon name="refresh" size={14} /> 刷新
@@ -324,7 +330,11 @@ export function HistoryPage({
                     {archivedMemories.map((entry) => (
                       <div className="manage-row" key={entry.memory_id}>
                         <span className="badge mem-identity">
-                          {entry.status === 'forgotten' ? '已遗忘' : '已归档'}
+                          {entry.status === 'forgotten'
+                            ? '已遗忘'
+                            : entry.status === 'superseded'
+                              ? '旧说法'
+                              : '已归档'}
                         </span>
                         <span className="memory-archived-text" title={entry.content}>
                           {entry.content}
@@ -335,23 +345,31 @@ export function HistoryPage({
                         <span className="manage-meta">
                           {formatDate(Date.parse(entry.updated_at))}
                         </span>
+                        {entry.status !== 'superseded' && (
+                          <button
+                            className="btn small"
+                            onClick={async () => {
+                              try {
+                                await api.memoryLedgerRestore(entry.memory_id)
+                                setNotice('已恢复记忆')
+                              } catch (e) {
+                                setNotice(String(e))
+                              }
+                              await refreshAll()
+                            }}
+                          >
+                            恢复
+                          </button>
+                        )}
                         <button
-                          className="btn small"
+                          className={`btn small danger${memoryPurgeConfirm === entry.memory_id ? ' confirm' : ''}`}
                           onClick={async () => {
-                            try {
-                              await api.memoryLedgerRestore(entry.memory_id)
-                              setNotice('已恢复记忆')
-                            } catch (e) {
-                              setNotice(String(e))
+                            if (memoryPurgeConfirm !== entry.memory_id) {
+                              setMemoryPurgeConfirm(entry.memory_id)
+                              setNotice('再次点击「确认彻底删除」将永久清除该记忆，且不可恢复')
+                              return
                             }
-                            await refreshAll()
-                          }}
-                        >
-                          恢复
-                        </button>
-                        <button
-                          className="btn small danger"
-                          onClick={async () => {
+                            setMemoryPurgeConfirm(null)
                             try {
                               await api.memoryLedgerPurge(entry.memory_id, 'manual')
                               setNotice('已彻底清除记忆')
@@ -361,7 +379,7 @@ export function HistoryPage({
                             await refreshAll()
                           }}
                         >
-                          彻底删除
+                          {memoryPurgeConfirm === entry.memory_id ? '确认彻底删除' : '彻底删除'}
                         </button>
                       </div>
                     ))}

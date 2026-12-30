@@ -1,6 +1,7 @@
 import { embedTexts, type EmbeddingConfig } from './kb'
 import { filterSemanticHits, mergeHistoryHits, type MergedHistoryHit } from './history'
 import { api, type Conversation } from './ipc'
+import { sanitizeStoredMessages } from './messages'
 import { formatStamp, toMillis } from './time-context'
 import type { Message, ToolSchema } from './types'
 
@@ -160,6 +161,8 @@ export interface HistoryToolContext {
   embedding: EmbeddingConfig
   /** Do not return the conversation the user is currently in. */
   excludeConvId?: string
+  /** Cancels an in-flight semantic query when the chat run is stopped. */
+  signal?: AbortSignal
 }
 
 export async function runHistoryTool(
@@ -178,20 +181,27 @@ export async function runHistoryTool(
     }
     const limit = Math.min(20, Math.max(1, Number(args.limit) || 8))
 
-    const keyword = await api.searchHistoryFts(query, 40)
+    // Exclude the current conversation inside SQL: filtering after top-K would
+    // let hits from the current chat crowd out every other conversation.
+    const excluded = ctx.excludeConvId ?? null
+    const keyword = await api.searchHistoryFts(query, 40, excluded)
     let semantic: typeof keyword = []
     const model = ctx.embedding.model.trim()
-    if (model && ctx.embedding.baseUrl.trim()) {
+    if (model && ctx.embedding.baseUrl.trim() && !ctx.signal?.aborted) {
       try {
-        const [vector] = await embedTexts([query], ctx.embedding)
-        semantic = await api.searchHistoryVectors(model, vector, 40)
+        const [vector] = await embedTexts([query], ctx.embedding, {
+          timeoutMs: 8_000,
+          priority: true,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        })
+        if (!ctx.signal?.aborted) {
+          semantic = await api.searchHistoryVectors(model, vector, 40, excluded)
+        }
       } catch {
         // The keyword index is enough to answer; never fail the tool on embeddings.
       }
     }
-    const merged = mergeHistoryHits(keyword, filterSemanticHits(semantic), 40).filter(
-      (hit) => !ctx.excludeConvId || hit.convId !== ctx.excludeConvId,
-    )
+    const merged = mergeHistoryHits(keyword, filterSemanticHits(semantic), 40)
     if (merged.length === 0) {
       return JSON.stringify({ count: 0, results: [], hint: '没有找到匹配的历史对话。' })
     }
@@ -203,14 +213,18 @@ export async function runHistoryTool(
     if (!conversationId) throw new Error('conversationId 不能为空')
     const raw = await api.getConversation(conversationId)
     if (!raw) throw new Error('找不到这个对话，可能已被彻底删除')
-    let messages: Message[]
+    let decoded: unknown
     try {
-      messages = JSON.parse(raw) as Message[]
+      decoded = JSON.parse(raw)
     } catch {
       throw new Error('对话数据损坏，无法读取')
     }
-    if (!Array.isArray(messages)) throw new Error('对话数据格式无效')
-    return formatConversation(messages, conversationId, String(args.aroundMessageId ?? ''))
+    if (!Array.isArray(decoded)) throw new Error('对话数据格式无效')
+    return formatConversation(
+      sanitizeStoredMessages(decoded),
+      conversationId,
+      String(args.aroundMessageId ?? ''),
+    )
   }
 
   throw new Error(`未知历史工具：${name}`)

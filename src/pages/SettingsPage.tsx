@@ -5,8 +5,10 @@ import { inferModelMeta } from '../core/model-meta'
 import type { ProviderConfig } from '../core/providers'
 import { uid, type ModelSetting, type ProviderSetting, type Settings } from '../core/settings'
 import {
+  deleteStoredKey,
   EMBEDDING_OWNER,
   embeddingSecretKey,
+  forgetOwner,
   KEYCHAIN_SENTINEL,
   providerSecretKey,
   storeKey,
@@ -17,6 +19,14 @@ import { approximateCity, systemTimeZone } from '../core/time-context'
 import { RELEASES_PAGE, type UpdateCheck } from '../core/update'
 import { Field, Section } from '../ui/Form'
 import { Icon } from '../ui/Icon'
+
+function urlOrigin(raw: string): string {
+  try {
+    return new URL(raw.trim()).origin
+  } catch {
+    return ''
+  }
+}
 
 /** Plain anchor in the browser preview, system browser via opener in Tauri. */
 function ExternalLink({ href, children }: { href: string; children: ReactNode }) {
@@ -98,9 +108,33 @@ export function SettingsPage({
   // Keys are never written to localStorage: the input is a one-shot draft that
   // commits to the OS credential store on blur; settings keep only the sentinel.
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({})
+  const keyDraftsRef = useRef<Record<string, string>>({})
+  const setDraft = (owner: string, value: string) => {
+    const next = { ...keyDraftsRef.current, [owner]: value }
+    keyDraftsRef.current = next
+    setKeyDrafts(next)
+  }
+  /** Remove a draft; with `onlyIfValue`, keep a newer draft typed meanwhile. */
+  const deleteDraft = (owner: string, onlyIfValue?: string) => {
+    const current = keyDraftsRef.current
+    if (!(owner in current)) return
+    const trimmed = (current[owner] ?? '').trim()
+    if (onlyIfValue !== undefined && trimmed && trimmed !== onlyIfValue) return
+    const next = { ...current }
+    delete next[owner]
+    keyDraftsRef.current = next
+    setKeyDrafts(next)
+  }
   const [keyStatus, setKeyStatus] = useState<Record<string, string>>({})
-  /** In-flight key writes, so blur and a button click share one store call. */
-  const pendingCommits = useRef(new Map<string, Promise<string | null>>())
+  type KeyCommit =
+    | { kind: 'unchanged' }
+    | { kind: 'stored'; value: string }
+    | { kind: 'cleared' }
+    | { kind: 'failed' }
+  /** Per-owner serial key operations (write, clear, delete) in submission order. */
+  const pendingCommits = useRef(new Map<string, Promise<KeyCommit>>())
+  /** Origin of the Base URL field when it gained focus (before any edit). */
+  const focusOrigins = useRef<Record<string, string>>({})
   const [embeddingProviderChoice, setEmbeddingProviderChoice] = useState('')
 
   // One fresh check per visit to this page: the status is also updated by real
@@ -120,55 +154,129 @@ export function SettingsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  /** Commit a freshly typed embedding key before a network action sees it. */
-  const withEmbeddingDraft = async (): Promise<Settings['embedding']> => {
-    const stored = await commitKeyDraft(
-      EMBEDDING_OWNER,
-      embeddingSecretKey(),
-      settings.embedding.apiKey,
-      () =>
-        setSettings((s) => ({
-          ...s,
-          embedding: { ...s.embedding, apiKey: KEYCHAIN_SENTINEL },
-        })),
-    )
-    return stored ? { ...settings.embedding, apiKey: stored } : settings.embedding
+  const enqueueKeyJob = (owner: string, work: () => Promise<KeyCommit>): Promise<KeyCommit> => {
+    const previous =
+      pendingCommits.current.get(owner) ?? Promise.resolve<KeyCommit>({ kind: 'unchanged' })
+    const job = previous
+      .catch((): KeyCommit => ({ kind: 'unchanged' }))
+      .then(work)
+    pendingCommits.current.set(owner, job)
+    void job.finally(() => {
+      if (pendingCommits.current.get(owner) === job) pendingCommits.current.delete(owner)
+    })
+    return job
   }
 
   const commitKeyDraft = (
     owner: string,
     secretKey: string,
-    rawStored: string,
     markSentinel: () => void,
-  ): Promise<string | null> => {
-    const pending = pendingCommits.current.get(owner)
-    if (pending) return pending
-    const value = (keyDrafts[owner] ?? '').trim()
-    if (!value) return Promise.resolve(null)
-    const job = (async () => {
+    applyEmpty: () => void,
+  ): Promise<KeyCommit> => {
+    const draft = keyDraftsRef.current[owner]
+    if (draft === undefined) {
+      return (
+        pendingCommits.current.get(owner) ?? Promise.resolve<KeyCommit>({ kind: 'unchanged' })
+      )
+    }
+    const value = draft.trim()
+    // Chain per owner instead of sharing one in-flight promise: if the user
+    // pastes key B while key A is still being written, B must be written after
+    // A and must not be wiped by A's completion handler.
+    return enqueueKeyJob(owner, async () => {
+      if (!value) {
+        // Explicitly clearing the input removes the stored key. Leaving an
+        // old key hidden behind an empty field caused it to be sent to a new
+        // endpoint after changing Base URL.
+        await deleteStoredKey(owner, secretKey)
+        forgetOwner(owner)
+        setKeyStatus((s) => ({ ...s, [owner]: '已清除该 Key' }))
+        if ((keyDraftsRef.current[owner] ?? '').trim() === '') deleteDraft(owner)
+        applyEmpty()
+        return { kind: 'cleared' }
+      }
       const stored = await storeKey(secretKey, owner, value)
       if (!stored) {
         setKeyStatus((s) => ({ ...s, [owner]: '无法访问系统凭据存储，Key 未保存' }))
-        return null
+        return { kind: 'failed' }
       }
       setKeyStatus((s) => ({ ...s, [owner]: '已存入系统凭据管理器' }))
-      setKeyDrafts((d) => {
-        const next = { ...d }
-        delete next[owner]
-        return next
-      })
+      // Keep a newer draft that arrived while this write was in flight.
+      deleteDraft(owner, value)
       // Hydration and the boot cache only follow rows marked with the sentinel,
-      // so every successful store must mark the row — including the first-ever
-      // key, where there was no plaintext value to scrub.
-      if (rawStored !== KEYCHAIN_SENTINEL) markSentinel()
-      return value
-    })()
-    const clear = () => {
-      if (pendingCommits.current.get(owner) === job) pendingCommits.current.delete(owner)
+      // so every successful store must mark the row. Doing it unconditionally
+      // also covers a write queued behind a clear that emptied the row.
+      markSentinel()
+      return { kind: 'stored', value }
+    })
+  }
+
+  /** Commit a freshly typed embedding key before a network action sees it. */
+  const withEmbeddingDraft = async (): Promise<Settings['embedding']> => {
+    const result = await commitKeyDraft(
+      EMBEDDING_OWNER,
+      embeddingSecretKey(),
+      () =>
+        setSettings((s) => ({
+          ...s,
+          embedding: { ...s.embedding, apiKey: KEYCHAIN_SENTINEL },
+        })),
+      () =>
+        setSettings((s) => ({
+          ...s,
+          embedding: { ...s.embedding, apiKey: '' },
+        })),
+    )
+    if (result.kind === 'stored') return { ...settings.embedding, apiKey: result.value }
+    if (result.kind === 'cleared') return { ...settings.embedding, apiKey: '' }
+    return settings.embedding
+  }
+
+  const handleBaseUrlBlur = (owner: string, value: string, clearKey: () => void) => {
+    const origin = urlOrigin(value)
+    if (!origin) return
+    // Compare against the origin the field had when it gained focus, not a
+    // mount-time snapshot: the Base URL can be replaced programmatically
+    // (「从供应商带入…」), and a key copied for that new origin must survive.
+    const previous = focusOrigins.current[owner] ?? ''
+    delete focusOrigins.current[owner]
+    if (previous && previous !== origin) {
+      // A key belongs to the endpoint origin it was entered for. Never carry
+      // it silently to a different host after the Base URL is edited.
+      clearKey()
     }
-    void job.then(clear, clear)
-    pendingCommits.current.set(owner, job)
-    return job
+  }
+
+  const clearKeyForOwner = (
+    owner: string,
+    secretKey: string,
+    resetSettings: () => void,
+  ) => {
+    deleteDraft(owner)
+    // Serialize the deletion behind any in-flight store for this owner, so a
+    // slow `secretPut` cannot resurrect the old key after the delete finishes.
+    void enqueueKeyJob(owner, async () => {
+      await deleteStoredKey(owner, secretKey)
+      forgetOwner(owner)
+      setKeyStatus((s) => ({
+        ...s,
+        [owner]: 'Base URL 已更换，原 Key 已清除，请重新填写',
+      }))
+      resetSettings()
+      return { kind: 'cleared' }
+    })
+  }
+
+  const clearEmbeddingKey = () => {
+    clearKeyForOwner(EMBEDDING_OWNER, embeddingSecretKey(), () =>
+      setSettings((s) => ({ ...s, embedding: { ...s.embedding, apiKey: '' } })),
+    )
+  }
+
+  const clearProviderKey = (providerId: string) => {
+    clearKeyForOwner(providerId, providerSecretKey(providerId), () =>
+      patchProvider(providerId, { apiKey: '' }),
+    )
   }
   return (
           <div className="page-wrap">
@@ -286,13 +394,19 @@ export function SettingsPage({
                             // Clicking the button blurs the key input first;
                             // await that same write (or the one started here)
                             // so the first fetch cannot send an empty key.
-                            const stored = await commitKeyDraft(
+                            const result = await commitKeyDraft(
                               p.id,
                               providerSecretKey(p.id),
-                              p.apiKey,
                               () => patchProvider(p.id, { apiKey: KEYCHAIN_SENTINEL }),
+                              () => patchProvider(p.id, { apiKey: '' }),
                             )
-                            await fetchModels(stored ? { ...p, apiKey: stored } : p)
+                            const next =
+                              result.kind === 'stored'
+                                ? { ...p, apiKey: result.value }
+                                : result.kind === 'cleared'
+                                  ? { ...p, apiKey: '' }
+                                  : p
+                            await fetchModels(next)
                           })()
                         }
                       >
@@ -308,7 +422,14 @@ export function SettingsPage({
                     </div>
                     <div className="provider-grid provider-endpoint">
                       <Field label="Base URL">
-                        <input value={p.baseUrl} onChange={(e) => patchProvider(p.id, { baseUrl: e.target.value })} />
+                        <input
+                          value={p.baseUrl}
+                          onChange={(e) => patchProvider(p.id, { baseUrl: e.target.value })}
+                          onFocus={() => {
+                            focusOrigins.current[p.id] = urlOrigin(p.baseUrl)
+                          }}
+                          onBlur={(e) => handleBaseUrlBlur(p.id, e.target.value, () => clearProviderKey(p.id))}
+                        />
                       </Field>
                       <Field label="API Key">
                         <input
@@ -316,15 +437,18 @@ export function SettingsPage({
                           value={keyDrafts[p.id] ?? ''}
                           placeholder={
                             p.apiKey === KEYCHAIN_SENTINEL
-                              ? '已存入系统凭据管理器，输入新值以更换'
+                              ? '已存入系统凭据管理器，输入新值以更换，清空后失焦可删除'
                               : p.apiKey
                                 ? '已保存在设置中，输入新值以移入系统凭据管理器'
                                 : 'sk-…'
                           }
-                          onChange={(e) => setKeyDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
+                          onChange={(e) => setDraft(p.id, e.target.value)}
                           onBlur={() =>
-                            void commitKeyDraft(p.id, providerSecretKey(p.id), p.apiKey, () =>
-                              patchProvider(p.id, { apiKey: KEYCHAIN_SENTINEL }),
+                            void commitKeyDraft(
+                              p.id,
+                              providerSecretKey(p.id),
+                              () => patchProvider(p.id, { apiKey: KEYCHAIN_SENTINEL }),
+                              () => patchProvider(p.id, { apiKey: '' }),
                             )
                           }
                         />
@@ -631,11 +755,15 @@ export function SettingsPage({
                       value={settings.embedding.baseUrl}
                       onChange={(e) => {
                         setEmbeddingProviderChoice('')
-                        setSettings({
-                          ...settings,
-                          embedding: { ...settings.embedding, baseUrl: e.target.value },
-                        })
+                        setSettings((s) => ({
+                          ...s,
+                          embedding: { ...s.embedding, baseUrl: e.target.value },
+                        }))
                       }}
+                      onFocus={() => {
+                        focusOrigins.current[EMBEDDING_OWNER] = urlOrigin(settings.embedding.baseUrl)
+                      }}
+                      onBlur={(e) => handleBaseUrlBlur(EMBEDDING_OWNER, e.target.value, clearEmbeddingKey)}
                     />
                   </Field>
                   <Field label="模型" hint="历史语义索引与记忆语义召回都使用此模型；更换后会在后台按新模型重建索引。可手填或从下拉里选。">
@@ -643,10 +771,10 @@ export function SettingsPage({
                       value={settings.embedding.model}
                       list="embedding-models"
                       onChange={(e) =>
-                        setSettings({
-                          ...settings,
-                          embedding: { ...settings.embedding, model: e.target.value },
-                        })
+                        setSettings((s) => ({
+                          ...s,
+                          embedding: { ...s.embedding, model: e.target.value },
+                        }))
                       }
                     />
                   </Field>
@@ -656,24 +784,26 @@ export function SettingsPage({
                       value={keyDrafts[EMBEDDING_OWNER] ?? ''}
                       placeholder={
                         settings.embedding.apiKey === KEYCHAIN_SENTINEL
-                          ? '已存入系统凭据管理器，输入新值以更换'
+                          ? '已存入系统凭据管理器，输入新值以更换，清空后失焦可删除'
                           : settings.embedding.apiKey
                             ? '已保存在设置中，输入新值以移入系统凭据管理器'
                             : '留空表示该嵌入服务不需要 Key'
                       }
-                      onChange={(e) =>
-                        setKeyDrafts((d) => ({ ...d, [EMBEDDING_OWNER]: e.target.value }))
-                      }
+                      onChange={(e) => setDraft(EMBEDDING_OWNER, e.target.value)}
                       onBlur={() =>
                         void commitKeyDraft(
                           EMBEDDING_OWNER,
                           embeddingSecretKey(),
-                          settings.embedding.apiKey,
                           () =>
-                            setSettings({
-                              ...settings,
-                              embedding: { ...settings.embedding, apiKey: KEYCHAIN_SENTINEL },
-                            }),
+                            setSettings((s) => ({
+                              ...s,
+                              embedding: { ...s.embedding, apiKey: KEYCHAIN_SENTINEL },
+                            })),
+                          () =>
+                            setSettings((s) => ({
+                              ...s,
+                              embedding: { ...s.embedding, apiKey: '' },
+                            })),
                         )
                       }
                     />

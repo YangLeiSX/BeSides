@@ -269,24 +269,80 @@ export interface LedgerProposeOutcome {
   existing_memory_id?: string
 }
 
-/** Extract readable text from an MCP `tools/call` result for the transcript. */
+/** Hard cap for one tool result entering the model context and SQLite. */
+export const MAX_TOOL_RESULT_CHARS = 20_000
+
+function clipToolText(text: string): string {
+  if (text.length <= MAX_TOOL_RESULT_CHARS) return text
+  return `${text.slice(0, MAX_TOOL_RESULT_CHARS)}\n…[工具结果过长，已截断；原始长度 ${text.length} 字符]`
+}
+
+/**
+ * Extract readable text from an MCP `tools/call` result for the transcript.
+ * Binary/structured MCP blocks (images, audio, blobs) must never be serialized
+ * as multi-megabyte base64 text into the model context; they become short
+ * placeholders, and every result is capped so a huge tool output cannot wedge
+ * the conversation in a permanent context-length error loop.
+ */
 export function resultText(value: unknown): string {
   if (value && typeof value === 'object') {
     const v = value as {
-      content?: Array<{ text?: string }>
-      result?: { content?: Array<{ text?: string }> }
+      content?: unknown
+      result?: { content?: unknown }
     }
-    const parts = v.content ?? v.result?.content
-    if (Array.isArray(parts)) {
-      return parts.map((p) => p.text ?? '').join('\n') || JSON.stringify(value)
+    const parts = Array.isArray(v.content)
+      ? v.content
+      : Array.isArray(v.result?.content)
+        ? v.result.content
+        : null
+    if (parts) {
+      const texts: string[] = []
+      for (const part of parts) {
+        if (!part || typeof part !== 'object') continue
+        const p = part as Record<string, unknown>
+        if (typeof p.text === 'string') {
+          texts.push(p.text)
+        } else if (p.type === 'resource' && p.resource && typeof p.resource === 'object') {
+          // Text resources (`{ type: 'resource', resource: { text } }`) are
+          // regular document content; only blobs/binary payloads are elided.
+          const resource = p.resource as Record<string, unknown>
+          if (typeof resource.text === 'string') {
+            texts.push(resource.text)
+          } else {
+            const mime = typeof resource.mimeType === 'string' ? ` ${resource.mimeType}` : ''
+            texts.push(`[resource${mime} 内容已省略]`)
+          }
+        } else if (typeof p.type === 'string') {
+          const mime = typeof p.mimeType === 'string' ? ` ${p.mimeType}` : ''
+          texts.push(`[${p.type}${mime} 内容已省略]`)
+        }
+      }
+      if (texts.length > 0) return clipToolText(texts.join('\n'))
+    }
+    try {
+      const safe = JSON.stringify(value, (key, val) => {
+        if (typeof val !== 'string') return val
+        // Drop embedded base64 payloads / blobs; keep a short size marker.
+        if (key === 'data' || key === 'blob' || key === 'base64') {
+          return `[${key}: ${val.length} chars omitted]`
+        }
+        if (val.length > 2000 && /^[A-Za-z0-9+/=\r\n]+$/.test(val.slice(0, 120))) {
+          return `[${key}: ${val.length} chars omitted]`
+        }
+        return val
+      })
+      return clipToolText(safe ?? '')
+    } catch {
+      return '[工具结果无法序列化]'
     }
   }
-  return JSON.stringify(value)
+  return clipToolText(String(value ?? ''))
 }
 
 interface LocalDb {
   conversations: Conversation[]
   conversationJson: Record<string, string>
+  purged?: string[]
   lastActiveId?: string | null
   servers: McpServerConfig[]
   memories: Array<Record<string, unknown>>
@@ -376,6 +432,12 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       const id = String(args.id)
       const now = Date.now()
       const prev = db.conversations.find((c) => c.id === id)
+      if (prev?.deletedAt) {
+        throw new Error('回收站中的对话不可写入，请先恢复')
+      }
+      if (!prev && db.purged?.includes(id)) {
+        throw new Error('该对话已被彻底删除，无法重新创建')
+      }
       db.conversations = [
         {
           id,
@@ -444,16 +506,19 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
     }
     case 'conversations_purge': {
       const ids = (args.ids as string[]).map(String)
+      const deleted = db.conversations.filter((c) => ids.includes(c.id)).map((c) => c.id)
       db.conversations = db.conversations.filter((c) => !ids.includes(c.id))
-      for (const id of ids) delete db.conversationJson[id]
+      for (const id of deleted) delete db.conversationJson[id]
+      db.purged = [...new Set([...(db.purged ?? []), ...deleted])]
       writeDb(db)
-      return ids.length as T
+      return deleted.length as T
     }
     case 'conversations_purge_expired': {
       const cutoff = Date.now() - Number(args.days ?? 30) * 86_400_000
       const gone = db.conversations.filter((c) => c.deletedAt && c.deletedAt <= cutoff)
       db.conversations = db.conversations.filter((c) => !gone.includes(c))
       for (const c of gone) delete db.conversationJson[c.id]
+      db.purged = [...new Set([...(db.purged ?? []), ...gone.map((c) => c.id)])]
       writeDb(db)
       return gone.length as T
     }
@@ -462,8 +527,10 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
       if (!query) return [] as T
       const terms = query.split(/\s+/)
       const hits: HistoryHit[] = []
+      const excluded = typeof args.excludeConvId === 'string' ? args.excludeConvId : ''
       for (const conv of db.conversations) {
         if (conv.deletedAt) continue
+        if (excluded && conv.id === excluded) continue
         if (terms.every((t) => conv.title.toLowerCase().includes(t))) {
           hits.push({
             convId: conv.id,
@@ -561,7 +628,7 @@ async function invokeBrowser<T>(cmd: string, args: Record<string, unknown> = {})
         event_embedded: 0,
       } as T
     case 'memory_ledger_put_embedding':
-      return undefined as T
+      return false as T
     case 'memory_ledger_narrative_prompt':
       return '' as T
     case 'memory_ledger_propose_event':
@@ -651,10 +718,20 @@ export const api = {
   purgeConversations: (ids: string[]) => call<number>('conversations_purge', { ids }),
   purgeExpiredConversations: (days = 30) =>
     call<number>('conversations_purge_expired', { days }),
-  searchHistoryFts: (query: string, limit = 50) =>
-    call<HistoryHit[]>('history_search_fts', { query, limit }),
-  searchHistoryVectors: (model: string, embedding: number[], limit = 50) =>
-    call<HistoryHit[]>('history_search_vectors', { model, embedding, limit }),
+  searchHistoryFts: (query: string, limit = 50, excludeConvId?: string | null) =>
+    call<HistoryHit[]>('history_search_fts', { query, limit, excludeConvId: excludeConvId ?? null }),
+  searchHistoryVectors: (
+    model: string,
+    embedding: number[],
+    limit = 50,
+    excludeConvId?: string | null,
+  ) =>
+    call<HistoryHit[]>('history_search_vectors', {
+      model,
+      embedding,
+      limit,
+      excludeConvId: excludeConvId ?? null,
+    }),
   historyIndexPending: (model: string, limit = 40) =>
     call<PendingIndexMessage[]>('history_index_pending', { model, limit }),
   historyPutEmbeddings: (
@@ -727,12 +804,14 @@ export const api = {
     ownerId: string,
     model: string,
     vector: number[],
+    expectedContentHash: string,
   ) =>
-    call<void>('memory_ledger_put_embedding', {
+    call<boolean>('memory_ledger_put_embedding', {
       ownerKind,
       ownerId,
       model,
       vector,
+      expectedContentHash,
     }),
   memoryLedgerEmbeddingStats: (model: string) =>
     call<EmbeddingStats>('memory_ledger_embedding_stats', { model }),

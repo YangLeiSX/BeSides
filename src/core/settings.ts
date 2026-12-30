@@ -67,11 +67,25 @@ export const STORAGE_KEY = 'besides.settings.v1'
 export const uid = () => (globalThis.crypto?.randomUUID?.() ?? String(Date.now() + Math.random()))
 
 export function loadSettings(): Settings {
+  let raw: string | null = null
   try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) return migrateSettings(JSON.parse(raw) as Record<string, unknown>)
+    raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return DEFAULT_SETTINGS
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('settings root is not an object')
+    }
+    return migrateSettings(parsed as Record<string, unknown>)
   } catch {
-    // ignore
+    // Keep a recoverable copy of an unparseable blob before App's persistence
+    // effect overwrites the live key with defaults.
+    if (raw) {
+      try {
+        localStorage.setItem(`${STORAGE_KEY}.corrupt-backup`, raw)
+      } catch {
+        // ignore storage failures
+      }
+    }
   }
   return DEFAULT_SETTINGS
 }
@@ -85,12 +99,31 @@ type LegacyProvider = Record<string, unknown> & {
   reasoningEffort?: unknown
 }
 
+const PROTOCOLS: ReadonlyArray<ProviderConfig['protocol']> = [
+  'openai-chat',
+  'openai-responses',
+  'anthropic',
+]
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
 export function migrateSettings(raw: Record<string, unknown>): Settings {
-  const rawProviders = Array.isArray(raw.providers) ? (raw.providers as LegacyProvider[]) : []
+  // Tolerate partially corrupted localStorage: drop bad elements instead of
+  // throwing and losing every other valid provider/prompt.
+  const rawProviders = Array.isArray(raw.providers)
+    ? raw.providers
+        .map(asRecord)
+        .filter((p): p is LegacyProvider => p !== null)
+    : []
   const providers: ProviderSetting[] = rawProviders.map((p) => {
     const rawModels = Array.isArray(p.models) ? p.models : []
-    const looksStructured =
-      rawModels.length > 0 && typeof rawModels[0] === 'object' && rawModels[0] !== null
+    // Any structured entry means the structured format, even when the first
+    // element is corrupted (e.g. [null, { id, model }]).
+    const looksStructured = rawModels.some((m) => asRecord(m) !== null)
     const baseMeta = {
       contextWindow: typeof p.contextWindow === 'number' ? p.contextWindow : undefined,
       maxOutputTokens: typeof p.maxOutputTokens === 'number' ? p.maxOutputTokens : undefined,
@@ -98,33 +131,45 @@ export function migrateSettings(raw: Record<string, unknown>): Settings {
         typeof p.supportsReasoning === 'boolean' ? p.supportsReasoning : undefined,
       reasoningEffort: p.reasoningEffort as ReasoningEffort | undefined,
     }
+    const structuredModels = rawModels
+      .map(asRecord)
+      .filter((m): m is Record<string, unknown> => m !== null)
+    const legacyModels = [
+      ...new Set([
+        ...(typeof p.model === 'string' && p.model ? [p.model] : []),
+        ...rawModels
+          .filter((m): m is string | number => typeof m === 'string' || typeof m === 'number')
+          .map(String),
+      ]),
+    ].filter((id) => id.trim())
     const models: ModelSetting[] = looksStructured
-      ? (rawModels as Array<Record<string, unknown>>).map((m) => ({
-          id: String(m.id ?? uid()),
-          model: String(m.model ?? m.name ?? ''),
-          contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : baseMeta.contextWindow,
-          maxOutputTokens:
-            typeof m.maxOutputTokens === 'number' ? m.maxOutputTokens : baseMeta.maxOutputTokens,
-          supportsReasoning:
-            typeof m.supportsReasoning === 'boolean'
-              ? m.supportsReasoning
-              : baseMeta.supportsReasoning,
-          reasoningEffort: (m.reasoningEffort as ReasoningEffort | undefined) ?? baseMeta.reasoningEffort,
-        }))
-      : [
-          ...new Set([
-            ...(typeof p.model === 'string' && p.model ? [p.model] : []),
-            ...rawModels.map(String),
-          ]),
+      ? [
+          ...structuredModels.map((m) => ({
+            id: String(m.id ?? uid()),
+            model: String(m.model ?? m.name ?? ''),
+            contextWindow:
+              typeof m.contextWindow === 'number' ? m.contextWindow : baseMeta.contextWindow,
+            maxOutputTokens:
+              typeof m.maxOutputTokens === 'number' ? m.maxOutputTokens : baseMeta.maxOutputTokens,
+            supportsReasoning:
+              typeof m.supportsReasoning === 'boolean'
+                ? m.supportsReasoning
+                : baseMeta.supportsReasoning,
+            reasoningEffort:
+              (m.reasoningEffort as ReasoningEffort | undefined) ?? baseMeta.reasoningEffort,
+          })),
+          // Mixed legacy/structured arrays keep their plain string models too.
+          ...legacyModels.map((model) => ({ id: uid(), model, ...baseMeta })),
         ]
-          .filter((id) => id.trim())
-          .map((model) => ({ id: uid(), model, ...baseMeta }))
+      : legacyModels.map((model) => ({ id: uid(), model, ...baseMeta }))
     return {
       id: String(p.id ?? uid()),
       name: String(p.name ?? '供应商'),
-      protocol: (p.protocol as ProviderConfig['protocol']) ?? 'openai-chat',
-      baseUrl: String(p.baseUrl ?? ''),
-      apiKey: String(p.apiKey ?? ''),
+      protocol: PROTOCOLS.includes(p.protocol as ProviderConfig['protocol'])
+        ? (p.protocol as ProviderConfig['protocol'])
+        : 'openai-chat',
+      baseUrl: typeof p.baseUrl === 'string' ? p.baseUrl : '',
+      apiKey: typeof p.apiKey === 'string' ? p.apiKey : '',
       models,
     }
   })
@@ -159,16 +204,32 @@ export function migrateSettings(raw: Record<string, unknown>): Settings {
     }
   }
 
+  const rawEmbedding = asRecord(raw.embedding)
+  const embedding = rawEmbedding
+    ? {
+        baseUrl:
+          typeof rawEmbedding.baseUrl === 'string'
+            ? rawEmbedding.baseUrl
+            : DEFAULT_SETTINGS.embedding.baseUrl,
+        apiKey:
+          typeof rawEmbedding.apiKey === 'string'
+            ? rawEmbedding.apiKey
+            : DEFAULT_SETTINGS.embedding.apiKey,
+        model:
+          typeof rawEmbedding.model === 'string'
+            ? rawEmbedding.model
+            : DEFAULT_SETTINGS.embedding.model,
+      }
+    : DEFAULT_SETTINGS.embedding
   return {
     providers,
     activeModelId,
     utilityModelId,
     systemPrompt: typeof raw.systemPrompt === 'string' ? raw.systemPrompt : '',
-    embedding:
-      raw.embedding && typeof raw.embedding === 'object'
-        ? { ...DEFAULT_SETTINGS.embedding, ...(raw.embedding as Settings['embedding']) }
-        : DEFAULT_SETTINGS.embedding,
-    providerTools: Array.isArray(raw.providerTools) ? raw.providerTools.map(String) : [],
+    embedding,
+    providerTools: Array.isArray(raw.providerTools)
+      ? raw.providerTools.filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
+      : [],
     enableMemory: typeof raw.enableMemory === 'boolean' ? raw.enableMemory : true,
     enableMemoryTools:
       typeof raw.enableMemoryTools === 'boolean' ? raw.enableMemoryTools : true,

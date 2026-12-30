@@ -103,11 +103,13 @@ describe('context compaction', () => {
     const next = await compactMessages(messages, cfg, 'fake-model', { keepTokens: 300 })
     expect(next).not.toBeNull()
     expect(next?.[0]).toMatchObject({ kind: 'summary', role: 'assistant' })
+    const tail = messages.slice(compactSplitIndex(messages, 300))
+    expect(tail.length).toBeGreaterThan(0)
     expect(next?.[0].parts[0]).toEqual({
       type: 'text',
       text: expect.stringMatching(/^以下为 .+ 的对话摘要：\n用户要一份中文摘要；已完成 A，待办 B。$/),
     })
-    expect(next?.slice(1)).toEqual(messages.slice(compactSplitIndex(messages, 300)))
+    expect(next?.slice(1)).toEqual(tail)
     expect(completeMock).toHaveBeenCalledTimes(1)
     expect(completeMock.mock.calls[0][4]).toMatchObject({ reasoning: 'off' })
     expect(completeMock.mock.calls[0][4]).toHaveProperty('signal')
@@ -187,6 +189,104 @@ describe('context compaction', () => {
     expect(next).not.toBeNull()
     expect(next?.[0]).toMatchObject({ kind: 'summary' })
     expect(next?.slice(1)).toEqual([messages[3]])
+  })
+
+  it('never drops prefix messages that did not fit the 30k summarizer budget', async () => {
+    let captured = ''
+    completeMock.mockImplementation(async (prompt: string) => {
+      captured = prompt
+      return '摘要'
+    })
+    // Each message line is capped at ~1500 chars, so the 30k budget only fits
+    // about 19 messages of this 40-message prefix. The summary must cover the
+    // oldest contiguous prefix that actually fit; everything after it stays
+    // verbatim in the tail (no dropped and no duplicated messages).
+    const messages = Array.from({ length: 40 }, (_, i) =>
+      msg(i, `${String(i).padStart(2, '0')}:${String.fromCharCode(65 + (i % 26)).repeat(6000)}`),
+    )
+    const next = await compactMessages(messages, cfg, 'fake-model', { keepTokens: 300 })
+    expect(next).not.toBeNull()
+    const tail = next!.slice(1)
+    const tailIds = new Set(tail.map((m) => m.id))
+    const removed = messages.filter((m) => !tailIds.has(m.id))
+    expect(removed.length).toBeGreaterThan(0)
+    expect(removed.length).toBeLessThan(messages.length - 1)
+    expect(tail.length).toBeGreaterThan(1)
+    for (const m of removed) {
+      const text = (m.parts[0] as { text: string }).text
+      expect(captured).toContain(text.slice(0, 1500))
+    }
+    for (const m of tail) {
+      const text = (m.parts[0] as { text: string }).text
+      expect(captured).not.toContain(text.slice(0, 1500))
+    }
+    // Removed messages are the oldest contiguous prefix; the tail is the
+    // unchanged suffix (kept verbatim, in order, exactly once).
+    const tailOriginalIndexes = tail.map((m) => messages.findIndex((x) => x.id === m.id))
+    expect(tailOriginalIndexes).toEqual(
+      Array.from({ length: tail.length }, (_, i) => removed.length + i),
+    )
+    expect(next![0]).toMatchObject({ kind: 'summary', role: 'assistant' })
+  })
+
+  it('never cuts between an assistant tool_call and its tool result at the 30k budget boundary', async () => {
+    completeMock.mockResolvedValue('摘要')
+    // 18 lines of 1503 chars = 27071 incl. newlines; adding the assistant
+    // tool_call row (19th line) reaches 28575; the following tool_result row
+    // would exceed 30000, so the naive budget boundary lands on `role: 'tool'`.
+    const long = 'x'.repeat(1500)
+    const messages: Message[] = []
+    for (let i = 0; i < 18; i += 1) {
+      messages.push({
+        id: `m${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        parts: [{ type: 'text', text: long }],
+        createdAt: 0,
+      })
+    }
+    messages.push({
+      id: 'call',
+      role: 'assistant',
+      parts: [
+        { type: 'text', text: long },
+        { type: 'tool_call', id: 't1', name: 'search', args: { q: 'x' } },
+      ],
+      createdAt: 0,
+    })
+    messages.push({
+      id: 'result',
+      role: 'tool',
+      parts: [{ type: 'tool_result', id: 't1', name: 'search', content: long }],
+      createdAt: 0,
+    })
+    messages.push({
+      id: 'last',
+      role: 'user',
+      parts: [{ type: 'text', text: '继续' }],
+      createdAt: 0,
+    })
+    const next = await compactMessages(messages, cfg, 'fake-model', { keepTokens: 300 })
+    expect(next).not.toBeNull()
+    expect(next![0]).toMatchObject({ kind: 'summary', role: 'assistant' })
+    // The boundary moved back to the assistant tool_call row: both it and its
+    // tool result stay verbatim in the tail, and neither is in the prompt.
+    expect(next!.slice(1).map((m) => m.id)).toEqual(['call', 'result', 'last'])
+    expect(next![1].role).not.toBe('tool')
+    const prompt = completeMock.mock.calls[0][0] as string
+    // Only the 18 older messages are summarized; the rolled-back call row and
+    // the tool result are neither in the prompt nor duplicated in the summary.
+    expect(prompt.split('\n').filter((line) => /^(用户|助手)：/.test(line))).toHaveLength(18)
+    expect(prompt).not.toContain('调用工具 search')
+    expect(prompt).not.toContain('工具结果 search')
+  })
+
+  it('passes its timeout to complete and surfaces a completion timeout as compaction timeout', async () => {
+    completeMock.mockRejectedValue(new Error('后台补全超时（1 秒）：compact'))
+    const messages = Array.from({ length: 8 }, (_, i) => msg(i, 'z'.repeat(300)))
+    await expect(
+      compactMessages(messages, cfg, 'fake-model', { keepTokens: 100, timeoutMs: 7_500 }),
+    ).rejects.toThrow('压缩超时（8 秒）')
+    expect(completeMock.mock.calls[0][4]).toMatchObject({ timeoutMs: 7_500 })
   })
 
   it('rejects with the caller abort reason, not the timeout message', async () => {

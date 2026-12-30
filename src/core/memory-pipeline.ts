@@ -17,6 +17,7 @@ export async function runMemoryPipeline(
   autoConfirm = true,
   options: { signal?: AbortSignal } = {},
 ): Promise<number> {
+  if (options.signal?.aborted) return 0
   let step = await api.memoryLedgerBeginTurn(conversationId, autoConfirm)
   let guard = 0
   while (!step.done && step.job && step.run_id) {
@@ -29,6 +30,10 @@ export async function runMemoryPipeline(
     const job = step.job
     let output: string
     try {
+      // `complete` enforces its own hard timeout (60s default) and merges it
+      // with the caller's signal, so a hung provider can never wedge the
+      // global pipeline queue: on failure/abort the turn is cancelled and the
+      // queue advances to the next task.
       output = await complete(job.prompt, config, model, job.max_tokens, {
         reasoning: job.reasoning_off ? 'off' : undefined,
         label: job.label,
@@ -37,6 +42,10 @@ export async function runMemoryPipeline(
     } catch (error) {
       await api.memoryLedgerCancelTurn(runId).catch(() => undefined)
       throw error
+    }
+    if (options.signal?.aborted) {
+      await api.memoryLedgerCancelTurn(runId).catch(() => undefined)
+      break
     }
     step = await api.memoryLedgerAdvanceTurn(runId, output)
   }

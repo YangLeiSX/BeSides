@@ -2,7 +2,9 @@ import { toMillis } from '../core/history-tools'
 
 export function formatTime(ts: number): string {
   if (!ts) return ''
-  const d = new Date(ts)
+  const ms = toMillis(ts)
+  if (!Number.isFinite(ms)) return ''
+  const d = new Date(ms)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 

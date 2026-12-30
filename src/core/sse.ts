@@ -1,6 +1,10 @@
 /** Emitted when the server sends the SSE terminator `data: [DONE]`. */
 export const SSE_DONE: unique symbol = Symbol('sse-done')
 
+/** Hard caps so a hostile/buggy endpoint cannot grow WebView memory without bound. */
+export const MAX_SSE_FRAME_CHARS = 16 * 1024 * 1024
+export const MAX_SSE_DATA_CHARS = 16 * 1024 * 1024
+
 function parseData(data: string): unknown[] {
   const trimmed = data.trim()
   if (!trimmed || trimmed === '[DONE]') return []
@@ -45,11 +49,13 @@ export async function* sseEvents(
   const decoder = new TextDecoder()
   let buffer = ''
   let dataLines: string[] = []
+  let dataChars = 0
 
   const flush = function* (): Generator<unknown> {
     if (dataLines.length === 0) return
     const lines = dataLines
     dataLines = []
+    dataChars = 0
     const hasDone = lines.some((line) => line.trim() === '[DONE]')
     const payload = lines.filter((line) => line.trim() !== '[DONE]').join('\n')
     yield* parseData(payload)
@@ -67,7 +73,17 @@ export async function* sseEvents(
         continue
       }
       if (line.startsWith(':')) continue
-      if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
+      if (line.startsWith('data:')) {
+        const data = line.slice(5).replace(/^ /, '')
+        dataChars += data.length
+        if (dataChars > MAX_SSE_DATA_CHARS) {
+          throw new Error('SSE 事件数据过大，已中止读取')
+        }
+        dataLines.push(data)
+      }
+      if (buffer.length > MAX_SSE_FRAME_CHARS) {
+        throw new Error('SSE 单帧过大，已中止读取')
+      }
     }
   }
 
@@ -76,6 +92,9 @@ export async function* sseEvents(
       const { done, value } = await reader.read()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
+      if (buffer.length > MAX_SSE_FRAME_CHARS) {
+        throw new Error('SSE 单帧过大，已中止读取')
+      }
       yield* drain()
     }
     buffer += decoder.decode()
@@ -83,10 +102,25 @@ export async function* sseEvents(
       let line = buffer
       buffer = ''
       if (line.endsWith('\r')) line = line.slice(0, -1)
-      if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
+      if (line.startsWith('data:')) {
+        const data = line.slice(5).replace(/^ /, '')
+        if (dataChars + data.length > MAX_SSE_DATA_CHARS) {
+          throw new Error('SSE 事件数据过大，已中止读取')
+        }
+        dataLines.push(data)
+      }
     }
     yield* flush()
   } finally {
-    reader.releaseLock()
+    // `releaseLock()` alone leaves the underlying HTTP body downloading (the
+    // plugin only drops its Rust response on stream cancel). Cancel first,
+    // then release, whether the consumer broke early or an error was thrown.
+    try {
+      await reader.cancel()
+    } catch {
+      // Stream may already be closed/errored.
+    } finally {
+      reader.releaseLock()
+    }
   }
 }

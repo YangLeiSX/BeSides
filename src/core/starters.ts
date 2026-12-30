@@ -1,5 +1,6 @@
 import { complete } from './providers/complete'
 import type { ProviderConfig } from './providers/types'
+import { toMillis } from './time-context'
 import type { Message } from './types'
 
 export interface StarterCandidate {
@@ -148,7 +149,7 @@ export function cleanSuggestion(raw: string): string {
     text = text.replace(/[。．.!！?？:：;；,，\s]+$/g, '')
   }
   return Array.from(text.replace(/\s+/g, ' ').trim())
-    .slice(0, 30)
+    .slice(0, MAX_STARTER_CHARS)
     .join('')
     .trim()
 }
@@ -342,7 +343,9 @@ export function starterFingerprint(
 ): string {
   const conv = [...conversations]
     .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, 8)
+    // Same window as the prompt context; changes outside it cannot affect the
+    // generated suggestions and must not trigger a regeneration.
+    .slice(0, MAX_CONVERSATIONS)
     .map((item) => `${item.id}@${item.updatedAt}`)
     .join('|')
   const mem = memories
@@ -354,13 +357,18 @@ export function starterFingerprint(
 }
 
 function formatLocalDateTime(ts: number): string {
-  const d = new Date(ts)
+  // Conversation timestamps come from SQLite in Unix seconds while Date.now()
+  // is milliseconds; normalize both before formatting.
+  const ms = toMillis(ts)
+  if (!Number.isFinite(ms)) return '未知时间'
+  const d = new Date(ms)
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 function formatAgo(now: number, ts: number): string {
-  const diff = Math.max(0, now - ts)
+  const diff = Math.max(0, now - toMillis(ts))
+  if (!Number.isFinite(diff)) return '未知时间'
   if (diff < 60_000) return '刚刚'
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`

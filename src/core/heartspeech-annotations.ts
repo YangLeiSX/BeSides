@@ -261,6 +261,11 @@ export function parseMessageAnnotations(
   }
 
   const seenSources = new Set<'verified' | 'inferred'>()
+  // "verified" must rest on at least one independent basis (tool result,
+  // recalled memory or earlier context); a plain first-turn answer with no
+  // evidence must not get a "has sources" badge.
+  const hasVerifiedBasis =
+    input.tools.length > 0 || input.memories.length > 0 || input.context.length > 0
   const rawSources = Array.isArray(parsed.sources)
     ? parsed.sources
     : typeof parsed.sources === 'string'
@@ -275,6 +280,7 @@ export function parseMessageAnnotations(
           ? String((item as Record<string, unknown>).kind ?? '').trim()
           : ''
     if (kind !== 'verified' && kind !== 'inferred') continue
+    if (kind === 'verified' && !hasVerifiedBasis) continue
     if (seenSources.has(kind)) continue
     seenSources.add(kind)
     const note =
@@ -306,7 +312,8 @@ export function buildAnnotationInput(
 
   let userIndex = -1
   for (let i = assistantIndex - 1; i >= 0; i -= 1) {
-    if (messages[i].role === 'user') {
+    // Compaction summaries are harness text, never the user's own request.
+    if (messages[i].role === 'user' && messages[i].kind !== 'summary') {
       userIndex = i
       break
     }
@@ -353,6 +360,7 @@ export function buildAnnotationInput(
   const context: AnnotationContextInput[] = []
   for (let i = userIndex - 1; i >= 0; i -= 1) {
     const message = messages[i]
+    if (message.kind === 'summary') continue
     if (message.role !== 'user' && message.role !== 'assistant') continue
     const text = textOf(message).trim() || (hasImages(message) ? '[图片]' : '')
     if (!text) continue

@@ -12,6 +12,13 @@ import { chunkText, embedTexts } from '../core/kb'
 import { runHistoryTool } from '../core/history-tools'
 import { api } from '../core/ipc'
 import { inferModelMeta } from '../core/model-meta'
+import {
+  EMBEDDING_OWNER,
+  embeddingSecretKey,
+  KEYCHAIN_SENTINEL,
+  providerSecretKey,
+  storeKey,
+} from '../core/secrets'
 import type { Settings } from '../core/settings'
 import { textOf, type Message } from '../core/types'
 
@@ -27,6 +34,19 @@ export async function bootstrapEnvSettings(
     const model = (env.LLM_MODEL_ID ?? '').trim()
     if (!baseUrl || !model) throw new Error('.env 缺少 LLM_BASE_URL 或 LLM_MODEL_ID')
     const meta = inferModelMeta(model, 'openai-chat')
+    const llmKey = (env.LLM_API_KEY ?? '').trim()
+    const embedKey = (env.EMBED_API_KEY ?? '').trim()
+    // Store credentials in the OS keychain BEFORE touching settings: putting
+    // plaintext keys into settings even briefly lets App's persistence effect
+    // write them to localStorage before the async migration runs.
+    if (llmKey) {
+      const stored = await storeKey(providerSecretKey('env-llm'), 'env-llm', llmKey)
+      if (!stored) throw new Error('系统凭据存储不可用，自测 Key 未保存')
+    }
+    if (embedKey) {
+      const stored = await storeKey(embeddingSecretKey(), EMBEDDING_OWNER, embedKey)
+      if (!stored) throw new Error('系统凭据存储不可用，自测嵌入 Key 未保存')
+    }
     setSettings((s) => ({
       ...s,
       providers: [
@@ -35,7 +55,8 @@ export async function bootstrapEnvSettings(
           name: `Env · ${model}`,
           protocol: 'openai-chat',
           baseUrl,
-          apiKey: (env.LLM_API_KEY ?? '').trim(),
+          // Sentinel only: the real key is hydrated from the keychain cache.
+          apiKey: llmKey ? KEYCHAIN_SENTINEL : '',
           models: [
             {
               id: 'env-model',
@@ -52,7 +73,7 @@ export async function bootstrapEnvSettings(
       activeModelId: 'env-model',
       embedding: {
         baseUrl: env.EMBED_BASE_URL?.trim() || s.embedding.baseUrl,
-        apiKey: env.EMBED_API_KEY?.trim() || s.embedding.apiKey,
+        apiKey: embedKey ? KEYCHAIN_SENTINEL : s.embedding.apiKey,
         model: env.EMBED_MODEL_ID?.trim() || s.embedding.model,
       },
     }))

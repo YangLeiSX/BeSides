@@ -30,6 +30,23 @@ describe('conversation run lifecycle', () => {
     expect(shouldPersistRun(run)).toBe(true)
   })
 
+  it('waits for the whole run when discarding even before any save is in flight', async () => {
+    const run = createRunLifecycle()
+    let settled = false
+    const cancellation = cancelRunLifecycle(run, true).then(() => {
+      settled = true
+    })
+
+    // A pre-stream save could still start after this point; the destructive
+    // caller must not proceed until the run has actually finished.
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    expect(run.persisting).toBe(false)
+    run.finish()
+    await cancellation
+    expect(settled).toBe(true)
+  })
+
   it('resolves the settlement edge only once', async () => {
     const run = createRunLifecycle()
     run.finish()

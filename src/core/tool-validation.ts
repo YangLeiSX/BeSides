@@ -152,6 +152,9 @@ export function parsePseudoToolCalls(text: string): PseudoToolCall[] {
   const found: Array<{ index: number; length: number; name: string; args: Record<string, unknown> }> =
     []
   const accept = (index: number, length: number, call: ParsedCall | undefined) => {
+    // Stop as soon as the output cap is reached: a model stuck in a degenerate
+    // repetition of thousands of tags must not make parsing super-linear.
+    if (found.length >= MAX_PSEUDO_CALLS) return
     if (!call || isInside(ranges, index)) return
     // Overlapping matches would strip the same text twice.
     if (found.some((c) => index < c.index + c.length && c.index < index + length)) return
@@ -159,24 +162,58 @@ export function parsePseudoToolCalls(text: string): PseudoToolCall[] {
   }
 
   // Self-closing tags first: the open-tag pattern would otherwise pair a `/>`
-  // with a later `</tool_call>` and swallow the block in between.
-  let masked = text
+  // with a later `</tool_call>` and swallow the block in between. Build the
+  // masked text from slices once instead of rebuilding the whole string per match.
+  const parts: string[] = []
+  let cursor = 0
   for (const match of text.matchAll(/<tool_call\b([^>]*?)\/>/gi)) {
+    if (found.length >= MAX_PSEUDO_CALLS) break
+    const index = match.index
     const name = tagValue(match[1])
     const rawArgs = match[1].match(/\b(?:arguments|parameters)\s*=\s*(["'])([\s\S]*?)\1/i)?.[2]
-    accept(match.index, match[0].length, name ? { name, args: rawArgs ? asArgs(rawArgs) : {} } : undefined)
-    masked = `${masked.slice(0, match.index)}${'\u0000'.repeat(match[0].length)}${masked.slice(
-      match.index + match[0].length,
-    )}`
+    accept(index, match[0].length, name ? { name, args: rawArgs ? asArgs(rawArgs) : {} } : undefined)
+    parts.push(text.slice(cursor, index), '\u0000'.repeat(match[0].length))
+    cursor = index + match[0].length
   }
+  parts.push(text.slice(cursor))
+  const masked = parts.join('')
 
-  for (const match of masked.matchAll(/<tool_call\b[^>]*>([\s\S]*?)<\/tool_call\s*>/gi)) {
-    accept(match.index, match[0].length, parseCallBody(match[1]))
+  // Pair each opening tag with the nearest closing tag using indexOf. If a
+  // closing tag is missing, stop immediately instead of rescanning the rest of
+  // the text from every subsequent opening tag.
+  const scanPaired = (
+    openTag: string,
+    closeTag: string,
+    parse: (attrs: string, body: string) => ParsedCall | undefined,
+  ) => {
+    const lower = masked.toLowerCase()
+    let from = 0
+    while (found.length < MAX_PSEUDO_CALLS) {
+      const open = lower.indexOf(openTag, from)
+      if (open < 0) break
+      const afterName = open + openTag.length
+      const next = masked[afterName] ?? ''
+      if (!/[\s>/]/.test(next)) {
+        from = afterName
+        continue
+      }
+      const openEnd = masked.indexOf('>', afterName)
+      if (openEnd < 0) break
+      const close = lower.indexOf(closeTag, openEnd + 1)
+      if (close < 0) break
+      const closeEnd = masked.indexOf('>', close + closeTag.length)
+      if (closeEnd < 0) break
+      const attrs = masked.slice(afterName, openEnd).replace(/\/$/, '')
+      const body = masked.slice(openEnd + 1, close)
+      accept(open, closeEnd + 1 - open, parse(attrs, body))
+      from = closeEnd + 1
+    }
   }
-  for (const match of masked.matchAll(/<invoke\b([^>]*)>([\s\S]*?)<\/invoke\s*>/gi)) {
-    const name = tagValue(match[1])
-    accept(match.index, match[0].length, name ? { name, args: parseParameters(match[2]) } : undefined)
-  }
+  scanPaired('<tool_call', '</tool_call', (_attrs, body) => parseCallBody(body))
+  scanPaired('<invoke', '</invoke', (attrs, body) => {
+    const name = tagValue(attrs)
+    return name ? { name, args: parseParameters(body) } : undefined
+  })
 
   return found
     .sort((a, b) => a.index - b.index)
@@ -188,13 +225,40 @@ export function parsePseudoToolCalls(text: string): PseudoToolCall[] {
     }))
 }
 
-/** Remove matched markup from the answer so the UI shows a tool row instead. */
+/**
+ * Remove matched markup from the answer so the UI shows a tool row instead.
+ * Matches inside code fences / inline code are left untouched even when the
+ * same literal text appears both as documentation and as a real bare call.
+ */
 export function stripPseudoToolCalls(text: string, calls: PseudoToolCall[]): string {
-  let result = text
+  const ranges = codeRanges(text)
+  const spans: Array<[number, number]> = []
+  // Resume searching after the last occurrence consumed for each distinct raw
+  // markup; identical repeated calls must strip successive occurrences instead
+  // of all targetting the first one (which corrupts the text between them).
+  const cursors = new Map<string, number>()
   for (const call of calls) {
-    const at = result.indexOf(call.raw)
-    if (at < 0) continue
-    result = `${result.slice(0, at)}${result.slice(at + call.raw.length)}`
+    if (!call.raw) continue
+    let from = cursors.get(call.raw) ?? 0
+    while (from <= text.length) {
+      const at = text.indexOf(call.raw, from)
+      if (at < 0) break
+      const end = at + call.raw.length
+      if (
+        !isInside(ranges, at) &&
+        !spans.some(([start, stop]) => at < stop && end > start)
+      ) {
+        spans.push([at, end])
+        cursors.set(call.raw, end)
+        break
+      }
+      from = at + 1
+    }
+  }
+  spans.sort((a, b) => b[0] - a[0])
+  let result = text
+  for (const [start, end] of spans) {
+    result = `${result.slice(0, start)}${result.slice(end)}`
   }
   return result.trim()
 }

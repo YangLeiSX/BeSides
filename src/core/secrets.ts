@@ -20,6 +20,22 @@ const attempted = new Set<string>()
 const probedEmpty = new Set<string>()
 /** Resolves when the most recent cache load settles; send paths await it. */
 let inflight: Promise<void> = Promise.resolve()
+/**
+ * Per-owner write generations. Every write/forget bumps the owner's version so
+ * a slow `secretGet` started before the write cannot overwrite the newer value
+ * (or mark it `attempted`, which would pin the stale key for the session).
+ */
+const versions = new Map<string, number>()
+
+function versionOf(owner: string): number {
+  return versions.get(owner) ?? 0
+}
+
+function bumpVersion(owner: string): number {
+  const next = versionOf(owner) + 1
+  versions.set(owner, next)
+  return next
+}
 
 export function providerSecretKey(providerId: string): string {
   return `api.provider.${providerId}`
@@ -30,6 +46,7 @@ export function embeddingSecretKey(): string {
 }
 
 export function setCachedKey(owner: string, value: string): void {
+  bumpVersion(owner)
   cache.set(owner, value)
 }
 
@@ -109,9 +126,10 @@ export async function adoptStoredKeys(settings: Settings): Promise<Settings | nu
     settings.providers.map(async (p) => {
       if (p.apiKey !== '' || probedEmpty.has(p.id)) return p
       probedEmpty.add(p.id)
+      const seen = versionOf(p.id)
       try {
         const value = await api.secretGet(providerSecretKey(p.id))
-        if (!value) return p
+        if (!value || versionOf(p.id) !== seen) return p
         setCachedKey(p.id, value)
         attempted.add(p.id)
         changed = true
@@ -125,9 +143,10 @@ export async function adoptStoredKeys(settings: Settings): Promise<Settings | nu
   let embedding = settings.embedding
   if (embedding.apiKey === '' && !probedEmpty.has(EMBEDDING_CACHE_KEY)) {
     probedEmpty.add(EMBEDDING_CACHE_KEY)
+    const seen = versionOf(EMBEDDING_CACHE_KEY)
     try {
       const value = await api.secretGet(embeddingSecretKey())
-      if (value) {
+      if (value && versionOf(EMBEDDING_CACHE_KEY) === seen) {
         setCachedKey(EMBEDDING_CACHE_KEY, value)
         attempted.add(EMBEDDING_CACHE_KEY)
         changed = true
@@ -145,16 +164,19 @@ export async function adoptStoredKeys(settings: Settings): Promise<Settings | nu
  * on later calls. A failed or empty read is NOT marked, so the next settings
  * change retries it instead of leaving the key empty for the whole session. */
 export async function loadKeychainCache(settings: Settings): Promise<void> {
-  inflight = (async () => {
+  // Chain instead of replacing `inflight`: concurrent callers (settings
+  // change, send preflight) must all wait for every load started so far.
+  const run = inflight.catch(() => undefined).then(async () => {
     const jobs: Array<Promise<void>> = []
     for (const p of settings.providers) {
       if (p.apiKey !== KEYCHAIN_SENTINEL) continue
       if (attempted.has(p.id)) continue
+      const seen = versionOf(p.id)
       jobs.push(
         api
           .secretGet(providerSecretKey(p.id))
           .then((value) => {
-            if (!value) return
+            if (!value || versionOf(p.id) !== seen) return
             setCachedKey(p.id, value)
             attempted.add(p.id)
           })
@@ -162,11 +184,12 @@ export async function loadKeychainCache(settings: Settings): Promise<void> {
       )
     }
     if (settings.embedding.apiKey === KEYCHAIN_SENTINEL && !attempted.has(EMBEDDING_CACHE_KEY)) {
+      const seen = versionOf(EMBEDDING_CACHE_KEY)
       jobs.push(
         api
           .secretGet(embeddingSecretKey())
           .then((value) => {
-            if (!value) return
+            if (!value || versionOf(EMBEDDING_CACHE_KEY) !== seen) return
             setCachedKey(EMBEDDING_CACHE_KEY, value)
             attempted.add(EMBEDDING_CACHE_KEY)
           })
@@ -174,8 +197,9 @@ export async function loadKeychainCache(settings: Settings): Promise<void> {
       )
     }
     await Promise.all(jobs)
-  })()
-  await inflight
+  })
+  inflight = run
+  await run
 }
 
 /** Await the latest keychain load before building a request. */
@@ -191,7 +215,13 @@ export async function keychainReady(): Promise<void> {
 export async function readStoredKey(owner: string, secretKey: string): Promise<string | null> {
   const cached = cache.get(owner)
   if (cached) return cached
+  const seen = versionOf(owner)
   const value = await api.secretGet(secretKey)
+  if (versionOf(owner) !== seen) {
+    // A newer write/forget raced this read; never return or cache the stale
+    // value — only what the newer operation left in the cache is current.
+    return cache.get(owner) ?? null
+  }
   if (value) {
     setCachedKey(owner, value)
     attempted.add(owner)
@@ -201,9 +231,19 @@ export async function readStoredKey(owner: string, secretKey: string): Promise<s
 
 /** Forget a cached owner so a re-added provider reloads its key. */
 export function forgetOwner(owner: string): void {
+  bumpVersion(owner)
   cache.delete(owner)
   attempted.delete(owner)
   probedEmpty.delete(owner)
+}
+
+/** Forget a cached owner and delete its OS credential-store entry. */
+export async function deleteStoredKey(owner: string, secretKey: string): Promise<void> {
+  bumpVersion(owner)
+  cache.delete(owner)
+  attempted.delete(owner)
+  probedEmpty.delete(owner)
+  await deleteKey(secretKey)
 }
 
 /**
@@ -216,9 +256,13 @@ export async function storeKey(
   owner: string,
   value: string,
 ): Promise<boolean> {
+  // Bump before awaiting so an older `secretGet` returning later is discarded.
+  bumpVersion(owner)
   try {
     await api.secretPut(secretKey, value)
     setCachedKey(owner, value)
+    attempted.add(owner)
+    probedEmpty.delete(owner)
     return true
   } catch {
     return false

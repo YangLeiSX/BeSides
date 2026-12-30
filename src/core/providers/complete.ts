@@ -3,11 +3,16 @@ import { reasoningFields } from './reasoning'
 import type { ProviderConfig } from './types'
 import type { ReasoningEffort } from '../types'
 
+/** Hard wall-clock limit for background completions unless overridden. */
+export const DEFAULT_COMPLETE_TIMEOUT_MS = 60_000
+
 export interface CompleteOptions {
   /** Background jobs pass `off` so a reasoning model does not spend seconds thinking. */
   reasoning?: ReasoningEffort
-  /** Abort the request; compaction uses this for a hard timeout. */
+  /** Abort the request; combined with the built-in timeout. */
   signal?: AbortSignal
+  /** Per-call timeout override in milliseconds (defaults to 60s). */
+  timeoutMs?: number
   /** Job name used in truncation warnings; never carries a key or URL. */
   label?: string
 }
@@ -81,14 +86,66 @@ export async function complete(
           ...extra,
         }
 
-  const res = await fetchFn(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: options.signal,
-  })
-  if (!res.ok) throw new Error(`complete HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)
-  const json = (await res.json()) as CompletionResponse
+  // Background jobs (memory engine queue, title, annotations, starters) run on
+  // one global serial queue. A provider that accepts the request and then
+  // hangs must not wedge that queue forever, so every completion gets a hard
+  // timeout even when the caller passes no signal.
+  const timeoutMs =
+    options.timeoutMs && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_COMPLETE_TIMEOUT_MS
+  const controller = new AbortController()
+  let timedOut = false
+  const onExternalAbort = () => {
+    controller.abort()
+  }
+  if (options.signal) {
+    if (options.signal.aborted) onExternalAbort()
+    else options.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    if (controller.signal.aborted) return
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  let res: Response
+  let json: CompletionResponse
+  try {
+    try {
+      res = await fetchFn(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+    } catch (e) {
+      if (timedOut) {
+        throw new Error(
+          `后台补全超时（${Math.round(timeoutMs / 1000)} 秒）：${options.label ?? 'complete'}`,
+          { cause: e },
+        )
+      }
+      throw e
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      throw new Error(`complete HTTP ${res.status}: ${text.slice(0, 300)}`)
+    }
+    try {
+      json = (await res.json()) as CompletionResponse
+    } catch (e) {
+      if (timedOut) {
+        throw new Error(
+          `后台补全超时（${Math.round(timeoutMs / 1000)} 秒）：${options.label ?? 'complete'}`,
+          { cause: e },
+        )
+      }
+      throw e
+    }
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onExternalAbort)
+  }
   const text = isAnthropic
     ? (json.content ?? [])
         .filter((c) => c.type === 'text')

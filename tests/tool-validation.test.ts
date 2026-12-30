@@ -170,6 +170,25 @@ describe('pseudo tool calls written into prose', () => {
     const calls = parsePseudoToolCalls(`请先查一下：${hallucinated}`)
     expect(stripPseudoToolCalls(`请先查一下：${hallucinated}`, calls)).toBe('请先查一下：')
   })
+
+  it('strips repeated identical pseudo calls at their own positions', () => {
+    const block = '<tool_call>{"name":"get_time_info","arguments":{}}</tool_call>'
+    const text = `X${block}Y${block}Z`
+    const calls = parsePseudoToolCalls(text)
+    expect(calls).toHaveLength(2)
+    expect(stripPseudoToolCalls(text, calls)).toBe('XYZ')
+  })
+
+  it('leaves documentation occurrences in code alone while stripping the real call', () => {
+    const block = '<tool_call>{"name":"get_time_info","arguments":{}}</tool_call>'
+    const text = `示例 \`${block}\` 然后 X${block}Y`
+    const calls = parsePseudoToolCalls(text)
+    expect(calls).toHaveLength(1)
+    const stripped = stripPseudoToolCalls(text, calls)
+    expect(stripped).toContain('示例')
+    expect(stripped).toContain(block)
+    expect(stripped.endsWith('XY')).toBe(true)
+  })
 })
 
 describe('tool call retry guard', () => {

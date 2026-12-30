@@ -37,7 +37,7 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
           const r = p as { id: string; content: string; isError?: boolean }
           return { type: 'tool_result', tool_use_id: r.id, content: r.content, is_error: Boolean(r.isError) }
         })
-      pushTurn(out, 'user', content)
+      if (content.length > 0) pushTurn(out, 'user', content)
       continue
     }
     // Anthropic requires the first message to be user. A compacted transcript
@@ -59,7 +59,10 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
       for (const c of calls) {
         content.push({ type: 'tool_use', id: c.id, name: c.name, input: c.args ?? {} })
       }
-      pushTurn(out, 'assistant', content)
+      // Anthropic rejects `content: []`; reasoning-only/empty assistant rows
+      // (e.g. interrupted thinking or max_tokens during thinking) must not be
+      // sent as empty turns.
+      if (content.length > 0) pushTurn(out, 'assistant', content)
       continue
     }
     const content: unknown[] = []
@@ -72,10 +75,17 @@ function convertMessages(messages: Message[]): { system: string; messages: unkno
         source: { type: 'base64', media_type: split.mimeType, data: split.base64 },
       })
     }
-    if (content.length === 0) content.push({ type: 'text', text: '' })
-    pushTurn(out, 'user', content)
+    // Never emit an empty text block (`text: ""` is rejected by Anthropic too).
+    if (content.length > 0) pushTurn(out, 'user', content)
   }
   return { system, messages: out }
+}
+
+/** Map known Anthropic server-side tools; drop provider tools from other protocols. */
+function anthropicNativeTool(type: string): { type: string; name: string } | null {
+  // Anthropic web search tools are versioned like `web_search_20250305`;
+  // OpenAI/other names such as `web_search_preview` must not leak through.
+  return /^web_search_\d{8}$/.test(type) ? { type, name: 'web_search' } : null
 }
 
 const EFFORT_BUDGET: Record<'low' | 'medium' | 'high', number> = {
@@ -102,11 +112,19 @@ export const anthropicAdapter: ProviderAdapter = {
       ...(effort ? { thinking: { type: 'enabled', budget_tokens: budget } } : {}),
       ...(req.tools?.length
         ? {
-            tools: req.tools.map((t) => ({
-              name: t.name,
-              description: t.description ?? '',
-              input_schema: t.parameters,
-            })),
+            tools: req.tools.flatMap((t): unknown[] => {
+              if (t.providerTool) {
+                const native = anthropicNativeTool(t.providerTool.type)
+                return native ? [native] : []
+              }
+              return [
+                {
+                  name: t.name,
+                  description: t.description ?? '',
+                  input_schema: t.parameters,
+                },
+              ]
+            }),
           }
         : {}),
     }
@@ -129,7 +147,10 @@ export const anthropicAdapter: ProviderAdapter = {
       return
     }
     if (!res.ok || !res.body) {
-      yield { type: 'error', message: `HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 400)}` }
+      if (signal?.aborted) return
+      const body = await res.text().catch(() => '')
+      if (signal?.aborted) return
+      yield { type: 'error', message: `HTTP ${res.status}: ${body.slice(0, 400)}` }
       return
     }
 
@@ -151,6 +172,7 @@ export const anthropicAdapter: ProviderAdapter = {
           failed = true
           const error = (e as unknown as { error?: { message?: string } }).error
           yield { type: 'error', message: error?.message ?? 'anthropic stream error' }
+          return
         } else if (e.type === 'message_start' && e.message?.stop_reason) {
           stopReason = e.message.stop_reason
         } else if (e.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
@@ -183,6 +205,9 @@ export const anthropicAdapter: ProviderAdapter = {
             emittedDone = true
             yield { type: 'done', finishReason: stopReason ?? 'stop' }
           }
+          // message_stop is terminal: close the stream even if the gateway
+          // keeps the response body open with heartbeats.
+          return
         }
       }
     } catch (e) {
@@ -190,6 +215,7 @@ export const anthropicAdapter: ProviderAdapter = {
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }
+    if (signal?.aborted) return
     if (!emittedDone && !failed) {
       yield { type: 'error', message: 'stream ended before message_stop' }
     }

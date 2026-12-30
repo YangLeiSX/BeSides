@@ -40,10 +40,25 @@ function convertMessages(messages: Message[]): unknown[] {
     for (const image of images) {
       content.push({ type: 'input_image', image_url: image.dataUrl })
     }
-    if (content.length === 0) content.push({ type: 'input_text', text: '' })
+    // An empty user turn (e.g. images trimmed from an image-only message) is
+    // dropped rather than sent as an empty input_text block.
+    if (content.length === 0) continue
     out.push({ role: m.role, content })
   }
   return out
+}
+
+/**
+ * Native provider tools only make sense on the protocol they belong to. Send
+ * the known OpenAI Responses built-ins through as `{ type }`, and drop tools
+ * meant for other vendors instead of emitting an invalid function name.
+ */
+function responsesNativeTool(type: string): { type: string } | null {
+  return /^(web_search|file_search|computer_use|code_interpreter|image_generation|mcp)(?:$|[._])/.test(
+    type,
+  )
+    ? { type }
+    : null
 }
 
 interface PendingCall {
@@ -83,12 +98,20 @@ export const openAIResponsesAdapter: ProviderAdapter = {
           : {}),
       ...(req.tools?.length
         ? {
-            tools: req.tools.map((t) => ({
-              type: 'function',
-              name: t.name,
-              description: t.description ?? '',
-              parameters: t.parameters,
-            })),
+            tools: req.tools.flatMap((t) => {
+              if (t.providerTool) {
+                const native = responsesNativeTool(t.providerTool.type)
+                return native ? [native] : []
+              }
+              return [
+                {
+                  type: 'function',
+                  name: t.name,
+                  description: t.description ?? '',
+                  parameters: t.parameters,
+                },
+              ]
+            }),
           }
         : {}),
     }
@@ -107,7 +130,10 @@ export const openAIResponsesAdapter: ProviderAdapter = {
       return
     }
     if (!res.ok || !res.body) {
-      yield { type: 'error', message: `HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 400)}` }
+      if (signal?.aborted) return
+      const body = await res.text().catch(() => '')
+      if (signal?.aborted) return
+      yield { type: 'error', message: `HTTP ${res.status}: ${body.slice(0, 400)}` }
       return
     }
 
@@ -147,6 +173,7 @@ export const openAIResponsesAdapter: ProviderAdapter = {
         if (e.type === 'error') {
           failed = true
           yield { type: 'error', message: e.error?.message ?? 'responses stream error' }
+          return
         } else if (e.type === 'response.output_text.delta' && typeof e.delta === 'string') {
           yield { type: 'text_delta', text: e.delta }
         } else if (
@@ -179,6 +206,7 @@ export const openAIResponsesAdapter: ProviderAdapter = {
           failed = true
           const message = e.response?.error?.message ?? `generation ${e.type}`
           yield { type: 'error', message }
+          return
         } else if (e.type === 'response.completed') {
           const status = e.response?.status
           if (status && status !== 'completed') {
@@ -187,10 +215,16 @@ export const openAIResponsesAdapter: ProviderAdapter = {
               type: 'error',
               message: e.response?.error?.message ?? `generation ${status}`,
             }
-            continue
+            return
+          }
+          // Some compatible gateways skip the per-item done events; flush any
+          // remaining tool calls before declaring the stream finished.
+          for (const itemId of [...calls.keys()]) {
+            yield* emitCall(itemId)
           }
           emittedDone = true
           yield { type: 'done', finishReason: 'stop' }
+          return
         }
       }
     } catch (e) {
@@ -198,6 +232,7 @@ export const openAIResponsesAdapter: ProviderAdapter = {
       yield { type: 'error', message: `stream error: ${String(e)}` }
       return
     }
+    if (signal?.aborted) return
     if (!emittedDone && !failed) {
       yield { type: 'error', message: 'stream ended before response.completed' }
     }

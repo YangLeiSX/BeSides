@@ -20,15 +20,18 @@ export function toMillis(ts: number): number {
 
 /** Local calendar day, `YYYY-MM-DD`. Accepts seconds or milliseconds. */
 export function formatDay(ts: number): string {
-  ts = toMillis(ts)
-  const d = new Date(ts)
+  const ms = toMillis(ts)
+  if (!Number.isFinite(ms)) return '未知日期'
+  const d = new Date(ms)
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
 /** Local date, weekday and minute: `2026-12-10 周四 21:30`. */
 export function formatStamp(ts: number): string {
-  const d = new Date(ts)
-  return `${formatDay(ts)} ${WEEKDAYS[d.getDay()]} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const ms = toMillis(ts)
+  if (!Number.isFinite(ms)) return '未知时间'
+  const d = new Date(ms)
+  return `${formatDay(ms)} ${WEEKDAYS[d.getDay()]} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 /** Coarse, human gap: minutes under an hour, hours under two days, then days. */
@@ -101,7 +104,9 @@ export function buildLocationPrompt(city: string): string {
 export function labelUserMessages(messages: Message[]): Message[] {
   let previous = 0
   return messages.map((message) => {
-    const at = message.createdAt
+    // Stored timestamps may be Unix seconds (legacy rows) or milliseconds;
+    // non-finite values are treated as "no timestamp" instead of leaking NaN.
+    const at = Number.isFinite(message.createdAt) ? toMillis(message.createdAt) : 0
     if (!(at > 0)) return message
     const gap = previous > 0 ? at - previous : 0
     previous = at

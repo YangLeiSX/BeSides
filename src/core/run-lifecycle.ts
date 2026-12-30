@@ -28,8 +28,10 @@ export function createRunLifecycle(controller = new AbortController()): RunLifec
 }
 
 /**
- * Cancel a run. Destructive actions mark its pending transcript as discarded;
- * wait only if a save is already in flight so the state mutation can happen last.
+ * Cancel a run. Destructive actions mark its pending transcript as discarded
+ * and wait for the whole run to settle (not just an in-flight save) so no
+ * pre-stream save can land after the state mutation. A normal Stop waits only
+ * while a save is already in flight.
  */
 export async function cancelRunLifecycle(
   run: RunLifecycle,
@@ -37,7 +39,7 @@ export async function cancelRunLifecycle(
 ): Promise<void> {
   if (discardOnFinish) run.discardOnFinish = true
   run.controller.abort()
-  if (run.persisting) await run.settled
+  if (run.persisting || run.discardOnFinish) await run.settled
 }
 
 export function shouldPersistRun(run: RunLifecycle): boolean {
