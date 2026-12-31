@@ -68,4 +68,4 @@ Release 签名通过环境变量 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PAS
 - `src/pages/` + `src/ui/` — 页面与叶子组件；状态集中在 `App.tsx`。
 - `src-tauri/src/` — SQLite 存储（版本化迁移）、MCP 客户端、记忆账本桥接。
 
-状态：Windows 端已打包验证（MSI + NSIS）；macOS Universal DMG 已由 CI 构建并随 Release 发布（尚未在 Mac 真机安装验证）；Android 已在模拟器和真机验证（安装、Keystore、流式对话、持久化、软键盘、返回键、剪贴板与手机布局），CI 构建的 arm64 签名 Release APK 已随 v0.1.27 发布。CI 同时会在每次 main 推送 / PR 时构建 Android 调试 APK，Android 构建问题不再拖到发版才暴露。
+状态：Windows 端已打包验证（MSI + NSIS）；macOS Universal DMG 已由 CI 构建并随 Release 发布（尚未在 Mac 真机安装验证）；Android 已在模拟器和真机验证（安装、Keystore、流式对话、持久化、软键盘、返回键、剪贴板与手机布局），CI 构建的 arm64 签名 Release APK 已随 Release 发布。CI 同时会在每次 main 推送 / PR 时构建 Android 调试 APK，Android 构建问题不再拖到发版才暴露。
